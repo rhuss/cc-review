@@ -39,6 +39,11 @@ Decided approach (from the brainstorm): a central reusable entry point built on 
 - Q: When the sweep is enabled, how often does it run by default? → A: Once a day; the schedule is set in the caller workflow and can be changed there.
 - Q: What happens when a PR-only command (`review`, `triage`, `fix`) is used on an issue? → A: A "confused" reaction and one reply saying the command works on PRs only; `assess` and `help` work on issues and PRs.
 - Q: What happens when a label cc-review needs is missing (setup skipped or labels deleted)? → A: The entry point creates the missing label with the default color on first use and notes it in the run summary.
+- Q: Does "never push" in CI change local `--bulk --unattended` triage? → A: No; it is a CI-only no-push policy passed by the entry point (FR-002a).
+- Q: How is the agent kept away from secrets when handling PR content? → A: Never run in a PR-head checkout, load no agent config from the PR head, allowlist only cc-review scripts and read-only queries, no credentials in tool subprocesses (FR-044 to FR-046).
+- Q: What happens to work in a waiting run that a newer event replaces? → A: Each run recomputes everything open for the item when it starts, including unanswered commands (FR-017).
+- Q: Is `/cc-review fix` on by default? → A: No; off by default, contents write permission only when enabled (FR-034, FR-073).
+- Q: How does setup handle secret values? → A: The maintainer runs `gh secret set` in their own shell; the skill only verifies presence by name (FR-072).
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -91,7 +96,7 @@ A maintainer runs `cc-review:ci setup` in a checkout of their repository. The sk
 2. **Given** the maintainer chooses a GitHub App, **When** setup runs, **Then** it guides them through creating the app from a generated manifest and installing it on the repository (at most two browser steps), stores the app credentials as repository secrets, and verifies the installation.
 3. **Given** the repository already has labels with the same names, **When** setup creates labels, **Then** existing labels are reused unchanged, and no label is renamed or deleted.
 4. **Given** setup finished and the workflow is on the default branch, **When** the test dispatch runs, **Then** setup reports pass or fail with the run link and, on failure, the doctor findings.
-5. **Given** a secret value typed by the maintainer, **When** setup stores it, **Then** the value never appears in output, logs, files in the repository, or the conversation transcript beyond the input itself.
+5. **Given** setup needs a secret (LLM key, OAuth token), **When** it reaches that step, **Then** it tells the maintainer the exact `gh secret set NAME` command to run in their own shell, waits, and verifies the secret exists by name; the value never passes through the agent, the conversation, output, logs or repository files.
 
 ---
 
@@ -108,7 +113,7 @@ A maintainer comments `/cc-review review`, `/cc-review triage`, `/cc-review asse
 1. **Given** a user with write access, **When** they comment `/cc-review review` on a PR, **Then** an "eyes" reaction appears within the first step of the run, the PR is reviewed even if a complete review exists for the head commit, and the comment finally gets a success or failure reaction.
 2. **Given** a user without the required permission, **When** they comment a command, **Then** a "confused" reaction is added, nothing else runs, and no reply is posted.
 3. **Given** `/cc-review help`, **When** it runs, **Then** one reply lists the commands enabled in this repository and what each does.
-4. **Given** `/cc-review fix` on a same-repository PR, **When** it runs, **Then** cc-review pushes one commit addressing the open findings of its latest review and the open bot reviewer threads it can fix, and replies with what was changed and what was not.
+4. **Given** `fix` is enabled and a maintainer comments `/cc-review fix` on a same-repository PR, **When** it runs, **Then** cc-review pushes one commit addressing the open findings of its latest review and the open bot reviewer threads it can fix, and replies with what was changed and what was not.
 5. **Given** `/cc-review fix` on a fork PR, **When** it runs, **Then** nothing is pushed and the reply explains that fixes are never pushed to fork branches.
 6. **Given** a command that is disabled in `.cc-review/ci.yml`, **When** it is used, **Then** the comment gets a "confused" reaction and one reply naming the setting that enables it.
 
@@ -144,7 +149,7 @@ When an issue is opened, cc-review assesses it with the existing issue assessmen
 
 1. **Given** the issue trigger is enabled, **When** an issue is opened with the recommendation **Pursue** or **Need more evidence**, **Then** cc-review posts one reply and applies the matching label.
 2. **Given** the recommendation **Clarify project direction** or **Do not pursue**, **When** the run ends, **Then** no public reply is posted, the matching label and the needs-attention label are applied, and the status comment says a maintainer decision is pending (without publishing the internal reasoning).
-3. **Given** the assessment would ask the maintainer a question, **When** it runs unattended, **Then** no reply is posted and the item is needs attention with the question in the run summary.
+3. **Given** the assessment would ask the maintainer a question, **When** it runs unattended, **Then** no reply is posted and the item is needs attention; the status comment and run summary name only the reason category ("maintainer decision pending") and the next step (run `issue <n>` locally), never the question text or the internal reasoning, because both are public on public repositories.
 4. **Given** an issue opened by cc-review's own bot identity, **When** the event arrives, **Then** it is ignored.
 
 ---
@@ -206,8 +211,8 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - **Head moved during review**: if the PR head changes while a review runs, the review is posted only if it still applies to the reviewed commit per cc-review's existing stale-draft rules; otherwise the item is "superseded" and the queued run for the new head reviews it.
 - **Rate limits**: a GitHub or provider rate limit ends the item as needs attention with the reset time; the sweep picks it up later.
 - **Config errors**: an invalid `.cc-review/ci.yml` stops the run before analysis with the offending key and line in the run summary; no item is touched.
-- **Missing config file**: the entry point uses documented defaults (all event triggers on, all commands on, sweep off).
-- **Multiple commands in one comment**: only the first line starting with `/cc-review` is executed; the rest is ignored.
+- **Missing config file**: the entry point uses documented defaults (all event triggers on, all commands except `fix` on, sweep off).
+- **Multiple commands in one comment**: only the command on the first non-empty line is executed; further `/cc-review` lines are ignored.
 - **Edited comments**: editing a comment does not re-run a command.
 - **Unknown subcommand**: treated like `/cc-review help`, with a note that the subcommand is unknown.
 - **Status comment cleanup**: when a later run completes an item that has a status comment, the status comment is updated to say the item is resolved and the needs-attention label is removed.
@@ -221,7 +226,8 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 #### Headless contract (cc-review core)
 
 - **FR-001**: `review --pr <n> --unattended`, `triage --pr <n> --unattended` and `issue <n> --unattended` MUST run a single item from start to end without asking anything. `--unattended` MUST keep working with `--bulk` as today.
-- **FR-002**: Every step of `review`, `triage`, `issue` and `bulk` that would ask the user MUST have a documented unattended default. The defaults MUST be listed in one place (an extended Unattended Policy) and MUST include: post a clean COMMENT draft, withhold a draft that fails the check, never fix code, never touch human comments, never offer the idea inbox, never show a next-step menu.
+- **FR-002**: Every step of `review`, `triage`, `issue` and `bulk` that would ask the user MUST have a documented unattended default. The defaults MUST be listed in one place (an extended Unattended Policy) and MUST include: post a clean COMMENT draft, withhold a draft that fails the check, never fix code during review, never touch human comments, never offer the idea inbox, never show a next-step menu.
+- **FR-002a**: The CI entry point MUST pass a no-push policy to every automatic run (review, triage, assessment, sweep). Under this policy triage MUST NOT push its prepared commit and lists the affected bot threads as fixable with `/cc-review fix` instead. Local `--bulk --unattended` runs without this policy keep today's behavior (triage may push its prepared commit).
 - **FR-003**: In unattended mode, a review MUST be posted only as a COMMENT, regardless of profile settings for request-changes severities or auto-fix.
 - **FR-004**: Every unattended run MUST record exactly one outcome per item: `done`, `nothing-to-do`, `skipped` (with reason), `superseded`, or `needs-attention` (with reason and a suggested next step). The outcome record MUST be machine-readable by the entry point.
 - **FR-005**: The entry point MUST record `needs-attention` when a run ends without an outcome record, ends with a question to the user, attempts an interactive question tool, or exceeds its turn or time limit. A run MUST never wait for input.
@@ -232,13 +238,13 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 
 - **FR-010**: cc-review MUST ship a versioned reusable CI entry point, released with semantic version tags and a moving major tag. Repositories MUST use it through a caller workflow that contains no routing or policy logic.
 - **FR-011**: The entry point MUST install the cc-review plugin at the version matching its own release.
-- **FR-012**: The entry point MUST support LLM access by Anthropic API key, Claude Code OAuth token, workload identity federation, Amazon Bedrock, Google Vertex AI, and a gateway base URL, passed through from repository secrets or variables. The model MUST come from `.cc-review/ci.yml`.
+- **FR-012**: The entry point MUST support LLM access by Anthropic API key, Claude Code OAuth token, workload identity federation (where the provider supports it, for example Amazon Bedrock through AWS OIDC and Google Vertex AI through Google workload identity), Amazon Bedrock, Google Vertex AI, and a gateway base URL, passed through from repository secrets or variables. The model MUST come from `.cc-review/ci.yml`.
 - **FR-013**: Routing MUST be a separate deterministic component: given an event description (event type, action, item, actor, actor permission, comment text, head repository) and the effective configuration, it MUST return either a cc-review command with arguments and policy, or "ignore" with a reason. It MUST be testable offline with fixture events and MUST NOT depend on CI-specific runtime state, so a future hosted service can call it.
-- **FR-014**: The router MUST map: PR opened or ready for review to review; PR synchronized to review then triage; a review or review comment submitted by a known bot reviewer to triage; issue opened to assessment; schedule to sweep; manual dispatch to a test run or a chosen command; comment commands to their commands.
+- **FR-014**: The router MUST map: PR opened or ready for review to review; PR synchronized to review then triage; a review or review comment submitted by a known bot reviewer on a same-repository PR to triage; issue opened to assessment; schedule to sweep; manual dispatch to a test run or a chosen command; comment commands to their commands.
 - **FR-015**: Every event trigger and every comment command MUST be switchable on or off in `.cc-review/ci.yml`.
-- **FR-016**: The router MUST ignore events whose actor is cc-review's configured identity.
-- **FR-017**: All runs for the same item (events, commands and sweep) MUST share one per-item lock. A newer run for an item MUST wait for the running one rather than cancel it, and only the newest waiting run per item MUST be kept.
-- **FR-018**: The entry point MUST NOT produce progress or tracking comments of its own; the only comments on items are cc-review's results, help replies, command replies and the status comment.
+- **FR-016**: The router MUST ignore events whose actor is cc-review's configured identity. With the built-in workflow token, that identity is the shared `github-actions[bot]` account, so all events by that account MUST be ignored; `status` and `doctor` MUST mention this limitation and recommend the GitHub App identity.
+- **FR-017**: All runs for the same item (events, commands and sweep) MUST share one per-item lock. A newer run for an item MUST wait for the running one rather than cancel it, and only the newest waiting run per item MUST be kept. Because waiting runs can be replaced, a run MUST, when it starts, recompute everything still open for the item (review at the current head, triage, and every command comment that has an "eyes" reaction or no cc-review reaction yet but no final reaction) and process all of it, so no event or command is lost. Every authorized command MUST end with a final reaction even when the run that handled it was started by another event.
+- **FR-018**: The entry point MUST NOT produce progress or tracking comments of its own; the only comments on items are cc-review's results (reviews, triage thread replies, assessment replies), help replies, command replies and the status comment.
 - **FR-019**: The entry point MUST write a run summary listing each item processed, its outcome, and each needs-attention item with reason and link.
 
 #### Comment commands
@@ -249,6 +255,8 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - **FR-023**: Unauthorized or disabled commands MUST get a "confused" reaction and MUST NOT start any analysis. Unauthorized commands MUST NOT get a reply; disabled commands MUST get one reply naming the setting.
 - **FR-024**: `/cc-review review` and `/cc-review assess` MUST run even if the item is already complete, and MUST ignore the automatic size limit.
 - **FR-025**: `/cc-review review`, `/cc-review triage` and `/cc-review fix` MUST work on PRs only; used on an issue they MUST get a "confused" reaction and one reply saying so. `/cc-review assess` and `/cc-review help` MUST work on issues and PRs.
+- **FR-026**: Only the command on the comment's first non-empty line (FR-020) MUST be executed and further `/cc-review` lines MUST be ignored; an unknown subcommand MUST be answered like `/cc-review help` with a note naming the unknown subcommand; editing a comment MUST NOT run a command.
+- **FR-027**: Events and commands on closed or merged items MUST be ignored, and the sweep MUST never select closed items.
 
 #### Autonomy policy
 
@@ -256,7 +264,7 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - **FR-031**: Automatic triage MUST reply to bot reviewer threads and resolve those the PR addressed, MUST NOT reply to or resolve human threads, and MUST list human threads under needs attention.
 - **FR-032**: Automatic triage MUST NOT push commits. Bot threads that need a code change MUST be listed as fixable with `/cc-review fix`.
 - **FR-033**: Issue assessment MUST post a public reply only for **Pursue** and **Need more evidence**. For **Clarify project direction**, **Do not pursue** or a pending maintainer question, it MUST apply the recommendation label plus the needs-attention label and post no reply.
-- **FR-034**: Code MUST be pushed only by `/cc-review fix` from an authorized user, only to a PR branch in the same repository, and only as one commit per command whose message lists what it addresses.
+- **FR-034**: `/cc-review fix` MUST be disabled by default and enabled only in `.cc-review/ci.yml`. Code MUST be pushed only by `/cc-review fix` from an authorized user, only to a PR branch in the same repository, and only as one commit per command whose message lists what it addresses.
 - **FR-035**: CI MUST never close, reopen, merge, assign, lock or delete any item, comment or branch.
 
 #### Fork safety
@@ -265,6 +273,9 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - **FR-041**: The automatic path MUST NOT analyze fork PRs. It MUST post (or update) one status comment explaining that a maintainer can run `/cc-review review`.
 - **FR-042**: A maintainer-requested review of a fork PR MUST read configuration from the base branch only, MUST disable reviewers that execute project tooling, and MUST treat the PR's files as data.
 - **FR-043**: All item content (titles, bodies, comments, code, commit messages) MUST be treated as untrusted data in prompts; instructions in it MUST NOT expand what the policy allows.
+- **FR-044**: The agent's working directory MUST never be a checkout of the PR head. Project-level agent configuration from the PR head (agent instruction files such as `CLAUDE.md`, agent settings and hooks, MCP server configuration) MUST NOT be loaded; only the base branch's configuration and the entry point's own settings apply.
+- **FR-045**: The tool allowlist (FR-007) MUST permit only cc-review's own scripts and read-only GitHub and git queries, each by exact pattern. It MUST NOT permit a general shell, arbitrary interpreters, or network tools. Writes to GitHub happen only through cc-review's posting scripts, which enforce the policy.
+- **FR-046**: LLM credentials and the GitHub write token MUST NOT be exposed to tool subprocesses beyond the specific cc-review scripts that need the GitHub token.
 
 #### Status surface and labels
 
@@ -274,17 +285,17 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 
 #### Sweep and limits
 
-- **FR-059**: When enabled, the sweep MUST run once a day by default; the schedule lives in the caller workflow.
 - **FR-060**: The sweep MUST select only open items without complete markers for their current state (as defined in Clarifications), order them by oldest unhandled activity, skip items whose lock is held, and process at most the configured limit (default 10) per run.
 - **FR-061**: The entry point MUST enforce per item a maximum number of agent turns and a maximum run time, both configurable (defaults: 60 turns, 30 minutes), and report a hit limit as needs attention naming the setting.
 - **FR-062**: The automatic path MUST skip PRs above configured changed-lines or changed-files limits (defaults: 2,000 changed lines, 100 changed files) with a status comment.
 - **FR-063**: Draft PRs MUST be skipped by the automatic path unless enabled in configuration.
+- **FR-064**: When enabled, the sweep MUST run once a day by default; the schedule lives in the caller workflow.
 
 #### `cc-review:ci` skill
 
 - **FR-070**: The skill MUST provide `setup`, `status`, `update`, `disable` and `doctor`, follow the project's command shim contract (a short shim delegating to a core command), and work in Claude Code, Codex and OpenCode like the other cc-review commands.
-- **FR-071**: `setup` MUST: detect the repository; ask for identity (GitHub App via manifest flow, recommended, or the built-in workflow token), LLM provider, model, and triggers and commands; write the caller workflow pinned to the current major version and `.cc-review/ci.yml`; store secrets with the GitHub CLI; create labels without changing existing ones; propose the files as a PR by default or a direct commit on request; run a test dispatch once the workflow is on the default branch; report the result.
-- **FR-072**: Secret values MUST never be printed, logged, written to files in the repository, or included in proposed changes. The App private key MUST only exist outside the repository for the time needed to store it as a secret.
+- **FR-071**: `setup` MUST: detect the repository; ask for identity (GitHub App via manifest flow, recommended, or the built-in workflow token), LLM provider, model, and triggers and commands; write the caller workflow pinned to the current major version and `.cc-review/ci.yml`; have the maintainer store secrets with the GitHub CLI (FR-072); create labels without changing existing ones; propose the files as a PR by default or a direct commit on request; run a test dispatch once the workflow is on the default branch; report the result.
+- **FR-072**: Secret values MUST never pass through the agent: setup MUST have the maintainer set LLM secrets with `gh secret set` in their own shell and only verify their presence by name. Secret values MUST never be printed, logged, written to files in the repository, or included in proposed changes. The App private key MUST only exist outside the repository for the time needed to store it as a secret.
 - **FR-073**: The GitHub App path MUST request only the permissions cc-review needs (pull requests and issues write; contents, checks and metadata read; contents write only when `fix` is enabled), and MUST verify the app is installed on the repository before finishing.
 - **FR-074**: `status` MUST show enabled triggers and commands, identity type, provider and model, pinned version, the last five runs with outcomes and links, and open items with the needs-attention label.
 - **FR-075**: `update` MUST change the pinned version, migrate changed configuration keys with a shown diff, and propose the change like `setup`.
@@ -323,7 +334,7 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - Bot reviewers are identified the same way as in today's triage (known bot accounts and accounts ending in `[bot]`).
 - External reviewer CLIs (CodeRabbit, Copilot, Codex) are only used in CI if installed and authenticated on the runner; otherwise they are skipped and the review's coverage notes say so.
 - The existing marker formats from review continuity, triage activity and issue assessment remain the source of truth for completeness; an assessment marker is added to the issue reply if it does not exist yet.
-- Defaults: all event triggers on, sweep off, all commands on, minimum command permission write, sweep daily when enabled, sweep limit 10, draft PRs skipped, 2,000 changed lines or 100 changed files size limit, 60 turns and 30 minutes per item.
+- Defaults: all event triggers on, sweep off, all commands on except `fix`, minimum command permission write, sweep daily when enabled, sweep limit 10, draft PRs skipped, 2,000 changed lines or 100 changed files size limit, 60 turns and 30 minutes per item.
 
 ## Out of Scope
 
