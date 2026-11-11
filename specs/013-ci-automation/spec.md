@@ -32,6 +32,14 @@ Decided approach (from the brainstorm): a central reusable entry point built on 
 - **Ephemeral runners**: markers on the item carry all cross-run state. Per-run working state (for example the bulk run directory) lives only for the duration of a run; an interrupted run is not resumed, the next event or sweep selects the incomplete item again.
 - **`/cc-review fix`**: pushes one fix commit to the PR branch (same-repository branches only). cc-review does not loop on the CI result of its own push; a failing check after a fix shows up in the next review of that head commit and in the status comment.
 
+### Session 2026-11-11
+
+- Q: Bot reviewers often comment minutes after a push; what starts triage so their threads are not missed? → A: Triage runs on PR pushes and also when a known bot reviewer submits a review or review comment on the PR (same per-item lock, so bursts collapse into one waiting run).
+- Q: What are the default per-item limits? → A: 60 agent turns and 30 minutes per item; the automatic path skips PRs above 2,000 changed lines or 100 changed files; sweep limit 10 items per run.
+- Q: When the sweep is enabled, how often does it run by default? → A: Once a day; the schedule is set in the caller workflow and can be changed there.
+- Q: What happens when a PR-only command (`review`, `triage`, `fix`) is used on an issue? → A: A "confused" reaction and one reply saying the command works on PRs only; `assess` and `help` work on issues and PRs.
+- Q: What happens when a label cc-review needs is missing (setup skipped or labels deleted)? → A: The entry point creates the missing label with the default color on first use and notes it in the run summary.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Every new PR gets a review without anyone at a terminal (Priority: P1)
@@ -117,9 +125,10 @@ Bot reviewers (for example CodeRabbit or Copilot) leave threads on a PR. After t
 **Acceptance Scenarios**:
 
 1. **Given** the triage trigger is enabled, **When** a PR with open bot reviewer threads receives a push, **Then** triage runs after the review of that push in the same item lock.
-2. **Given** a bot thread the new commits addressed, **When** triage runs, **Then** cc-review replies with how it was addressed and resolves the thread.
-3. **Given** a human reviewer thread, **When** triage runs, **Then** it is not replied to or resolved, and the status comment lists it with file, line and author.
-4. **Given** triage runs automatically, **When** a bot thread asks for a code change, **Then** no commit is pushed; the thread is listed as fixable with `/cc-review fix`.
+2. **Given** the triage trigger is enabled, **When** a known bot reviewer submits a review or review comment on a PR, **Then** a triage run for that PR is queued in the item lock, and several bot comments in a short time lead to at most one waiting run.
+3. **Given** a bot thread the new commits addressed, **When** triage runs, **Then** cc-review replies with how it was addressed and resolves the thread.
+4. **Given** a human reviewer thread, **When** triage runs, **Then** it is not replied to or resolved, and the status comment lists it with file, line and author.
+5. **Given** triage runs automatically, **When** a bot thread asks for a code change, **Then** no commit is pushed; the thread is listed as fixable with `/cc-review fix`.
 
 ---
 
@@ -225,7 +234,7 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - **FR-011**: The entry point MUST install the cc-review plugin at the version matching its own release.
 - **FR-012**: The entry point MUST support LLM access by Anthropic API key, Claude Code OAuth token, workload identity federation, Amazon Bedrock, Google Vertex AI, and a gateway base URL, passed through from repository secrets or variables. The model MUST come from `.cc-review/ci.yml`.
 - **FR-013**: Routing MUST be a separate deterministic component: given an event description (event type, action, item, actor, actor permission, comment text, head repository) and the effective configuration, it MUST return either a cc-review command with arguments and policy, or "ignore" with a reason. It MUST be testable offline with fixture events and MUST NOT depend on CI-specific runtime state, so a future hosted service can call it.
-- **FR-014**: The router MUST map: PR opened or ready for review to review; PR synchronized to review then triage; issue opened to assessment; schedule to sweep; manual dispatch to a test run or a chosen command; comment commands to their commands.
+- **FR-014**: The router MUST map: PR opened or ready for review to review; PR synchronized to review then triage; a review or review comment submitted by a known bot reviewer to triage; issue opened to assessment; schedule to sweep; manual dispatch to a test run or a chosen command; comment commands to their commands.
 - **FR-015**: Every event trigger and every comment command MUST be switchable on or off in `.cc-review/ci.yml`.
 - **FR-016**: The router MUST ignore events whose actor is cc-review's configured identity.
 - **FR-017**: All runs for the same item (events, commands and sweep) MUST share one per-item lock. A newer run for an item MUST wait for the running one rather than cancel it, and only the newest waiting run per item MUST be kept.
@@ -239,6 +248,7 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - **FR-022**: Every authorized command MUST get an "eyes" reaction as the first action of the run, and a final success ("+1") or failure ("confused") reaction. A failed command MUST also get one reply with the reason and the next step.
 - **FR-023**: Unauthorized or disabled commands MUST get a "confused" reaction and MUST NOT start any analysis. Unauthorized commands MUST NOT get a reply; disabled commands MUST get one reply naming the setting.
 - **FR-024**: `/cc-review review` and `/cc-review assess` MUST run even if the item is already complete, and MUST ignore the automatic size limit.
+- **FR-025**: `/cc-review review`, `/cc-review triage` and `/cc-review fix` MUST work on PRs only; used on an issue they MUST get a "confused" reaction and one reply saying so. `/cc-review assess` and `/cc-review help` MUST work on issues and PRs.
 
 #### Autonomy policy
 
@@ -260,13 +270,14 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 
 - **FR-050**: Each item MUST have at most one cc-review status comment, created only when the item needs attention or has a notice (fork notice, size skip, failure), and edited in place on later runs.
 - **FR-051**: Items in needs-attention state MUST carry the needs-attention label; the label MUST be removed and the status comment updated to "resolved" when a later run completes the item.
-- **FR-052**: The default labels MUST be: needs attention, and one per issue recommendation (pursue, needs evidence, needs direction, not planned). Label names and colors MUST be configurable.
+- **FR-052**: The default labels MUST be: needs attention, and one per issue recommendation (pursue, needs evidence, needs direction, not planned). Label names and colors MUST be configurable. A label that is missing when needed MUST be created with its default color on first use and noted in the run summary.
 
 #### Sweep and limits
 
+- **FR-059**: When enabled, the sweep MUST run once a day by default; the schedule lives in the caller workflow.
 - **FR-060**: The sweep MUST select only open items without complete markers for their current state (as defined in Clarifications), order them by oldest unhandled activity, skip items whose lock is held, and process at most the configured limit (default 10) per run.
-- **FR-061**: The entry point MUST enforce per item a maximum number of agent turns and a maximum run time, both configurable with documented defaults, and report a hit limit as needs attention naming the setting.
-- **FR-062**: The automatic path MUST skip PRs above configured changed-lines or changed-files limits with a status comment.
+- **FR-061**: The entry point MUST enforce per item a maximum number of agent turns and a maximum run time, both configurable (defaults: 60 turns, 30 minutes), and report a hit limit as needs attention naming the setting.
+- **FR-062**: The automatic path MUST skip PRs above configured changed-lines or changed-files limits (defaults: 2,000 changed lines, 100 changed files) with a status comment.
 - **FR-063**: Draft PRs MUST be skipped by the automatic path unless enabled in configuration.
 
 #### `cc-review:ci` skill
@@ -312,7 +323,7 @@ A contributor opens a PR from a fork. cc-review never runs the fork's code in a 
 - Bot reviewers are identified the same way as in today's triage (known bot accounts and accounts ending in `[bot]`).
 - External reviewer CLIs (CodeRabbit, Copilot, Codex) are only used in CI if installed and authenticated on the runner; otherwise they are skipped and the review's coverage notes say so.
 - The existing marker formats from review continuity, triage activity and issue assessment remain the source of truth for completeness; an assessment marker is added to the issue reply if it does not exist yet.
-- Defaults: all event triggers on, sweep off, all commands on, minimum command permission write, sweep limit 10, draft PRs skipped, size limits and turn/time limits documented in the config template.
+- Defaults: all event triggers on, sweep off, all commands on, minimum command permission write, sweep daily when enabled, sweep limit 10, draft PRs skipped, 2,000 changed lines or 100 changed files size limit, 60 turns and 30 minutes per item.
 
 ## Out of Scope
 
