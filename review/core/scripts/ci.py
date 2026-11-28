@@ -310,6 +310,12 @@ def checks_ok(s):
             and all(c.get('state') == 'success' for c in s.get('statuses', [])))
 
 
+def check_name(name):
+    """A third-party check name as bounded inline code, so it cannot mention, link or format."""
+    text = ' '.join(str(name).replace('`', '').split())
+    return '`' + (text[:57] + '...' if len(text) > 60 else text) + '`'
+
+
 def check_summary(s):
     """One deterministic phrase on the check state a review was published at."""
     groups = {'failed': [], 'pending': [], 'passed': []}
@@ -323,7 +329,7 @@ def check_summary(s):
     parts = []
     for group, names in groups.items():
         if not names: continue
-        named = [str(n) for n in names if n]
+        named = [check_name(n) for n in names if n]
         listed = named[:5] + ([f'+{len(named) - 5} more'] if len(named) > 5 else [])
         parts.append(f'{len(names)} {group}' + (f" ({', '.join(listed)})" if listed and group != 'passed' else ''))
     return 'Checks at review time: ' + (', '.join(parts) if parts else 'none')

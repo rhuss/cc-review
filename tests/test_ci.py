@@ -423,9 +423,17 @@ class PolicyTests(unittest.TestCase):
                         {'name': 'test (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
                         {'status': 'completed', 'conclusion': 'success'}],
              'statuses': [{'context': 'ci/legacy', 'state': 'success'}, {'context': 'ci/old', 'state': 'error'}]}
-        self.assertEqual('Checks at review time: 2 failed (lint, ci/old), 2 pending (test (macos-latest), docs), 3 passed', summary(s))
+        self.assertEqual('Checks at review time: 2 failed (`lint`, `ci/old`), 2 pending (`test (macos-latest)`, `docs`), 3 passed', summary(s))
         many = {'checks': [{'name': f'c{i}', 'status': 'in_progress', 'conclusion': None} for i in range(7)], 'statuses': []}
-        self.assertEqual('Checks at review time: 7 pending (c0, c1, c2, c3, c4, +2 more)', summary(many))
+        self.assertEqual('Checks at review time: 7 pending (`c0`, `c1`, `c2`, `c3`, `c4`, +2 more)', summary(many))
+
+    def test_check_summary_renders_untrusted_names_inert(self):
+        # Fork workflows choose their own job names; the publisher must not post them as markdown.
+        hostile = '@octo/team [x](https://e.vil)\n</sub> **LGTM** `x`'
+        s = {'checks': [{'name': hostile, 'status': 'completed', 'conclusion': 'failure'},
+                        {'name': 'n' * 100, 'status': 'in_progress', 'conclusion': None}], 'statuses': []}
+        self.assertEqual('Checks at review time: 1 failed (`@octo/team [x](https://e.vil) </sub> **LGTM** x`), '
+                         '1 pending (`' + 'n' * 57 + '...`)', self.ci.check_summary(s))
 
     def test_assessment_requires_structured_assessment(self):
         for proposal in ({'status': 'completed', 'reason': '', 'body': 'Thanks', 'labels': ['pursue']},
@@ -572,7 +580,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual('completed', result['state'])
         self.assertEqual(1, len([p for m, url, p in self.api.calls if m == 'POST' and url.endswith('/reviews')]))
         summary = self.ci.read_summary(self.api.evidence['comments'][0]['body'])
-        self.assertIn('Checks at review time: 1 pending (test (macos-latest))', summary)
+        self.assertIn('Checks at review time: 1 pending (`test (macos-latest)`)', summary)
 
     def test_automatic_triage_skips_without_open_bot_threads(self):
         self.assertIsNone(self.worker.prepare(self.request('triage')))

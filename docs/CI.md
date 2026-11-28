@@ -295,7 +295,7 @@ until its expiry.
 
 Common remedies:
 
-- Failed/pending checks: fix or wait for those checks, then rerun the command.
+- Fix refused for failed/pending checks: fix or wait for those checks, then rerun `/cc-review fix`.
 - Changed head/conversation: rerun against current evidence.
 - Missing credentials, labels or permissions: run `cc-review:ci doctor` and follow
   its specific setting/secret/grant instructions.
