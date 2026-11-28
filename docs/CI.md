@@ -77,8 +77,10 @@ The bot reacts on the command comment:
 
 ## Unattended policy
 
-Reviews use COMMENT, never approval or request changes. Pending or failed checks
-withhold review/fix publication. A reply or resolve that GitHub refuses on one
+Reviews use COMMENT, never approval or request changes. Reviews publish
+regardless of other checks and state their status at review time. Fixes are
+refused, before any model run, while checks are failed or pending. cc-review's
+own jobs never count as checks. A reply or resolve that GitHub refuses on one
 thread does not stop the others; the status names the failed threads, and the
 run log has GitHub's message. Triage touches bot reviewer threads only; human
 threads appear under needs attention. Assessment never closes or assigns issues.

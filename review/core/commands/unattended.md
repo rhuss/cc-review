@@ -9,7 +9,8 @@ context, unavailable tools or a consequential unresolved judgment becomes
 ## Fixed policy
 
 - Review: prepare and check the existing review draft; publish COMMENT only.
-  Failed or pending checks withhold publication. Never approve or request changes.
+  Other checks do not withhold publication; the publisher states their status in
+  the review. Never approve or request changes.
 - Triage: no code changes; reply to bot reviewer threads only. Resolve only exact
   threads proven addressed by current code and complete conversation evidence.
   Human comments are untouched and listed under needs attention.
