@@ -959,6 +959,34 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(({}, False), API().file_contents('acme/widget', 'a'*40, ['src/app.py'], 2))
         self.assertFalse(ci.checks_ok(result))
 
+    def test_pr_snapshot_excludes_cc_review_checks_from_any_run(self):
+        ci = self.ci
+        runs = 'https://github.com/acme/widget/actions/runs/'
+        class API(ci.GitHub):
+            def call(self, method, path, payload=None):
+                if path.endswith('/issues/7'): return {'pull_request': {}}
+                if path.endswith('/pulls/7'): return snapshot()['item']
+                if '/comments?' in path: return []
+                if '/check-runs?' in path:
+                    return {'check_runs': [
+                        {'name': 'cc-review / item', 'status': 'completed', 'conclusion': 'failure', 'details_url': runs + '999/job/1'},
+                        {'name': 'cc-review / select', 'status': 'completed', 'conclusion': 'success', 'details_url': runs + '999/job/2'},
+                        {'name': 'test (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success', 'details_url': runs + '555/job/3'},
+                        {'status': 'completed', 'conclusion': 'success', 'details_url': runs + '556/job/4'}]}
+                if path.endswith('/status'): return {'statuses': []}
+                if '/files?' in path: return [{'filename': 'src/app.py', 'status': 'modified', 'patch': '+fixed', 'changes': 1}]
+                if path == 'graphql': return {'data': {'repository': {'pullRequest': {'reviewThreads': {'pageInfo': {'hasNextPage': False}, 'nodes': []}}}}}
+                raise AssertionError(path)
+        before = os.environ.get('GITHUB_RUN_ID')
+        os.environ['GITHUB_RUN_ID'] = '123'
+        try: result = API().snapshot('acme/widget', 7, 100000, operation='review')
+        finally:
+            if before is None: os.environ.pop('GITHUB_RUN_ID', None)
+            else: os.environ['GITHUB_RUN_ID'] = before
+        # An earlier run's red cc-review job must not withhold a later attempt on the same head.
+        self.assertEqual(['test (ubuntu-latest)', None], [c.get('name') for c in result['checks']])
+        self.assertTrue(ci.checks_ok(result))
+
 
 class CLITests(unittest.TestCase):
     def test_real_prepare_finish_issue_roundtrip_and_missing_result(self):

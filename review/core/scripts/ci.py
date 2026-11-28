@@ -37,6 +37,7 @@ TERMINAL = {'completed', 'skipped', 'needs_attention'}
 MODES = ('auto', 'on-demand', 'off')
 ON_DEMAND_ONLY = ('fix', 'help')  # never started automatically
 AUTOMATIC_SOURCES = ('event', 'sweep')
+OWN_CHECK_PREFIX = 'cc-review / '  # check runs of the managed caller job `cc-review`
 STATUS_PREFIX = '<!-- cc-review:ci:v1 '
 SUMMARY_START = '<!-- cc-review:summary:v1 -->'
 SUMMARY_END = '<!-- /cc-review:summary:v1 -->'
@@ -441,9 +442,10 @@ class GitHub:
         sha = item['head']['sha']
         result['checks'] = self.pages(f'{root}/commits/{sha}/check-runs', 'check_runs')
         result['statuses'] = self.call('GET', f'{root}/commits/{sha}/status').get('statuses', [])
-        # A workflow must not wait for its own still-running check.
+        # No cc-review job, from this run or an earlier one, gates a later attempt.
         own = re.compile('/actions/runs/' + re.escape(os.environ.get('GITHUB_RUN_ID', 'no-run')) + r'(?:/|$)')
-        result['checks'] = [c for c in result['checks'] if not own.search(c.get('details_url') or '')]
+        result['checks'] = [c for c in result['checks'] if not own.search(c.get('details_url') or '')
+                            and not (c.get('name') or '').startswith(OWN_CHECK_PREFIX)]
         files = self.pages(f'{root}/pulls/{number}/files')
         result['files'] = files
         result['diff'] = '\n'.join(json.dumps({'path': f['filename'], 'status': f['status'], 'patch': f.get('patch')}) for f in files)
