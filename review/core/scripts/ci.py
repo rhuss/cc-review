@@ -310,6 +310,25 @@ def checks_ok(s):
             and all(c.get('state') == 'success' for c in s.get('statuses', [])))
 
 
+def check_summary(s):
+    """One deterministic phrase on the check state a review was published at."""
+    groups = {'failed': [], 'pending': [], 'passed': []}
+    for c in s.get('checks', []):
+        group = ('pending' if c.get('status') != 'completed' else
+                 'passed' if c.get('conclusion') in {'success', 'neutral', 'skipped'} else 'failed')
+        groups[group].append(c.get('name'))
+    for c in s.get('statuses', []):
+        state = c.get('state')
+        groups['passed' if state == 'success' else 'pending' if state == 'pending' else 'failed'].append(c.get('context'))
+    parts = []
+    for group, names in groups.items():
+        if not names: continue
+        named = [str(n) for n in names if n]
+        listed = named[:5] + ([f'+{len(named) - 5} more'] if len(named) > 5 else [])
+        parts.append(f'{len(names)} {group}' + (f" ({', '.join(listed)})" if listed and group != 'passed' else ''))
+    return 'Checks at review time: ' + (', '.join(parts) if parts else 'none')
+
+
 def bot_thread(t):
     nodes = t.get('comments', {}).get('nodes', [])
     return bool(nodes and ((nodes[0].get('author') or {}).get('login', '').endswith('[bot]') or
@@ -630,7 +649,8 @@ class Coordinator:
                     reason = (reason.strip() + ' ' if reason.strip() else '') + f"{repaired} dash{'' if repaired == 1 else 'es'} replaced before posting."
                 if request['operation'] == 'review':
                     review_summary = (sanitize_summary(proposal['body'].strip()) +
-                                      f"\n\n<sub>Reviewed at `{request['fingerprint'][:7]}` · [run]({self.run_url})</sub>")
+                                      f"\n\n<sub>Reviewed at `{request['fingerprint'][:7]}` · [run]({self.run_url}) · "
+                                      f"{sanitize_summary(check_summary(latest))}</sub>")
                     # Save the text before the PR review links to it, so a later failure cannot lose it.
                     self.status(latest, request, 'running', 'Publishing review.', summary=review_summary)
                 outcome = self.publish(request, latest, proposal)

@@ -414,6 +414,19 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(self.ci.CIError):
                 self.ci.validate_proposal(self.request('fix', source='comment', comment_id=90), s, copy.deepcopy(fix), self.config)
 
+    def test_check_summary_groups_and_bounds_names(self):
+        summary = self.ci.check_summary
+        self.assertEqual('Checks at review time: none', summary({'checks': [], 'statuses': []}))
+        s = {'checks': [{'name': 'lint', 'status': 'completed', 'conclusion': 'failure'},
+                        {'name': 'test (macos-latest)', 'status': 'in_progress', 'conclusion': None},
+                        {'name': 'docs', 'status': 'queued', 'conclusion': None},
+                        {'name': 'test (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                        {'status': 'completed', 'conclusion': 'success'}],
+             'statuses': [{'context': 'ci/legacy', 'state': 'success'}, {'context': 'ci/old', 'state': 'error'}]}
+        self.assertEqual('Checks at review time: 2 failed (lint, ci/old), 2 pending (test (macos-latest), docs), 3 passed', summary(s))
+        many = {'checks': [{'name': f'c{i}', 'status': 'in_progress', 'conclusion': None} for i in range(7)], 'statuses': []}
+        self.assertEqual('Checks at review time: 7 pending (c0, c1, c2, c3, c4, +2 more)', summary(many))
+
     def test_assessment_requires_structured_assessment(self):
         for proposal in ({'status': 'completed', 'reason': '', 'body': 'Thanks', 'labels': ['pursue']},
                          assess_proposal(recommendation='unknown'), assess_proposal(kind='bug')):
@@ -551,6 +564,15 @@ class PublisherTests(unittest.TestCase):
         body = self.api.evidence['comments'][0]['body']
         self.assertEqual(summary, self.ci.read_summary(body))
         self.assertIn('**Running:** triage', body)
+
+    def test_review_summary_states_check_status(self):
+        self.api.evidence['checks'] = [{'name': 'test (macos-latest)', 'status': 'in_progress', 'conclusion': None}]
+        context = self.worker.prepare(self.request())
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(1, len([p for m, url, p in self.api.calls if m == 'POST' and url.endswith('/reviews')]))
+        summary = self.ci.read_summary(self.api.evidence['comments'][0]['body'])
+        self.assertIn('Checks at review time: 1 pending (test (macos-latest))', summary)
 
     def test_automatic_triage_skips_without_open_bot_threads(self):
         self.assertIsNone(self.worker.prepare(self.request('triage')))
