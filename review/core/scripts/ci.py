@@ -302,6 +302,9 @@ def read_status(comments, bot):
     return None, {}
 
 
+CHECKS_PENDING = 'Checks failed or pending; wait for successful checks and retry.'
+
+
 def checks_ok(s):
     return (all(c.get('status') == 'completed' and c.get('conclusion') in {'success', 'neutral', 'skipped'} for c in s.get('checks', []))
             and all(c.get('state') == 'success' for c in s.get('statuses', [])))
@@ -337,8 +340,9 @@ def validate_proposal(request, snapshot, proposal, config):
     for key, permitted in (('labels', op == 'assess'), ('assessment', op == 'assess'), ('replies', op == 'triage'),
                            ('files', op == 'fix'), ('fixed_threads', op == 'fix'), ('summary', op == 'fix')):
         if proposal.get(key) and not permitted: raise CIError('Mutation outside operation policy: ' + key)
-    if op in {'review', 'fix'} and not checks_ok(snapshot):
-        raise CIError('Checks failed or pending; wait for successful checks and retry.')
+    # Fix pushes commits; a COMMENT review approves nothing, so only fix is gated.
+    if op == 'fix' and not checks_ok(snapshot):
+        raise CIError(CHECKS_PENDING)
     if op in {'review', 'assess'} and not proposal.get('body', '').strip(): raise CIError('Missing result text; inspect the run and retry.')
     if op == 'assess':
         if 'assessment' not in proposal:
@@ -591,7 +595,10 @@ class Coordinator:
                     and not any(bot_thread(t) and not t.get('isResolved') for t in snapshot['threads'])):
                 return None  # nothing for an automatic triage to answer; spend no model run
             if not snapshot['complete']: raise CIError('Evidence or diff exceeds limits; inspect manually or raise limits.diff_bytes.')
-            if request['operation'] == 'fix': self.fix_evidence(snapshot, request)
+            if request['operation'] == 'fix':
+                # Refuse before the model run; finish checks again on the fresh snapshot.
+                if not checks_ok(snapshot): raise CIError(CHECKS_PENDING)
+                self.fix_evidence(snapshot, request)
             self.status(snapshot, request, 'running', 'Processing unattended.')
         except CIError as error:
             context['terminal'] = self.status(snapshot, request, 'needs_attention', str(error))

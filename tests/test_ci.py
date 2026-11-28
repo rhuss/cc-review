@@ -404,13 +404,15 @@ class PolicyTests(unittest.TestCase):
             value = self.ci.project_evidence(project)
             self.assertEqual({'README.md': 'Project purpose'}, value)
 
-    def test_review_withholds_failed_or_pending_checks(self):
+    def test_review_ignores_checks_but_fix_is_gated(self):
         p = {'status': 'completed', 'reason': '', 'body': 'A review'}
-        self.ci.validate_proposal(self.request(), snapshot(), p, self.config)
+        fix = {'status': 'completed', 'reason': '', 'files': [{'path': 'src/app.py', 'content': 'fixed'}]}
         for check in ({'status': 'completed', 'conclusion': 'failure'}, {'status': 'in_progress', 'conclusion': None}):
             s = snapshot(); s['checks'] = [check]
+            # A COMMENT review approves nothing, so other checks never withhold it.
+            self.assertEqual(p, self.ci.validate_proposal(self.request(), s, dict(p), self.config))
             with self.assertRaises(self.ci.CIError):
-                self.ci.validate_proposal(self.request(), s, p, self.config)
+                self.ci.validate_proposal(self.request('fix', source='comment', comment_id=90), s, copy.deepcopy(fix), self.config)
 
     def test_assessment_requires_structured_assessment(self):
         for proposal in ({'status': 'completed', 'reason': '', 'body': 'Thanks', 'labels': ['pursue']},
@@ -635,6 +637,14 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(self.ci.CIError):
             self.ci.validate_proposal(context['request'], dict(context['snapshot'], file_contents={'bin/tool': 'old'}),
                 {'status': 'completed', 'reason': '', 'fixed_threads': ['T1'], 'files': [{'path': 'bin/tool', 'content': 'new'}]}, self.config)
+
+    def test_fix_with_pending_checks_refused_before_model_run(self):
+        self.api.evidence['checks'] = [{'name': 'test', 'status': 'in_progress', 'conclusion': None}]
+        self.api.command_comments[91] = {'body': '/cc-review fix', 'user': {'login': 'alice'}}
+        context = self.worker.prepare(self.request('fix', source='comment', comment_id=91, comment_kind='issue'))
+        self.assertEqual('needs_attention', context['terminal']['state'])
+        self.assertIn('Checks failed or pending', context['terminal']['reason'])
+        self.assertEqual([], self.api.fetched)  # no fix files fetched, no model run prepared
 
     def test_fix_summary_is_short_text_and_only_for_fix(self):
         s = dict(snapshot(), file_contents={'bin/tool': 'old'})
