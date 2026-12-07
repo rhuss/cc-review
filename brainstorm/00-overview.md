@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-11-23
+Last updated: 2026-12-07
 
 ## Sessions
 
@@ -25,6 +25,7 @@ Last updated: 2026-11-23
 | 17 | 2026-11-23 | bulk-issue-assessment | spec-created | 014 | - |
 | 18 | 2026-11-23 | bulk-runner-scripts | idea | - | - |
 | 19 | 2026-11-24 | external-finding-verification | idea | - | - |
+| 20 | 2026-12-07 | reply-command | active | - | - |
 
 ## Open Threads
 
@@ -129,6 +130,13 @@ Last updated: 2026-11-23
 - Does network access for Codex in trusted checkouts widen the attack surface beyond the trust model of #05? (from #19)
 - How is "the tool tried and failed to verify" detected across tools with different log formats? (from #19)
 - How is the cross-vendor value of external tools protected from a Skeptic that marks them weak on judgment alone? (from #19)
+- How does `issue` hand its draft to `reply` (file, run directory, argument), and how does `reply` present a draft it did not write? (from #20)
+- How is "rewording that keeps the meaning" bounded in practice, and how is a difference between approved and posted text shown? (from #20)
+- Does a batch whose only actions were replies end the tour (step 6d), or may the tour still offer the next five? (from #20)
+- How does `reply` read the thread (reuse the inbox collector's GraphQL helper or its own query), and what bounds apply to long threads? (from #20)
+- Two approval rules now exist: strict in `issue --bulk`, softer in `reply`. Revisit with #18 (approach C). (from #20)
+- Does the new spec amend spec 012 in place, or supersede its tour sections? (from #20)
+- Command name and argument forms (`reply issue#210`, URL, `--repo`), and how a specific Discussion comment is targeted. (from #20)
 
 ## Parked Ideas
 
