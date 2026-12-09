@@ -11,11 +11,14 @@ cc-review:review/config/profiles/ci.yml:1-30
 cc-review:review/skills/review/SKILL.md:46
 cc-review:review/skills/triage/SKILL.md:37
 cc-review:review/skills/issue/SKILL.md:4,21
+cc-review:review/skills/reply/SKILL.md:4
+cc-review:review/core/commands/reply.md:18-30
+cc-review:review/core/commands/reply.md:112-135
 cc-review:review/core/commands/review.md:33-38
 cc-review:review/core/commands/triage.md:39-44
 -->
 
-Every flag for the four cc-review commands, and what each bundled profile sets. The tables follow the flag descriptions in the project README and the command definitions at the pinned version. For how to use these commands, see [Review your changes](../using/review.md), [Triage pull request comments](../using/triage.md), and [Inbox and issue assessment](../using/inbox-and-issue.md).
+Every flag for the five cc-review commands, and what each bundled profile sets. The tables follow the flag descriptions in the project README and the command definitions at the pinned version. For how to use these commands, see [Review your changes](../using/review.md), [Triage pull request comments](../using/triage.md), and [Inbox and issue assessment](../using/inbox-and-issue.md).
 
 ## review
 
@@ -90,6 +93,28 @@ Arguments and options for the `issue` command. The command takes an issue target
 
 > [!NOTE]
 > Issue assessment works on GitHub.com only, requires an explicit issue target, and rejects pull requests.
+
+## reply
+
+Arguments and options for the `reply` command. The command takes exactly one target.
+
+| Argument or option | Behavior |
+|--------------------|----------|
+| `<target>` | `issue#N`, `pr#N`, `discussion#N`, or the item URL. A URL can carry a comment anchor: `#discussioncomment-N` answers that Discussion comment; `#issuecomment-N` or `#pullrequestreview-N` marks the conversation comment being answered. Bare numbers, a number of another type, and inline review comments are refused. |
+| `--repo owner/name` | Repository for typed references. Default follows the invoking `gh` repository context; a URL selects its own repository, and a `--repo` that disagrees with it is refused. |
+| `--draft-file PATH` | Start from this draft and keep its voice (the `issue` hand-off uses it). |
+| `--since TIME` | Before the first approval, show what changed in the thread after this ISO 8601 time (the `issue` hand-off uses it). |
+| `--help` | Show the options without contacting GitHub. |
+
+`--unattended` is rejected: `reply` always needs your approval. Each run ends in one of these outcomes:
+
+| Outcome | What happens |
+|---------|--------------|
+| Posted | One comment is created; you get its link, and the posted text in full when it differs from what you approved. |
+| Already posted | An earlier attempt in the same run had created the comment; nothing is sent again. |
+| Changed | Someone else commented, edited a comment, or changed the title, body, or state since the thread was read. Nothing is posted; you revise, post anyway, or abandon. |
+| Error | Nothing is posted (or the outcome of a request is unknown, which the message says). You retry or abandon; `reply` never retries on its own. |
+| Unknown | An earlier attempt may have posted and could not be checked. Nothing is posted; check the item yourself. |
 
 ## Profiles
 

@@ -3,16 +3,20 @@
 
 Shared by the CI publisher (ci.py) and the manual issue command.
 
-Usage: assessment.py render --input FILE [--config CI_YML]
+Usage: assessment.py render --input FILE [--config CI_YML] [--output PATH]
 
 FILE holds {"body": "<reply to the reporter>", "assessment": {...}}. The
 rendered comment (reply plus an "### Assessment" section) goes to stdout.
+With --output, the identical text also replaces PATH (mode 0600), so the
+issue command can hand exactly the shown draft to the reply command.
 Exit codes: 0 success, 1 invalid assessment or input, 2 usage error.
 """
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -217,12 +221,29 @@ def load_labels(config_path):
     return labels
 
 
+def write_output(path, text):
+    """Replace PATH with text through a private temporary file in the same directory."""
+    target = Path(path)
+    handle, temporary = tempfile.mkstemp(prefix='.' + target.name + '.', suffix='.tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8', newline='') as stream:
+            stream.write(text)
+        os.replace(temporary, str(target))
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('render', help='validate and render an assessment file')
     p.add_argument('--input', required=True)
     p.add_argument('--config', default='')
+    p.add_argument('--output', default='', help='also write the rendered comment to this file (mode 0600)')
     args = parser.parse_args(argv)
     try:
         data = json.loads(Path(args.input).read_text())
@@ -231,7 +252,10 @@ def main(argv=None):
         labels = load_labels(args.config)
         validate(data.get('assessment'), labels)
         body, fixed, _ = repair(data['body'], data['assessment'])
-        sys.stdout.write(render(body, fixed, labels))
+        text = render(body, fixed, labels)
+        if args.output:
+            write_output(args.output, text)
+        sys.stdout.write(text)
         return 0
     except (OSError, ValueError) as error:
         print('Error: ' + str(error), file=sys.stderr)

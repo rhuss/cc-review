@@ -12,18 +12,19 @@ cc-review:review/core/commands/issue.md:8-18
 cc-review:review/core/commands/issue.md:27-39
 cc-review:review/core/commands/issue.md:81-92
 cc-review:review/core/commands/issue.md:101-122
+cc-review:review/core/commands/reply.md:1-146
 cc-review:review/core/templates/issue-assessment.md:1-5
 cc-review:review/core/commands/unattended.md:9-21
 cc-review:docs/CI.md:135-177
 -->
 
-A repository collects pull requests, issues, and Discussions from many people, and not every one of them is yours to act on. Two commands help you decide where your attention goes before you start reviewing or writing code. `/cc-review:inbox` surveys one repository and groups the open items by who needs to act next. `/cc-review:issue` assesses a single issue, separates its concrete need, its fit with the project, and whether the work is justified, and drafts a reply.
+A repository collects pull requests, issues, and Discussions from many people, and not every one of them is yours to act on. Two commands help you decide where your attention goes before you start reviewing or writing code. `/cc-review:inbox` surveys one repository and groups the open items by who needs to act next. `/cc-review:issue` assesses a single issue, separates its concrete need, its fit with the project, and whether the work is justified, and drafts a reply. A third command, `/cc-review:reply`, answers someone: it drafts a reply to an issue, a Discussion, or a pull request conversation with you and posts exactly one comment after you approve it.
 
-The inbox report and the guided tour are read-only, and interactive assessment never posts a comment. Acting on what you find is a separate, explicit step: you hand chosen items to other commands yourself, and explicit unattended assessment is the one form of assessment on this page that publishes on its own.
+The inbox report and the guided tour are read-only, and interactive assessment never posts a comment. Acting on what you find is a separate, explicit step: you hand chosen items to other commands yourself. `reply` posts only a comment you approved, and explicit unattended assessment is the one form of assessment on this page that publishes on its own.
 
-Both commands need Python 3.9 or newer, `jq`, and an authenticated `gh` for the repository you work with.
+All three commands need Python 3.9 or newer, `jq`, and an authenticated `gh` for the repository you work with.
 
-Check: the tools both commands rely on are available.
+Check: the tools these commands rely on are available.
 
 ```bash
 gh --version && jq --version && python3 --version
@@ -79,15 +80,15 @@ The command offers the tour only when the **Needs your attention** group is non-
 
 2. Read each briefing. The tour walks the batch one item at a time and draws context only from the item's slice of the snapshot it already collected. It never re-collects repository state. When your agent supports subagents, a fresh per-item subagent reads only that item's entry and returns a short briefing; otherwise the same briefings appear inline, one at a time.
 
-3. Choose an action per item, then confirm. Nothing runs per item. For a pull request the choice is review, triage, or skip, and both actions are offered when both apply. For an issue it is assessment with the `issue` command, or skip. A Discussion gets a textual suggestion, because no matching command exists. After the last item, the tour shows the recorded choices and asks you to confirm them.
+3. Choose an action per item, then confirm. Nothing runs per item. For a pull request the choice is review, triage, reply, or skip: review and triage appear where they apply (both when both apply), and reply can be recorded together with either. For an issue it is assessment with the `issue` command, reply, or skip; `issue` and reply exclude each other, because `issue` ends by offering its own hand-off to `reply`. For a Discussion it is reply or skip. After the last item, the tour shows the recorded choices and asks you to confirm them.
 
-4. Hand off the batch. Confirmed pull requests always go to bulk mode. Every PR chosen for review goes to `review --bulk --prs <list>`, and every PR chosen for triage goes to `triage --bulk --prs <list>`, as one explicit list per command even when a list holds a single PR. The tour never starts `review --pr N` or `triage --pr N`, because a single-PR run executes in the current context and the invoking checkout, while bulk mode analyzes each PR in its own worker and detached worktree. Issues are assessed one at a time with the `issue` command after the bulk runs.
+4. Hand off the batch. The replies run first, one at a time, each through `reply` with the item's collected URL, so you answer while you are still at the keyboard. A reply you abandon, or one that fails, does not stop the batch. Then confirmed pull requests go to bulk mode, as always. Every PR chosen for review goes to `review --bulk --prs <list>`, and every PR chosen for triage goes to `triage --bulk --prs <list>`, as one explicit list per command even when a list holds a single PR. The tour never starts `review --pr N` or `triage --pr N`, because a single-PR run executes in the current context and the invoking checkout, while bulk mode analyzes each PR in its own worker and detached worktree. Issues are assessed one at a time with the `issue` command after the replies and the bulk runs.
 
-Fan-out is offered only when the inbox runs inside a local checkout of the target repository. With `--repo owner/name` and no checkout, or with a checkout of a different repository, the tour says that acting is unavailable and still delivers the full read-only report and the briefings.
+Review, triage, bulk, and `issue` are offered only when the inbox runs inside a local checkout of the target repository. `reply` needs no checkout. With `--repo owner/name` and no checkout, or with a checkout of a different repository, the tour says that the other actions are unavailable, offers only reply and skip, and still delivers the full read-only report and the briefings.
 
-When your agent cannot launch and chain a command in this session, the tour does not fail. It prints the exact commands for you to run as a text handoff, for example `review --bulk --prs 109` or `triage --bulk --prs 109,44`.
+When your agent cannot launch and chain a command in this session, the tour does not fail. It prints the exact commands for you to run as a text handoff, replies first, for example `reply https://github.com/owner/name/discussions/12`, `review --bulk --prs 109`, or `triage --bulk --prs 109,44`.
 
-When a batch launched at least one command, the tour ends with that batch, because the snapshot no longer reflects the actions just taken and the context now carries the hand-offs. Continue from a fresh session: clear the conversation (for example `/clear` in Claude Code or `/new` in Codex), run `inbox` again, and work from the new report. When the batch launched nothing and unvisited attention items remain, the tour offers the next five or a re-run.
+When a batch launched a bulk run or an issue assessment, the tour ends with that batch, because the snapshot no longer reflects the actions just taken and the context now carries the hand-offs. Continue from a fresh session: clear the conversation (for example `/clear` in Claude Code or `/new` in Codex), run `inbox` again, and work from the new report. When the batch launched only replies, or nothing at all, and unvisited attention items remain, the tour offers the next five or a re-run: a reply changes only an item you already visited.
 
 ## Assess a single issue
 
@@ -105,14 +106,38 @@ Assessment works on GitHub.com issues only, the target must be an issue (pull re
 
 2. Read the rendered comment. It has three layers: a friendly reply visible to everyone, a collapsed maintainer block, and the full assessment as hidden JSON for later agent runs. The renderer prints the reply first, then an `### Assessment` section that holds the collapsed block. The title of the collapsed block carries the verdict, the kind, and the impact. Inside are a short summary, a small table for the use case, why it matters, and fit, the alternatives, the recommendation with its label, and a nested Evidence and limits block. The recommendation is one of **Pursue**, **Need more evidence**, **Clarify project direction**, or **Do not pursue**.
 
-3. Read the private part. The rendered reply is your draft, and the command never posts it. For you, the result also covers the coverage of the assessment (collected history and text limits, warnings, uninspected evidence, unavailable project context or an uncertain local revision, and the scope that was assessed), material uncertainties, and any pending maintainer question.
+3. Read the private part. The rendered reply is your draft, and `issue` itself never posts it. For you, the result also covers the coverage of the assessment (collected history and text limits, warnings, uninspected evidence, unavailable project context or an uncertain local revision, and the scope that was assessed), material uncertainties, and any pending maintainer question.
 
-Interactive assessment never posts comments, edits code, assigns, labels, or closes the issue, and it never launches a review. Posting the drafted reply is a separate step you take yourself.
+4. Post the reply, if you want to. After a final draft, the command offers **Post this reply with `reply`** or **Finish without posting**. Accepting hands the identical draft to `reply`. It shows the draft again and says that it carries the hidden assessment block, which later `issue --bulk` and CI runs use to recognize the issue as assessed. It also shows anything that changed on the issue since the assessment read it, and it posts only after you approve. There is no hand-off for a provisional draft (while a question to you is pending), with `--unattended`, or in bulk mode, and the draft is not saved for a later session.
+
+Interactive assessment never posts comments, edits code, assigns, labels, or closes the issue, and it never launches a review. Posting the drafted reply is a separate step: the hand-off to `reply`, which you accept explicitly.
 
 Explicit `issue N --unattended` is the exception. An unattended run asks no questions and posts the rendered reply and the configured triage labels under the unattended policy. That policy also governs unattended review and triage, including the CI workflows; read [Automate cc-review in GitHub Actions](ci.md) for how it is configured and what it publishes.
 
+## Reply to a conversation
+
+Sometimes the next step is simply to answer someone. `/cc-review:reply` reads the current thread, drafts the answer with you in your own voice, and posts exactly one comment once you approve it.
+
+1. Run the command with the item:
+
+   ```
+   /cc-review:reply issue#210
+   ```
+
+   The target is `issue#N`, `pr#N`, or `discussion#N` in the repository `gh` points at (or the one you name with `--repo owner/name`), or the item's URL. A Discussion comment URL (`...#discussioncomment-N`) answers that comment, and a nested reply threads under its top-level comment. `reply` needs no checkout, so it works from any directory, against GitHub.com or the GitHub Enterprise host your `gh` is logged in to.
+
+2. Read the draft and revise it. Before the first draft, `reply` tells you what it could not read (older comments, shortened text) and warns you about a locked conversation or an archived repository. Ask for changes until the draft is right; every revision is shown in full.
+
+3. Approve it. The approval request starts with the target, for example `Posting to owner/name issue #210 "Crash when the config file is empty"`, and for a Discussion it names the comment the reply answers, or says that it starts a new top-level comment. A plain approval posts the text as approved, with mechanical fixes only: em and en dashes outside code and links become plain punctuation, and surrounding whitespace is trimmed. An approval with a style request, such as "yes, but a bit shorter", is applied and posted without another round when it keeps the meaning. Anything that changes the content needs a fresh approval.
+
+4. Read the result. `reply` shows the link to the new comment, and the posted text in full when it differs from what you approved.
+
+Right before posting, `reply` checks whether anyone else commented, edited a comment, or changed the title, body, or state since it read the thread. Your own activity, bots, the accounts in `pr_posting.ignore_authors`, and label changes don't count. One exception: on a Discussion, a title or state change counts even when you made it, because GitHub doesn't record who made it. On a thread too long to read in full, any update since the read is reported as "the item was updated", because `reply` can't see what changed. If something changed, nothing is posted: you see what is new and choose to revise the draft (which needs a fresh approval), post anyway, or abandon. When posting fails, `reply` tells you why and never retries on its own. When you retry, it first checks whether the failed attempt created the comment after all, so one approval never produces two comments.
+
+`reply` writes nothing besides that one comment: no labels, no state changes, no reactions, no edits, and no marker or signature inside the comment. Inline review comments on a pull request belong to `/cc-review:triage`, and `reply` refuses them. There is no unattended mode; when nobody can approve, nothing is posted.
+
 > [!IMPORTANT]
-> The inbox report, the guided tour itself, and interactive assessment are read-only. The tour's fan-out and `issue N --unattended` hand work to commands that act under their own confirmation and publication policy; the inbox adds no write authority of its own.
+> The inbox report, the guided tour itself, and interactive assessment are read-only. The tour's fan-out, the `issue` hand-off, and `issue N --unattended` hand work to commands that act under their own confirmation and publication policy. `reply` posts exactly one comment, and only after you approve it; the inbox adds no write authority of its own.
 
 > [!NOTE]
 > This page covers the commands you run. For how the inbox weighs responsibility and how assessment judges need and fit, read [How it works](../how-it-works/index.md). For the full flag list, see the [Reference](../reference/index.md).

@@ -22,11 +22,13 @@ Or symlink into the extensions directory:
 ln -s /path/to/cc-review/speckit ~/.specify/extensions/cc-review
 ```
 
-The extension registers four commands:
+The extension registers six commands:
 - `speckit.cc-review.review` (replaces the built-in `review-code` gate)
 - `speckit.cc-review.triage` (adds PR comment triage to the ship pipeline)
 - `speckit.cc-review.inbox` (read-only repository action overview)
 - `speckit.cc-review.issue` (initial-issue assessment and a welcoming reply draft)
+- `speckit.cc-review.reply` (drafts a reply to an issue, Discussion, or pull request conversation and posts one approved comment)
+- `speckit.cc-review.ci` (manages the unattended GitHub Actions integration)
 
 In Codex, invoke issue assessment as `$speckit-cc-review-issue 42` or pass an issue URL and optional `--repo owner/project`. It works outside ship mode and does not require a feature spec. The adapter forwards the issue target unchanged to the shared issue workflow, without adding PR review flags.
 

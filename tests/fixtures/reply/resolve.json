@@ -1,0 +1,7 @@
+{
+  "repo": {"nameWithOwner": "acme/widget", "url": "https://github.com/acme/widget"},
+  "viewer": "maint",
+  "archived": false,
+  "numbers": {"70": "Issue", "210": "Issue", "109": "PullRequest", "12": "Discussion"},
+  "discussion_ids": {"12": "D_12"}
+}

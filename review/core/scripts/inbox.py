@@ -229,7 +229,11 @@ class GitHub:
         usable_data = isinstance(value.get("data"), dict) and any(
             v is not None for v in value["data"].values())
         if result.returncode and not (value.get("errors") and usable_data):
-            raise InboxError(gh_failure(result.stderr, "GitHub request failed."))
+            failure = InboxError(gh_failure(result.stderr, "GitHub request failed."))
+            # GitHub answered with GraphQL errors and no data: callers can tell a refusal
+            # from a transport failure whose outcome is unknown.
+            failure.graphql_errors = list(errors) if errors and not usable_data else None
+            raise failure
         if value.get("errors") and not usable_data:
             errors = "; ".join(clean_text(str(e.get("message", "GraphQL error"))) for e in value["errors"])
             raise InboxError(errors[:400])

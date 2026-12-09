@@ -17,6 +17,7 @@ The full guide is at **[docs/GUIDE.md](docs/GUIDE.md)**. The [docs/](docs/) dire
 - **PR comment triage**: classify and handle bot review comments (CodeRabbit, Copilot, Devin) and human reviewer feedback
 - **Repository inbox**: see relevant PRs, issues, and Discussions grouped by who acts next, with evidence and suggested actions
 - **Issue assessment**: evaluate concrete need, project fit, and whether to implement; draft a welcoming maintainer reply
+- **Reply**: draft an answer to an issue, Discussion, or pull request conversation with the assistant, then post exactly one comment after you approve it
 - **Need and fit in PR review**: the Goal Alignment reviewer checks the PR description and its linked issues against the same criteria as issue assessment
 - **Spec-aware review**: pass a specification file to cross-check implementation against functional requirements
 - **Multi-harness support**: thin adapter layer for Claude Code, spec-kit, and AGENTS.md-based tools (Codex, OpenCode)
@@ -38,7 +39,7 @@ claude plugin install cc-review@cc-review-plugin-development
 make install
 ```
 
-This registers the local marketplace and installs the plugin. The `/review`, `/triage`, `/inbox`, and `/issue` commands become available immediately.
+This registers the local marketplace and installs the plugin. The `/review`, `/triage`, `/inbox`, `/issue`, and `/reply` commands become available immediately.
 
 ### Codex
 
@@ -50,7 +51,7 @@ codex plugin marketplace add /path/to/cc-review
 codex plugin install cc-review@cc-review-plugin-development
 ```
 
-The `review`, `triage`, `inbox`, and `issue` skills are discovered from `review/skills/`.
+The `review`, `triage`, `inbox`, `issue`, and `reply` skills are discovered from `review/skills/`.
 
 ### OpenCode
 
@@ -90,6 +91,14 @@ The inbox explains what needs your attention in one repository. It includes your
 
 Results appear under **Needs your attention**, **Waiting on others**, and **No current action**. Each entry explains why it appears, links to supporting activity, and suggests a next step. Inferred or uncertain responsibility is labeled. A PR can suggest review for a first or substantial review, triage for continuing owned feedback, or both; one action does not clear the other. Issues and Discussions get a suggested next step with a conversation link. The report is read-only, and follow-up actions remain suggestions.
 
+After the report, the inbox can offer an opt-in guided tour of the attention items. For each item you record an action or skip it:
+
+- pull request: review, triage, or reply (reply can go along with review or triage)
+- issue: assessment with `issue`, or reply
+- Discussion: reply
+
+Once you confirm the batch, the replies run first, one at a time, through the `reply` command while you are still at the keyboard. The bulk review and triage runs and the issue assessments follow. Review, triage, and issue assessment need a local checkout of the repository; reply does not, so with `--repo` outside a checkout, reply is the only action the tour offers. The inbox itself never posts. Every reply comes from `reply` after your approval, and the other commands act under their own confirmation.
+
 | Option | Behavior |
 |--------|----------|
 | `--repo owner/name` | Select a repository explicitly, including outside a checkout. Default follows the invoking `gh` repository context. |
@@ -119,7 +128,7 @@ issue --help
 
 Assessment reads the issue conversation and available matching project guidance, then separates the concrete need, project fit, and whether implementation is justified. Missing use-case evidence leads to a request for one real example before discussing a solution. Material uncertainty about project direction prompts a question to you. A supported offer to contribute usually receives a small, bounded outline; a real need outside project scope can receive a respectful recommendation against implementation.
 
-You receive maintainer reasoning and a separate friendly reply draft. The prose humanizer shapes wording when available; otherwise the bundled maintainer voice supplies the fallback. Interactive assessment never posts comments, edits code, or changes the issue. Explicit `--unattended` posts the reply and configured triage labels under the [unattended policy](docs/CI.md).
+You receive maintainer reasoning and a separate friendly reply draft. The prose humanizer shapes wording when available; otherwise the bundled maintainer voice supplies the fallback. Interactive assessment never posts comments, edits code, or changes the issue itself. After a final draft it offers to hand the draft to [`reply`](#reply). `reply` shows the same text, including the hidden assessment block that marks the issue as assessed, tells you what changed on the issue since, and posts it only after you approve. Explicit `--unattended` posts the reply and configured triage labels under the [unattended policy](docs/CI.md).
 
 Requires Python 3.9+, jq, and authenticated gh. GitHub.com only; explicit issue target required; PRs are rejected. The opening body and latest 50 comments are bounded to 20,000 and 4,000 characters respectively, with omissions disclosed. A missing or unrelated checkout is reported as unavailable project context.
 
@@ -134,6 +143,29 @@ issue --resume
 Works through incoming issues that nobody has answered yet, including issues from people who never interacted with you. Selection takes open issues newest first (optionally narrowed by a GitHub search) and skips issues with a cc-review assessment, a maintainer reply, or a maintainer pull request, paging through older issues until the batch (default 10) is full or the scan ceiling (default 100) is reached. Each issue is assessed in its own fresh context, then you see each full reply and post, edit or skip it; an approved reply is posted right away with its recommendation label. For a small, confirmed issue you can also choose "fix it": after all approvals, each fix runs in its own worktree and opens a draft pull request with `Fixes #N`. Fixes never run tests, builds or git hooks on your machine; the pull request's checks do. An open pull request from a newcomer can be handed to `review --bulk --prs`. The report lists every outcome and every skipped issue with its reason. Run state and fix worktrees live in a per-user state directory (`~/.local/state/cc-review/issue-bulk/<owner>__<name>/<run-id>/`), never in your checkout, and `--resume` continues an interrupted run without posting twice or opening a second pull request; one session at a time works on a run. Bulk mode is interactive only.
 
 PR review applies the same need and fit criteria (`core/templates/need-and-fit.md`). The Goal Alignment reviewer reads the PR description and every linked issue (closing keywords and issues linked in the PR sidebar), with their comments, and reports a missing use case or a conflict with documented project scope as an Important finding.
+
+### Reply
+
+Use the `reply` command or skill to answer someone in an issue, a Discussion, or a pull request conversation:
+
+```text
+reply issue#210
+reply pr#109 --repo owner/project
+reply discussion#12 --repo owner/project
+reply https://github.com/owner/project/discussions/12#discussioncomment-4
+```
+
+`reply` reads the current thread, drafts an answer in your own voice, and shows you the full draft. You ask for changes until it reads right and then approve it; `reply` posts exactly one comment and shows you its link. Every approval request names where the comment goes: the repository and the item's type, number, and title. For a Discussion it also names the comment the reply answers, or says that it starts a new top-level comment.
+
+The target is `issue#N`, `pr#N`, `discussion#N`, or the item URL. Typed references use `--repo`, or the invoking `gh` repository context when you leave it out; a URL selects its own repository. A URL can carry a comment anchor: `#discussioncomment-N` answers that Discussion comment (a nested reply threads under its top-level comment), and `#issuecomment-N` or `#pullrequestreview-N` marks the comment you are answering in an issue or pull request conversation. A bare number is refused, and so is a number of another type, for example `pr#70` when #70 is an issue. Inline review comments belong to `triage`.
+
+Nothing is posted until you approve. A plain approval posts the text as approved, with mechanical fixes only: em and en dashes outside code and links become plain punctuation, and surrounding whitespace is trimmed. If you approve with a style request ("yes, but a bit shorter"), `reply` applies it and posts without asking again, as long as the meaning stays the same. A change to content needs a fresh approval. When the posted text differs from what you approved, `reply` shows it in full.
+
+Right before posting, `reply` checks whether anyone else commented, edited a comment, or changed the title, body, or state since it read the thread. Your own activity, bots, the accounts in `pr_posting.ignore_authors`, and label changes don't count. One exception: on a Discussion, a title or state change counts even when you made it, because GitHub doesn't record who made it. On a thread too long to read in full, any update since the read is reported as "the item was updated", because `reply` can't see what changed and a visible comment can't rule out a hidden edit. If something changed, nothing is posted until you've seen it and decided to revise the draft, post anyway, or abandon.
+
+The comment is the only thing `reply` writes. It never closes, labels, reacts, resolves, or edits anything, and it adds no marker or signature to the comment. When you retry after a failed attempt, `reply` first checks whether that attempt created the comment after all (it waits about a minute and a half after the attempt, because GitHub can still be creating it), so one approval never produces two comments. `reply` works from any directory and leaves your checkout alone; its temporary files live in a private directory under `$TMPDIR` and are removed when it ends.
+
+`reply` works with GitHub.com and with any GitHub Enterprise host your `gh` is authenticated for. It requires Python 3.9+, `jq`, and an authenticated `gh`. It has no unattended mode: when nobody can approve, nothing is posted.
 
 ### Code Review
 

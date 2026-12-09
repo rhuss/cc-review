@@ -191,3 +191,12 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: SC-001 (one decision prompt per issue), FR-015 (flag embedded instructions), FR-032 (inline fallback warning) and the fix worker's "run nothing" rule are enforced only by prompts.
 
 > A scripted harness eval (a fake model driving the command file) could cover them.
+
+### shared-dash-protection
+
+- **Source**: deep-review
+- **Date**: 2026-12-07
+- **Reference**: 016-reply-command
+- **Summary**: `assessment.repair_dashes` (narrow `CODE_SPANS`) and `reply.prepare_body` (fenced, indented and quoted code, links, reference labels) are two dash-repair engines sharing only `DASH_RULES`; drafts from `issue` pass the weaker one first.
+
+> Moving the masking into one `protect(text)` helper used by both would give every posted draft the same FR-009 protection and stop the two policies from drifting.

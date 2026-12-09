@@ -18,4 +18,4 @@ Set CC_REVIEW_CORE_DIR to that absolute directory in every shell block, except t
 
 The collector needs network access to the GitHub API. In a sandboxed harness, request network permission for its first run, as commands/issue.md describes.
 
-With --unattended, the shared policy posts the assessment and configured labels without prompts. Interactive mode drafts replies; implementation remains separate. Bulk mode (--bulk, --resume) is interactive: it posts only replies the maintainer approves, one by one, and can open draft PRs for small fixes the maintainer chooses.
+With --unattended, the shared policy posts the assessment and configured labels without prompts. Interactive mode drafts a reply and can hand it to reply, which posts it only after the maintainer approves; implementation remains separate. Bulk mode (--bulk, --resume) is interactive: it posts only replies the maintainer approves, one by one, and can open draft PRs for small fixes the maintainer chooses.

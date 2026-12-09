@@ -1,0 +1,35 @@
+{
+  "id": "D_12",
+  "number": 12,
+  "title": "How do I configure retries?",
+  "url": "https://github.com/acme/widget/discussions/12",
+  "updatedAt": "2026-11-30T10:00:00Z",
+  "lastEditedAt": null,
+  "body": "Is there a setting for upload retries?",
+  "locked": false,
+  "activeLockReason": null,
+  "closed": false,
+  "isAnswered": false,
+  "author": {"login": "dave", "__typename": "User"},
+  "editor": null,
+  "comments": {
+    "totalCount": 1,
+    "pageInfo": {"hasPreviousPage": false, "hasNextPage": false},
+    "nodes": [
+      {"id": "DC_3", "url": "https://github.com/acme/widget/discussions/12#discussioncomment-3",
+       "createdAt": "2026-11-29T10:00:00Z", "lastEditedAt": null,
+       "body": "You can set retries in widget.yml.",
+       "author": {"login": "erin", "__typename": "User"}, "editor": null,
+       "replies": {
+         "totalCount": 1,
+         "pageInfo": {"hasPreviousPage": false, "hasNextPage": false},
+         "nodes": [
+           {"id": "DC_4", "url": "https://github.com/acme/widget/discussions/12#discussioncomment-4",
+            "createdAt": "2026-11-30T09:00:00Z", "lastEditedAt": null,
+            "body": "@maint does that also apply to uploads?",
+            "author": {"login": "dave", "__typename": "User"}, "editor": null}
+         ]
+       }}
+    ]
+  }
+}

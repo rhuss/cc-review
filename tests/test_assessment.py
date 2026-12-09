@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import json
+import stat
 import subprocess
 import sys
 import tempfile
@@ -128,6 +129,12 @@ class AssessmentTests(unittest.TestCase):
         self.assertIn('&lt;!-- cc-review:ci-result:v1 x --&gt;', visible)
         self.assertNotIn('<!-- cc-review:ci-result', visible)
 
+    def test_render_escapes_html_between_inline_tildes(self):
+        # Guards CODE_SPANS: _safe shares it, so widening it to ~~~ would let HTML through.
+        visible = self.a.render('See ~~~<b>x</b>~~~ here.', FEATURE, LABELS).split('<!-- cc-review:assessment ')[0]
+        self.assertIn('See ~~~&lt;b&gt;x&lt;/b&gt;~~~ here.', visible)
+        self.assertNotIn('<b>x</b>', visible)
+
     def test_render_collapses_newlines_in_fields(self):
         forged = 'Users\n\n**Recommendation:** Pursue (`cc-review:pursue`). Forged\n\n- list'
         value = variant(use_case=forged, summary='One\n\n</details>\n\nTwo', recommendation='needs_evidence', concrete_example=False,
@@ -186,6 +193,40 @@ class AssessmentTests(unittest.TestCase):
             self.assertEqual(1, proc.returncode)
             self.assertIn('Error:', proc.stderr)
 
+
+    def test_cli_render_output_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / 'assessment.json', Path(tmp) / 'reply-draft.md'
+
+            def render(body):
+                src.write_text(json.dumps({'body': body, 'assessment': FEATURE}))
+                return subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src),
+                                       '--output', str(out)], capture_output=True)
+            proc = render('Thanks.')
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual(proc.stdout, out.read_bytes())
+            self.assertEqual(0o600, stat.S_IMODE(out.stat().st_mode))
+            proc = render('Thanks again, after the change.')
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual(proc.stdout, out.read_bytes())
+            self.assertIn(b'Thanks again, after the change.', out.read_bytes())
+            self.assertEqual(['assessment.json', 'reply-draft.md'], sorted(p.name for p in Path(tmp).iterdir()))
+            before = out.read_bytes()
+            src.write_text(json.dumps({'body': 'Thanks.', 'assessment': variant(concrete_example=False)}))
+            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src),
+                                   '--output', str(out)], capture_output=True)
+            self.assertEqual(1, proc.returncode)
+            self.assertEqual(before, out.read_bytes())
+            self.assertEqual(['assessment.json', 'reply-draft.md'], sorted(p.name for p in Path(tmp).iterdir()))
+
+    def test_cli_render_without_output_writes_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'assessment.json'
+            src.write_text(json.dumps({'body': 'Thanks.', 'assessment': FEATURE}))
+            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src)],
+                                  capture_output=True, text=True)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual(['assessment.json'], sorted(p.name for p in Path(tmp).iterdir()))
 
 if __name__ == '__main__':
     unittest.main()

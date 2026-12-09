@@ -230,9 +230,48 @@ class TourAndFanoutContract(unittest.TestCase):
         self.assertIn("recommend continuing from a fresh context", self.md)
         self.assertIn("run `inbox` again", self.md)
 
-    def test_discussion_is_textual_only(self):
-        # FR-012: a Discussion gets a textual suggestion only (no launch).
-        self.assertRegex(self.md, r"Discussion[\s\S]{0,160}?textual suggestion only")
+    def test_discussion_offers_reply(self):
+        # Spec 015 FR-019: Discussions get Reply instead of a textual suggestion.
+        self.assertIn("Discussion: reply or skip", self.md)
+        self.assertNotIn("textual suggestion only", self.md)
+
+    def test_reply_offered_for_all_types(self):
+        # Spec 015 FR-019 and SC-006: every attention item type has an action besides skip.
+        self.assertIn("Pull request: review, triage, reply, or skip", self.md)
+        self.assertIn("Issue: assess with the `issue` command, reply, or skip", self.md)
+
+    def test_reply_combines_with_pr_actions_but_not_issue(self):
+        # Spec 015 FR-019: Reply plus review or triage on a PR; issue and Reply are exclusive.
+        self.assertIn("Reply may be recorded together with review or triage", self.md)
+        self.assertIn("`issue` and Reply exclude each other", self.md)
+
+    def test_replies_run_first(self):
+        # Spec 015 FR-020 and SC-005: replies before bulk runs and issue assessments.
+        self.assertIn("replies run first, one at a time", self.md)
+
+    def test_reply_handoff_uses_target_identity(self):
+        # Spec 015 FR-021: identity only, Discussion comment URL from collected fields.
+        # The collected item URL keeps the host, so GitHub Enterprise items reach the right server.
+        self.assertIn("`reply <item url>` with the item's collected `url`", self.md)
+        self.assertIn("collected comment `url`", self.md)
+        self.assertNotIn("reply <type>#<n> --repo", self.md)
+
+    def test_reply_without_checkout(self):
+        # Spec 015 FR-022: Reply needs no checkout.
+        self.assertIn("only Reply and skip are offered", self.md)
+
+    def test_failed_reply_does_not_stop_batch(self):
+        # Spec 015 FR-020: an abandoned, refused or failed reply does not stop the batch.
+        self.assertIn("A reply that does not post does not stop the batch", self.md)
+
+    def test_replies_only_batch_continues(self):
+        # Spec 015 FR-024: a replies-only batch offers the next items or a re-run.
+        self.assertIn("only launched actions were replies", self.md)
+
+    def test_inbox_still_writes_nothing(self):
+        # Spec 015 FR-023: the write lives in the delegated reply command.
+        self.assertIn("`inbox` adds no write authority of its own", self.md)
+        self.assertRegex(self.md, r"`review`, `triage`, `issue`, `reply`, or `bulk`")
 
     def test_bulk_handoff_is_an_explicit_unfiltered_list(self):
         # FR-013/FR-018: several PRs handed to bulk as one unfiltered list.

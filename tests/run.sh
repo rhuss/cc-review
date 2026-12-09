@@ -3665,7 +3665,7 @@ test_shims_pass_bulk_flags() {
   done
   assert_not_contains "triage shim does not offer --all-open" "$(cat "$ROOT/review/skills/triage/SKILL.md")" '--all-open'
   assert_contains "review shim argument hint" "$(sed -n '/^argument-hint:/p' "$ROOT/review/skills/review/SKILL.md")" "[--resume [<run-id>]]"
-  for f in "$ROOT"/review/skills/*/SKILL.md "$ROOT"/review/opencode/command/*.md; do
+  for f in "$ROOT"/review/skills/*/SKILL.md "$ROOT"/review/opencode/command/*.md "$ROOT"/speckit/commands/*.md; do
     [ "$(wc -l < "$f")" -lt 50 ] && _pass || _fail "shim under 50 lines: $f" "lines: $(wc -l < "$f")"
   done
 }
@@ -3957,6 +3957,19 @@ test_issue_command_renamed_from_assess() {
   assert_eq "shared criteria template exists" "yes" "$([ -s "$ROOT/review/core/templates/need-and-fit.md" ] && echo yes || echo no)"
 }
 
+test_reply_command_shims() {
+  local f
+  for f in "$ROOT/review/skills/reply/SKILL.md" "$ROOT/review/opencode/command/reply.md" \
+           "$ROOT/speckit/commands/speckit.cc-review.reply.md"; do
+    assert_eq "reply shim exists: ${f#$ROOT/}" "yes" "$([ -s "$f" ] && echo yes || echo no)"
+    assert_contains "${f#$ROOT/} runs the reply command" "$(cat "$f" 2>/dev/null)" "commands/reply.md"
+    assert_contains "${f#$ROOT/} verifies the participant voice" "$(cat "$f" 2>/dev/null)" "templates/participant-voice.md"
+  done
+  assert_contains "skill name is reply" "$(sed -n '/^name:/p' "$ROOT/review/skills/reply/SKILL.md" 2>/dev/null)" "name: reply"
+  assert_contains "spec-kit registers the reply command" "$(cat "$ROOT/speckit/extension.yml")" "file: commands/speckit.cc-review.reply.md"
+  assert_eq "participant voice template exists" "yes" "$([ -s "$ROOT/review/core/templates/participant-voice.md" ] && echo yes || echo no)"
+}
+
 test_issue_command_renders_shared_assessment() {
   local md
   md="$(cat "$ROOT/review/core/commands/issue.md")"
@@ -3965,8 +3978,25 @@ test_issue_command_renders_shared_assessment() {
   assert_contains "issue command renders the draft" "$md" 'render --input "$ASSESS_TMP/assessment.json"'
   # md_section only knows backtick fences; issue.md uses tilde fences, so match the cleanup pair directly.
   assert_contains "cleanup removes the assessment file" "$md" 'rm -f "$ASSESS_TMP/assessment.json"
+rm -f "$ASSESS_TMP/reply-draft.md"
 rmdir "$ASSESS_TMP"'
   assert_eq "assessment rules template exists" "yes" "$([ -s "$ROOT/review/core/templates/issue-assessment.md" ] && echo yes || echo no)"
+}
+
+test_issue_offers_reply_handoff() {
+  local md
+  md="$(cat "$ROOT/review/core/commands/issue.md")"
+  assert_contains "issue renders the draft to a private file" "$md" '--output "$ASSESS_TMP/reply-draft.md"'
+  assert_contains "issue offers the reply hand-off" "$md" 'Post this reply with `reply`'
+  assert_contains "issue can finish without posting" "$md" 'Finish without posting'
+  assert_contains "hand-off passes the rendered draft and the collection time" "$md" "--draft-file '<ASSESS_TMP>/reply-draft.md' --since"
+  assert_contains "clean-up keeps the draft while the hand-off offer is open" "$md" 'The step 5 hand-off offer is the one exception'
+  assert_contains "no hand-off for provisional, unattended or bulk runs" "$md" 'Never offer the hand-off for a provisional draft, under `--unattended`, or in bulk mode'
+  assert_contains "the follow-up rule names the hand-off as the exception" "$md" 'Do not launch follow-up actions other than the `reply` hand-off'
+  assert_contains "clean-up waits until reply has collected" "$md" 'only after `reply` has collected'
+  assert_contains "a draft after a pause gets a new private directory" "$md" 'mktemp -d "${TMPDIR:-/tmp}/cc-review-assess.XXXXXX"'
+  assert_contains "issue itself still posts nothing" "$md" '`issue` itself never posts'
+  assert_contains "accepting the hand-off is the publishing request" "$md" 'accepting the step 5 hand-off is that request'
 }
 
 test_review_md_goals_block_collects_linked_issues() {
@@ -5539,6 +5569,15 @@ test_inbox_report() {
   fi
 }
 
+test_reply() {
+  local output
+  if output="$(python3 -B "$ROOT/tests/test_reply.py" 2>&1)"; then
+    _pass
+  else
+    _fail "reply script and command suite" "$output"
+  fi
+}
+
 test_ci() {
   local output
   if output="$(python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
@@ -5716,7 +5755,7 @@ test_reviewer_summary() {
 
 test_command_files_show_text_rule() {
   local f body
-  for f in review triage bulk issue issue-bulk inbox; do
+  for f in review triage bulk issue issue-bulk inbox reply; do
     body="$(cat "$ROOT/review/core/commands/$f.md")"
     assert_contains "$f.md defines how text is shown" "$body" "## Showing Text to the User"
     assert_contains "$f.md forbids tool output as presentation" "$body" "A tool result is not shown to the user"
@@ -5877,6 +5916,7 @@ main() {
   run_test test_triage_md_prepare_mode_section
   run_test test_md_owner_repo_from_base_repository
   run_test test_issue_command_renamed_from_assess
+  run_test test_reply_command_shims
   run_test test_review_md_goals_block_collects_linked_issues
   run_test test_triage_md_mandatory_steps_have_prepare_exception
   run_test test_bulk_md_triage_blocks
@@ -5896,10 +5936,12 @@ main() {
   run_test test_bulk_state_abandon_removes_worktrees
   run_test test_inbox
   run_test test_inbox_report
+  run_test test_reply
   run_test test_issue_assessment
   run_test test_issue_bulk
   run_test test_assessment_module
   run_test test_issue_command_renders_shared_assessment
+  run_test test_issue_offers_reply_handoff
   run_test test_ci
   run_test test_pr_actions
   run_test test_reviewer_summary

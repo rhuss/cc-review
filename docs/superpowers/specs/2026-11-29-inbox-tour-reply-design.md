@@ -1,7 +1,7 @@
 # Inbox Tour: Reply Action
 
 Date: 2026-11-29
-Status: Approved
+Status: Superseded by `specs/015-reply-command/spec.md` (the standalone `reply` command; the tour delegates to it instead of posting inline)
 
 ## Intent
 

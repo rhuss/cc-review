@@ -53,7 +53,7 @@ codex plugin marketplace add /path/to/cc-review
 codex plugin install cc-review@cc-review-plugin-development
 ```
 
-The `review`, `triage`, `inbox`, and `issue` skills are then discovered from `review/skills/`.
+The `review`, `triage`, `inbox`, `issue`, and `reply` skills are then discovered from `review/skills/`.
 
 ## Install on OpenCode
 

@@ -1,0 +1,38 @@
+{
+  "id": "PR_109",
+  "number": 109,
+  "title": "Add retries to the uploader",
+  "url": "https://github.com/acme/widget/pull/109",
+  "updatedAt": "2026-11-29T10:00:00Z",
+  "lastEditedAt": null,
+  "body": "Adds a retry loop to the uploader.",
+  "locked": false,
+  "activeLockReason": null,
+  "state": "OPEN",
+  "author": {"login": "bob", "__typename": "User"},
+  "editor": null,
+  "comments": {
+    "totalCount": 2,
+    "pageInfo": {"hasPreviousPage": false, "hasNextPage": false},
+    "nodes": [
+      {"id": "IC_11", "url": "https://github.com/acme/widget/pull/109#issuecomment-11",
+       "createdAt": "2026-11-28T11:00:00Z", "lastEditedAt": null,
+       "body": "@maint could you take a look at the backoff values?",
+       "author": {"login": "carol", "__typename": "User"}, "editor": null},
+      {"id": "IC_12", "url": "https://github.com/acme/widget/pull/109#issuecomment-12",
+       "createdAt": "2026-11-28T12:00:00Z", "lastEditedAt": null,
+       "body": "I picked them from the client defaults.",
+       "author": {"login": "bob", "__typename": "User"}, "editor": null}
+    ]
+  },
+  "reviews": {
+    "totalCount": 1,
+    "pageInfo": {"hasPreviousPage": false, "hasNextPage": false},
+    "nodes": [
+      {"id": "PRR_7", "url": "https://github.com/acme/widget/pull/109#pullrequestreview-7",
+       "createdAt": "2026-11-29T09:00:00Z", "lastEditedAt": null,
+       "body": "Looks good apart from the naming.",
+       "author": {"login": "alice", "__typename": "User"}, "editor": null}
+    ]
+  }
+}

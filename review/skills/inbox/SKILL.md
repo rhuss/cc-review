@@ -18,4 +18,4 @@ Set CC_REVIEW_CORE_DIR to that absolute directory in every shell block, except t
 
 The collector needs network access to the GitHub API. In a sandboxed harness, request network permission for its first run, as commands/inbox.md describes.
 
-The report is read-only by default. After it, inbox may offer an opt-in guided tour of the attention items and, only on the user's explicit choice inside a local checkout, hand off to the existing review, triage, issue, or bulk command. The report and tour never act on their own.
+The report is read-only by default. After it, inbox may offer an opt-in guided tour of the attention items and, only on the user's explicit choice, hand off to the existing review, triage, issue, or bulk command (inside a local checkout) or to reply, which posts only a reply the user approved and needs no checkout. The report and tour never act on their own.

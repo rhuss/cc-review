@@ -1,0 +1,32 @@
+{
+  "id": "I_210",
+  "number": 210,
+  "title": "Crash when the config file is empty",
+  "url": "https://github.com/acme/widget/issues/210",
+  "updatedAt": "2026-11-28T10:00:00Z",
+  "lastEditedAt": null,
+  "body": "Running `widget run` with an empty widget.yml crashes with a KeyError.\n\n@maint is this expected?",
+  "locked": false,
+  "activeLockReason": null,
+  "state": "OPEN",
+  "author": {"login": "alice", "__typename": "User"},
+  "editor": null,
+  "comments": {
+    "totalCount": 3,
+    "pageInfo": {"hasPreviousPage": false, "hasNextPage": false},
+    "nodes": [
+      {"id": "IC_1", "url": "https://github.com/acme/widget/issues/210#issuecomment-1",
+       "createdAt": "2026-11-27T09:00:00Z", "lastEditedAt": null,
+       "body": "Here is the traceback: KeyError: 'retries'.",
+       "author": {"login": "alice", "__typename": "User"}, "editor": null},
+      {"id": "IC_2", "url": "https://github.com/acme/widget/issues/210#issuecomment-2",
+       "createdAt": "2026-11-27T12:00:00Z", "lastEditedAt": null,
+       "body": "This issue was linked to a dependency update.",
+       "author": {"login": "dependabot[bot]", "__typename": "Bot"}, "editor": null},
+      {"id": "IC_3", "url": "https://github.com/acme/widget/issues/210#issuecomment-3",
+       "createdAt": "2026-11-28T09:30:00Z", "lastEditedAt": null,
+       "body": "Thanks, I can reproduce it.",
+       "author": {"login": "maint", "__typename": "User"}, "editor": null}
+    ]
+  }
+}
