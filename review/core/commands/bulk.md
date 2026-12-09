@@ -27,6 +27,15 @@ Whenever this command says to show, print or present text the user reads before 
 - A question may refer to text as "shown above" only when that exact text is in full in one of your earlier messages and unchanged since. Otherwise show it first.
 - When your harness's question tool offers a per-option preview (Claude Code: the `preview` field of an `AskUserQuestion` option), also put the full text into the preview of the option that posts or pushes it (Approve, Apply, Post). This adds to the message text and never replaces it: other harnesses have no such field, and the preview is gone once the question is answered.
 
+## Asking the User
+
+Whenever this command asks the user to choose between named answers (for example **Approve**, **Edit**, **Skip**, **Stop (resume later)**, or a confirmation), ask with your harness's question tool (Claude Code: `AskUserQuestion`), so the user picks from a selection instead of typing an answer. Only when the harness has no question tool, list the same choices in plain text and end the turn.
+- Text the user reads before choosing (a table, a briefing, a preview, a draft) goes in a message of its own. Make at least one tool call after it, for example re-reading the state the question is about, then ask. A question dialog collapses text streamed in the same message, so that text must already be in the transcript.
+- Each question stands on its own: name the PR, issue or item it is about, because the dialog can hide what came before.
+- Use the choice names this command gives as option labels, each with a one-line description. When the command proposes or recommends a choice, put it first and append "(Recommended)" to its label.
+- An answer in the user's own words (an edit described in plain words, item numbers, a custom value) comes through the tool's free-text answer (Claude Code: Other).
+- Claude Code allows two to four options per question and up to four questions per call; a step with more choices splits them across questions.
+
 ## Follow-up Review Continuity
 
 For review runs, each PR follows review.md's Prior Review Context and Follow-up Continuity sections. Keep `history-input.json`, manual summary attribution, `history.json`, candidate/concern assessments and `continuity.json` under `$PR_DIR/scope/` through analysis, fix, apply and resume. Every reviewer, merge, critic, report and fix worker receives the absolute history path. History remains relevant in full fallback and `--full` and never substitutes for a completed baseline.

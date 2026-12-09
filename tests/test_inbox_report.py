@@ -234,7 +234,7 @@ class TourAndFanoutContract(unittest.TestCase):
         # Per-item action choices are asked with the harness's question tool,
         # after the briefing is already in the transcript, not as typed answers.
         self.assertIn("### Asking during the tour", self.md)
-        self.assertIn("ask it with the harness's question tool", self.md)
+        self.assertIn("so ask it with the harness's question tool, as [Asking the User](#asking-the-user) describes", self.md)
         self.assertIn("Briefing first, then one tool call, then the question", self.md)
         self.assertIn("one multi-select question with the applicable of Triage, Review and Reply", self.md)
         self.assertIn("ask which action to take on it with the question tool", self.md)
@@ -295,6 +295,26 @@ class TourAndFanoutContract(unittest.TestCase):
     def test_degradation_prints_the_commands(self):
         # FR-019: where launch is unavailable, print the exact command(s).
         self.assertRegex(self.md, r"text handoff|print the exact command")
+
+
+
+class AskingTheUserContract(unittest.TestCase):
+    """Every interactive command asks fixed choices with the question tool.
+
+    Without this rule agents ask "Apply, Skip, or Stop?" as a typed answer,
+    for example in the bulk triage decision step.
+    """
+
+    COMMANDS = ["bulk", "ci", "inbox", "init", "issue", "issue-bulk", "reply", "review", "triage"]
+
+    def test_commands_ask_with_question_tool(self):
+        for name in self.COMMANDS:
+            with self.subTest(command=name):
+                md = (ROOT / f"review/core/commands/{name}.md").read_text()
+                self.assertEqual(md.count("## Asking the User"), 1)
+                self.assertIn("ask with your harness's question tool (Claude Code: `AskUserQuestion`)", md)
+                self.assertIn("Only when the harness has no question tool, list the same choices in plain text", md)
+                self.assertIn("Make at least one tool call after it", md)
 
 
 if __name__ == "__main__":

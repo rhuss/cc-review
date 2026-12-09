@@ -5,6 +5,15 @@ invoking target repository; it does not enable CI in cc-review's source checkout
 unless that is the user's selected target. Pass arguments as individual quoted
 words, never eval generated shell. Use `ci.py --help` for helper syntax.
 
+## Asking the User
+
+Whenever this command asks the user to choose between named answers (for example **Approve**, **Edit**, **Skip**, **Stop (resume later)**, or a confirmation), ask with your harness's question tool (Claude Code: `AskUserQuestion`), so the user picks from a selection instead of typing an answer. Only when the harness has no question tool, list the same choices in plain text and end the turn.
+- Text the user reads before choosing (a table, a briefing, a preview, a draft) goes in a message of its own. Make at least one tool call after it, for example re-reading the state the question is about, then ask. A question dialog collapses text streamed in the same message, so that text must already be in the transcript.
+- Each question stands on its own: name the PR, issue or item it is about, because the dialog can hide what came before.
+- Use the choice names this command gives as option labels, each with a one-line description. When the command proposes or recommends a choice, put it first and append "(Recommended)" to its label.
+- An answer in the user's own words (an edit described in plain words, item numbers, a custom value) comes through the tool's free-text answer (Claude Code: Other).
+- Claude Code allows two to four options per question and up to four questions per call; a step with more choices splits them across questions.
+
 ## Inputs
 
 `ci setup|status|update|disable|doctor [--repo owner/name] [--ref COMMIT] [--remove]`

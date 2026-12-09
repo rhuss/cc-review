@@ -8,6 +8,15 @@ argument-hint: "[--interactive]"
 
 Generate a `.cc-review/config.yml` configuration file by auto-detecting the project environment.
 
+## Asking the User
+
+Whenever this command asks the user to choose between named answers (for example **Approve**, **Edit**, **Skip**, **Stop (resume later)**, or a confirmation), ask with your harness's question tool (Claude Code: `AskUserQuestion`), so the user picks from a selection instead of typing an answer. Only when the harness has no question tool, list the same choices in plain text and end the turn.
+- Text the user reads before choosing (a table, a briefing, a preview, a draft) goes in a message of its own. Make at least one tool call after it, for example re-reading the state the question is about, then ask. A question dialog collapses text streamed in the same message, so that text must already be in the transcript.
+- Each question stands on its own: name the PR, issue or item it is about, because the dialog can hide what came before.
+- Use the choice names this command gives as option labels, each with a one-line description. When the command proposes or recommends a choice, put it first and append "(Recommended)" to its label.
+- An answer in the user's own words (an edit described in plain words, item numbers, a custom value) comes through the tool's free-text answer (Claude Code: Other).
+- Claude Code allows two to four options per question and up to four questions per call; a step with more choices splits them across questions.
+
 ## Prerequisites
 
 The command shim already resolved the cc-review core directory (the directory that contains `commands/init.md`); set `CC_REVIEW_CORE_DIR` to that absolute path at the top of every shell block of this command, since the harness may run each block in a new shell. Resolve `CORE_DIR` first, then source the helper scripts exactly once:
