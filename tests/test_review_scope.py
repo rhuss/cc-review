@@ -262,7 +262,9 @@ else: sys.exit(2)
                 import shutil
                 if not shutil.which(shell):
                     continue
-                initial = subprocess.run([shell, '-c', 'set -e\n' + script], cwd=self.repo, env=env, capture_output=True)
+                # zsh -f skips user startup files, whose PATH changes would hide the fake gh (#47).
+                command = [shell, '-f'] if shell == 'zsh' else [shell]
+                initial = subprocess.run(command + ['-c', 'set -e\n' + script], cwd=self.repo, env=env, capture_output=True)
                 self.assertEqual(0, initial.returncode, initial.stderr.decode())
                 self.assertEqual('commit', self.git('cat-file','-t',meta_base))
                 scope_dir = run / 'artifacts/scope'
@@ -271,7 +273,7 @@ else: sys.exit(2)
                 baseline = self.review(coverage_key=key)
                 baseline['comments'] = {'nodes': []}
                 env['SCOPE_TEST_REVIEWS'] = json.dumps([baseline])
-                completed = subprocess.run([shell, '-c', script], cwd=self.repo, env=env, check=True, capture_output=True)
+                completed = subprocess.run(command + ['-c', script], cwd=self.repo, env=env, check=True, capture_output=True)
                 prepared = json.loads((scope_dir / 'scope.json').read_text())
                 self.assertEqual('unchanged', prepared['mode'], prepared['reason'] + completed.stderr.decode())
                 reviewers = json.loads((run / 'artifacts/final-reviewers.json').read_text())

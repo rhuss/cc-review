@@ -20,6 +20,12 @@ TEST_TMP=""
 RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cc-review-tests.XXXXXX")"
 trap 'rm -rf "$RUN_TMP"' EXIT
 
+# zsh reads ${ZDOTDIR:-$HOME}/.zshenv for every shell, so a PATH change there
+# puts the real gh in front of the fake one the tests install (#47). An empty
+# ZDOTDIR keeps every zsh variant free of user startup files.
+export ZDOTDIR="$RUN_TMP/zdotdir"
+mkdir -p "$ZDOTDIR"
+
 # ---------------------------------------------------------------------------
 # Assertion helpers
 # ---------------------------------------------------------------------------
