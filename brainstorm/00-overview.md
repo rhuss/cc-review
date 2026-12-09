@@ -11,6 +11,10 @@ Last updated: 2026-12-09
 | 15 | 2026-11-06 | review-metrics-log | active | - | - |
 | 18 | 2026-11-23 | bulk-runner-scripts | idea | - | - |
 | 19 | 2026-11-24 | external-finding-verification | idea | - | - |
+| 21 | 2026-12-09 | inbox-decisive-context | idea | - | - |
+| 22 | 2026-12-09 | inbox-labels-triage-state | idea | - | - |
+| 23 | 2026-12-09 | tour-follow-ups-reply-intent | draft | - | - |
+| 24 | 2026-12-09 | inbox-run-context-budget | idea | - | - |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
 
@@ -39,6 +43,24 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Does a network-enabled Codex in trusted checkouts widen the attack surface in ways the trust model of #05 does not cover (for example, a PR that adds a URL the tool then fetches)? (from #19)
 - How do we detect "the tool tried and failed to verify" across tools whose logs differ (Codex, CodeRabbit, Copilot)? Per-reviewer parsing notes, or a shared pattern list? (from #19)
 - Does the cross-vendor value of external tools (#13 idea 5) need its own protection, for example the Skeptic may not mark an external finding weak on judgment alone? (from #19)
+- Where does the decisive window start when the viewer never commented: at the mention, at the review request, or at the last N comments? (from #21)
+- Is 4,000 characters enough for decisive comments, or should they be uncapped up to GitHub's 65,536 limit? (from #21)
+- For PR review threads, is the decisive set every thread the viewer commented on, or only threads the viewer owns according to `reviewer_activity.py`? (from #21)
+- Does "never recommend Skip on incomplete text" get too pushy on bot-heavy threads? (from #21)
+- Should `assess_issue.py` follow the same decisive-window rule for its own shortening? (from #21)
+- Bundled default triage label names with project overrides, or purely configuration-driven? (from #22)
+- Stale close date: label event plus configured days, or parsing the bot comment? (from #22)
+- Should a stale-soon item the user authored count as "Needs your attention" when no human is waiting on them? (from #22)
+- Does linked-issue acceptance on PRs belong in inbox, or in `review`'s PR context checks? (from #22)
+- Is a foreign checkout's project configuration acceptable input for label classification? (from #22)
+- If intent passes to `reply`, how is "the user's verbatim words" enforced, and how does `reply` show it? (from #23)
+- Should the 6d recommendation to `/clear` wait until open follow-ups have been shown or copied? (from #23)
+- Which step of an inbox run dominates context use in practice? Measure a real tour before choosing. (from #24)
+- When the context budget runs out, does the tour shrink the batch up front or stop mid-batch? (from #24)
+- Should the tour's issue choice move to worker-based assessment (`issue --bulk` with an explicit list, or a per-issue subagent)? (from #24)
+- Can a reply be drafted well from a subagent's thread summary? (from #24)
+- Can Claude Code expose context use to the model, and what is the fallback on Codex and OpenCode? (from #24)
+- How does a shortened batch fit 6d's "end the tour, then recommend `/clear`"? (from #24)
 
 ## Parked Ideas
 
