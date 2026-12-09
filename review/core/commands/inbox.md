@@ -174,7 +174,7 @@ Producing this report performs no write: no comment posted, no thread resolved, 
 
 The report above is complete and read-only on its own. Acting on an item is never automatic; it is always a separate step the user asks for here.
 
-Offer an end-of-report prompt to begin a guided tour of the attention items only when both hold:
+Offer an end-of-report prompt to begin a guided tour of the attention items, asked with the question tool as [Asking during the tour](#asking-during-the-tour) describes, only when both hold:
 
 - the "Needs your attention" group is non-empty, and
 - the run is interactive (a person can answer a prompt).
@@ -185,9 +185,21 @@ When the attention group is empty, or the run is non-interactive (for example th
 
 The tour walks the attention items one at a time. It reads only the snapshot already collected in step 1; it never re-collects repository state, and the tour itself never acts.
 
+### Asking during the tour
+
+Every decision from the tour offer (step 5) to the hand-off has a fixed set of answers, so ask it with the harness's question tool (Claude Code: `AskUserQuestion`), never as a request to type an answer. Only without a question tool, ask the same choices in plain text and end the turn.
+
+- **Briefing first, then one tool call, then the question.** Put the item's briefing (or the recorded-choices summary in 6c) in a message of its own. Then make one tool call before asking: a read of that item's identity, for example `jq '.items[] | select(.number == <n>) | {type, number, url}' "$INBOX_TMP/snapshot.json"`. A question dialog collapses the text streamed in the same message, so the briefing must already be in the transcript. Never show the briefing only inside the dialog.
+- **The question stands on its own.** Name the item in it, for example header `#5858` and question "#5858 (relay agent OTLP logs): which actions should I record?".
+- **Options are the actions that apply** (6c), each with a one-line description of what it hands off to. Put the recommended action first and append "(Recommended)" to its label.
+- **Pull request:** one multi-select question with the applicable of Triage, Review and Reply, plus Skip. Selecting Skip together with an action is contradictory: ask again.
+- **Issue:** one single-select question: Assess (the `issue` command), Reply, Skip.
+- **Discussion:** one single-select question: Reply, Skip.
+- **Other decisions:** the tour offer (Start the tour, End here), the batch (6a), the confirmation of the recorded choices (Run these, Change a choice, Cancel), the order of the two bulk runs, and the next batch (6d) are single-select questions too.
+
 ### 6a. Select the batch
 
-Offer the default: the top five attention items in report order (explicit before uncertain, then most recently updated). The user may accept the default or reply with specific item numbers from the table.
+Offer the default: the top five attention items in report order (explicit before uncertain, then most recently updated). The user may accept the default or reply with specific item numbers from the table. Ask with the question tool: the default as the first option, its label naming the item numbers, and a second option to pick items. Custom item numbers come through the tool's free-text answer (Claude Code: Other).
 
 - A batch is at most five attention items. If the user names more than five, or names an item that is not in the "Needs your attention" group, reject the selection with a clear message (for example, "Pick up to five items from the attention table; #<n> is not in that group") and ask again.
 - When fewer than five attention items exist, the batch is all of them and no "next five" is offered.
@@ -204,7 +216,7 @@ Present the selected items one at a time, in report order, each with focused con
 
 Acting is always the user's explicit choice; nothing here acts on its own (FR-014). `review`, `triage`, `issue`, and `bulk` need a local checkout of the target repository: offer them only when `inbox` is running inside one. When it is not (for example `--repo owner/name` was given with no local checkout, or the current checkout is a different repository than the target), state that acting is unavailable in this context except for Reply, and still deliver the full read-only report and tour (FR-016). `reply` needs no checkout, so without a local checkout of the target repository only Reply and skip are offered.
 
-While presenting each toured item, ask which action to take on it and record the choice. Launch nothing per item; `inbox` never reimplements review, triage, apply, posting, or merge logic and adds no write authority of its own (FR-015):
+While presenting each toured item, ask which action to take on it with the question tool (see [Asking during the tour](#asking-during-the-tour)) and record the choice. Launch nothing per item; `inbox` never reimplements review, triage, apply, posting, or merge logic and adds no write authority of its own (FR-015):
 
 - Pull request: review, triage, reply, or skip. Offer review and triage only where they apply: when both apply to the PR (per the shared assessment), offer both without choosing precedence; when only one applies, offer that one. Reply may be recorded together with review or triage, so the same PR can be in the reply queue and in a bulk list.
 - Issue: assess with the `issue` command, reply, or skip. `issue` and Reply exclude each other, because `issue` ends by offering its own hand-off of its reply draft to `reply`.

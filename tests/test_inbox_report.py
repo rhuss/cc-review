@@ -230,6 +230,15 @@ class TourAndFanoutContract(unittest.TestCase):
         self.assertIn("recommend continuing from a fresh context", self.md)
         self.assertIn("run `inbox` again", self.md)
 
+    def test_tour_choices_use_question_tool(self):
+        # Per-item action choices are asked with the harness's question tool,
+        # after the briefing is already in the transcript, not as typed answers.
+        self.assertIn("### Asking during the tour", self.md)
+        self.assertIn("ask it with the harness's question tool", self.md)
+        self.assertIn("Briefing first, then one tool call, then the question", self.md)
+        self.assertIn("one multi-select question with the applicable of Triage, Review and Reply", self.md)
+        self.assertIn("ask which action to take on it with the question tool", self.md)
+
     def test_discussion_offers_reply(self):
         # Spec 015 FR-019: Discussions get Reply instead of a textual suggestion.
         self.assertIn("Discussion: reply or skip", self.md)
