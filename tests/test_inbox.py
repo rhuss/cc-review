@@ -31,10 +31,9 @@ def emit(value):
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(1)
-def top_level_fields(query):
-    # Names at depth 0 of the "... on <Type> { ... }" selection; nested
-    # selections, arguments and the $id variable do not count.
-    body = query[re.search(r"\.\.\. on \w+ \{", query).end():]
+def top_level_fields(body):
+    # Names at depth 0 of the "... on <Type> { ... }" selection that body starts
+    # inside; nested selections, arguments and the $id variable do not count.
     names, depth, parens = set(), 0, 0
     for token in re.findall(r"[{}()]|\w+", body):
         if token == "{": depth += 1
@@ -59,6 +58,22 @@ elif args and args[0] == "api" and "graphql" in args:
     if "InboxIdentity" in query:
         if fixture.get("auth_error"): fail(fixture["auth_error"])
         emit({"data":{"viewer":{"login":fixture.get("login", "alice")}}})
+    elif "InboxRepository" in query:
+        # Pages of {nodes, total, more, permission, cursor}, selected by the cursor
+        # variable ("c<N>"), or a string to fail; "response" emits a raw answer.
+        pages = fixture.get("repository_labels", [{}])
+        if isinstance(pages, str): fail(pages)
+        index = int(values["cursor"][1:]) if "cursor" in values else 0
+        page = pages[index]
+        if isinstance(page, str): fail(page)
+        if "response" in page:
+            emit(page["response"])
+            sys.exit(page.get("exit_code", 0))
+        nodes, more = page.get("nodes", []), page.get("more", False)
+        cursor = page.get("cursor", "c" + str(index + 1)) if more else None
+        emit({"data":{"repository":{"viewerPermission":page.get("permission", "READ"), "labels":{
+            "nodes":nodes, "totalCount":page.get("total", len(nodes)),
+            "pageInfo":{"hasNextPage":more, "endCursor":cursor}}}}})
     elif "InboxSearch_" in query:
         kind = re.search(r"InboxSearch_(pr|issue|discussion)", query).group(1)
         source = fixture.get("search", {}).get(kind, {})
@@ -81,12 +96,17 @@ elif args and args[0] == "api" and "graphql" in args:
     elif "InboxDetail_" in query:
         value = fixture.get("details", {}).get(values["id"], {})
         if isinstance(value, str): fail(value)
-        if "response" in value: emit(value["response"])
+        if "response" in value:
+            emit(value["response"])
+            sys.exit(value.get("exit_code", 0))
         else:
-            # Like GitHub, return only the top-level fields the query selects.
-            fields = top_level_fields(query) | {"__typename"}
-            selected = {k: v for k, v in value.items() if k in fields}
-            emit({"data":{"node":selected}})
+            # Like GitHub, answer each aliased node selection (the conversation
+            # and labelFacts) with only the top-level fields it selects.
+            data = {}
+            for match in re.finditer(r"(?:(\w+): )?node\(id: \$id\) \{ __typename \.\.\. on \w+ \{", query):
+                fields = top_level_fields(query[match.end():]) | {"__typename"}
+                data[match.group(1) or "node"] = {k: v for k, v in value.items() if k in fields}
+            emit({"data":data})
     else:
         fail("unknown GraphQL query")
 else:
@@ -114,8 +134,37 @@ def comment(body="Can @alice check this?", author="bob"):
             "createdAt": "2026-10-21T10:00:00Z", "updatedAt": "2026-10-21T10:00:00Z"}
 
 
-def detail(kind="issue", number=1):
-    value = dict(item(kind, number), body="Discuss the change.", comments=connection([comment()]), assignees=connection())
+def label(name, description=None):
+    return {"name": name, "description": description}
+
+
+def label_event(name, at, actor="stale-bot", typename="Bot"):
+    return {"createdAt": at, "actor": {"login": actor, "__typename": typename}, "label": {"name": name}}
+
+
+def linked_issue(number, repository="acme/widgets", labels=(), state="OPEN"):
+    return {"number": number, "url": f"https://github.com/{repository}/issues/{number}", "state": state,
+            "repository": {"nameWithOwner": repository}, "labels": connection(labels)}
+
+
+def aliased(value, errors=()):
+    """A raw detail answer as GitHub sends it: the conversation node and the labelFacts alias."""
+    fields = ("labels", "labelEvents", "linkedIssues")
+    facts = {key: val for key, val in value.items() if key in fields}
+    response = {"data": {"node": {key: val for key, val in value.items() if key not in fields},
+                         "labelFacts": dict(facts, __typename=value["__typename"])}}
+    if errors:
+        response["errors"] = list(errors)
+    return response
+
+
+def detail(kind="issue", number=1, labels=(), events=(), linked=()):
+    value = dict(item(kind, number), body="Discuss the change.", comments=connection([comment()]), assignees=connection(),
+                 labels=connection(labels))
+    if kind != "discussion":
+        value["labelEvents"] = connection(events)
+    if kind == "pr":
+        value["linkedIssues"] = connection(linked)
     if kind == "pr":
         value.update(headRefOid="new-head", reviewDecision="CHANGES_REQUESTED",
                      reviews=connection([dict(comment("Please adjust this"), state="CHANGES_REQUESTED",
@@ -695,6 +744,9 @@ class InboxTests(unittest.TestCase):
             def graphql(self, query, variables=None, deadline=None):
                 if "InboxIdentity" in query:
                     return {"data": {"viewer": {"login": "alice"}}}
+                if "InboxRepository" in query:
+                    return {"data": {"repository": {"viewerPermission": "READ", "labels": {
+                        "nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
                 if "InboxSearch_issue" in query:
                     data = {}
                     for reason in module.REASONS["issue"]:
@@ -747,6 +799,449 @@ class InboxTests(unittest.TestCase):
             self.assertEqual("api", args[0])
             self.assertIn("graphql", args)
             self.assertTrue(next(arg[6:] for arg in args if arg.startswith("query=")).startswith("query "))
+
+    def labeled(self, kind, value, number=1):
+        return self.snapshot("--type", kind, fixture={
+            "search": {kind: {"authored": {"nodes": [item(kind, number)]}}},
+            "details": {f"{kind}-{number}": value}})
+
+    def test_detail_query_selects_label_facts_per_kind(self):
+        fixture = {"search": {kind: {"authored": {"nodes": [item(kind)]}} for kind in ("pr", "issue", "discussion")},
+                   "details": {f"{kind}-1": detail(kind) for kind in ("pr", "issue", "discussion")}}
+        self.snapshot(fixture=fixture)
+        queries = {kind: next(a for call in self.calls() for a in call if a.startswith("query=query InboxDetail_" + kind))
+                   for kind in ("pr", "issue", "discussion")}
+        for kind, query in queries.items():
+            with self.subTest(kind=kind):
+                self.assertIn("labels(first: 20) { totalCount pageInfo { hasNextPage hasPreviousPage }"
+                              " nodes { name description } }", query)
+                events = "labelEvents: timelineItems(itemTypes: [LABELED_EVENT], last: 20) { filteredCount totalCount"
+                linked = "linkedIssues: closingIssuesReferences(first: 10)"
+                self.assertEqual(kind != "discussion", events in query)
+                self.assertEqual(kind == "pr", linked in query)
+                if kind != "discussion":
+                    self.assertIn("... on LabeledEvent { createdAt actor { login __typename } label { name } }", query)
+                # Label facts live only in the second alias of the same node, so a failing
+                # label field cannot null the conversation.
+                alias = query.index("labelFacts: node(id: $id) { __typename ... on ")
+                self.assertEqual(1, query.count("labelFacts:"))
+                for name in ("labels(first:", "labelEvents:", "linkedIssues:"):
+                    self.assertNotIn(name, query[:alias])
+                self.assertIn("labels(first: 20)", query[alias:])
+        self.assertIn("nodes { number url state repository { nameWithOwner } labels(first: 20)", queries["pr"])
+
+    def test_labels_join_most_recent_adding_event(self):
+        value = detail(labels=[label("stale", "No recent activity"), label("bug"), label("help")], events=[
+            label_event("stale", "2026-11-01T08:00:00Z", actor="old-bot"),
+            label_event("bug", "2026-11-02T08:00:00Z", actor=None),
+            label_event("removed", "2026-11-03T08:00:00Z"),
+            {"createdAt": "2026-11-04T08:00:00Z", "actor": {"login": "x", "__typename": "User"}, "label": None},
+            label_event("stale", "2026-12-01T08:17:03Z", actor="stale-bot")])
+        value["labelEvents"]["nodes"][1]["actor"] = None
+        entry = self.labeled("issue", value)["items"][0]
+        self.assertEqual([
+            {"name": "stale", "description": "No recent activity", "added_at": "2026-12-01T08:17:03Z",
+             "added_by": "stale-bot", "added_by_type": "Bot"},
+            {"name": "bug", "description": None, "added_at": "2026-11-02T08:00:00Z",
+             "added_by": None, "added_by_type": None},
+            {"name": "help", "description": None, "added_at": None, "added_by": None, "added_by_type": None}],
+            entry["labels"])
+        self.assertTrue(entry["labels_complete"])
+        self.assertTrue(entry["label_events_complete"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+        self.assertNotIn("removed", json.dumps(entry))
+        for raw in ("labels", "labelEvents", "linkedIssues"):
+            self.assertNotIn(raw, entry["detail"])
+        self.assertNotIn("linked_issues", entry)
+
+    def test_discussion_labels_have_no_event_fields(self):
+        value = detail("discussion", labels=[label("question", "Further information is requested")])
+        value["labelEvents"] = connection([label_event("question", "2026-11-01T00:00:00Z")])
+        entry = self.labeled("discussion", value)["items"][0]
+        self.assertEqual([{"name": "question", "description": "Further information is requested",
+                           "added_at": None, "added_by": None, "added_by_type": None}], entry["labels"])
+        self.assertTrue(entry["labels_complete"])
+        self.assertTrue(entry["label_events_complete"])
+        self.assertNotIn("linked_issues", entry)
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+
+    def test_label_truncation_is_reported_without_incomplete_context(self):
+        value = detail(labels=[label("a")], events=[label_event("a", "2026-11-01T00:00:00Z")])
+        value["labels"].update(totalCount=25, pageInfo={"hasNextPage": True, "hasPreviousPage": False})
+        value["labelEvents"].update(totalCount=40, pageInfo={"hasNextPage": False, "hasPreviousPage": True})
+        snap = self.labeled("issue", value)
+        entry = snap["items"][0]
+        self.assertFalse(entry["labels_complete"])
+        self.assertFalse(entry["label_events_complete"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+        warnings = " ".join(snap["warnings"])
+        self.assertIn("issue #1: detail.labels: activity is truncated", warnings)
+        self.assertIn("issue #1: detail.labelEvents: activity is truncated", warnings)
+
+    def test_missing_or_null_label_connections_are_unavailable_not_incomplete(self):
+        for change in ("null", "missing"):
+            with self.subTest(change=change):
+                value = detail(labels=[label("a")])
+                if change == "null":
+                    value["labels"] = None
+                    value["labelEvents"] = None
+                else:
+                    del value["labels"], value["labelEvents"]
+                entry = self.labeled("issue", value)["items"][0]
+                self.assertEqual([], entry["labels"])
+                self.assertFalse(entry["labels_complete"])
+                self.assertFalse(entry["label_events_complete"])
+                self.assertTrue(entry["context_complete"], entry["warnings"])
+                warnings = " ".join(entry["warnings"])
+                self.assertIn("detail.labels:", warnings)
+                self.assertIn("detail.labelEvents:", warnings)
+
+    def test_malformed_label_nodes_are_skipped_with_a_warning(self):
+        value = detail(labels=[label("ok"), {"description": "no name"}, "text"],
+                       events=[{"createdAt": None, "label": {"name": "ok"}}, "text", {"label": "ok"}])
+        entry = self.labeled("issue", value)["items"][0]
+        self.assertEqual(["ok"], [entry_label["name"] for entry_label in entry["labels"]])
+        self.assertIsNone(entry["labels"][0]["added_at"])
+        self.assertFalse(entry["labels_complete"])
+        self.assertFalse(entry["label_events_complete"])
+        warnings = " ".join(entry["warnings"])
+        self.assertIn("detail.labels.nodes[1]: a malformed label was skipped", warnings)
+        self.assertIn("detail.labels.nodes[2]: a malformed label was skipped", warnings)
+        for index in range(3):
+            self.assertIn(f"detail.labelEvents.nodes[{index}]: a malformed label event was skipped", warnings)
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+
+    def test_label_text_is_sanitized(self):
+        value = detail(labels=[label("stale\x1b[31m‮", "Closes \x07soon​")],
+                       events=[label_event("stale\x1b[31m‮", "2026-11-01T00:00:00Z")])
+        entry = self.labeled("issue", value)["items"][0]
+        self.assertEqual("stale", entry["labels"][0]["name"])
+        self.assertEqual("Closes soon", entry["labels"][0]["description"])
+        self.assertEqual("2026-11-01T00:00:00Z", entry["labels"][0]["added_at"])
+
+    def test_label_graphql_errors_do_not_make_context_incomplete(self):
+        value = detail("pr", labels=[label("a")])
+        value["linkedIssues"] = None
+        response = aliased(value, [{"message": "cannot read linked issue", "path": ["labelFacts", "linkedIssues"]}])
+        entry = self.labeled("pr", {"response": response, "exit_code": 1})["items"][0]
+        self.assertEqual([], entry["linked_issues"])
+        self.assertFalse(entry["linked_issues_complete"])
+        self.assertEqual(["a"], [entry_label["name"] for entry_label in entry["labels"]])
+        self.assertIn("detail.linkedIssues: Partial detail: cannot read linked issue", entry["warnings"])
+        self.assertNotIn("linkedIssues", entry["detail"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+
+    def test_non_label_graphql_errors_keep_context_incomplete(self):
+        response = aliased(detail("pr", labels=[label("a")]), [
+            {"message": "cannot read labels", "path": ["labelFacts", "labels"]},
+            {"message": "cannot read comments", "path": ["node", "comments"]},
+            {"message": "rate limited"}])
+        entry = self.labeled("pr", {"response": response, "exit_code": 1})["items"][0]
+        self.assertIn("detail.labels: Partial detail: cannot read labels", entry["warnings"])
+        self.assertIn("Partial detail: cannot read comments", entry["warnings"])
+        self.assertIn("Partial detail: rate limited", entry["warnings"])
+        self.assertFalse(entry["context_complete"])
+
+    def test_failed_label_facts_alias_keeps_the_conversation(self):
+        # timelineItems is non-null, so GitHub nulls the whole labelFacts alias on its error.
+        for kind in ("issue", "pr"):
+            with self.subTest(kind=kind):
+                response = aliased(detail(kind, labels=[label("a")]),
+                                   [{"message": "timeline failed", "path": ["labelFacts", "labelEvents"]}])
+                response["data"]["labelFacts"] = None
+                entry = self.labeled(kind, {"response": response, "exit_code": 1})["items"][0]
+                self.assertEqual("Discuss the change.", entry["detail"]["body"])
+                self.assertTrue(entry["context_complete"], entry["warnings"])
+                self.assertEqual([], entry["labels"])
+                self.assertFalse(entry["labels_complete"])
+                self.assertFalse(entry["label_events_complete"])
+                self.assertIn("detail.labelEvents: Partial detail: timeline failed", entry["warnings"])
+                self.assertIn("detail.labels: not returned; treated as unavailable.", entry["warnings"])
+                if kind == "pr":
+                    self.assertEqual([], entry["linked_issues"])
+                    self.assertFalse(entry["linked_issues_complete"])
+                    self.assertTrue(entry["assessment"]["review"]["complete"])
+
+    def test_lost_conversation_keeps_githubs_reason_when_label_facts_survive(self):
+        response = aliased(detail(labels=[label("a")]),
+                           [{"message": "Something went wrong", "path": ["node", "comments"]}])
+        response["data"]["node"] = None
+        entry = self.labeled("issue", {"response": response, "exit_code": 1})["items"][0]
+        self.assertIsNone(entry["detail"])
+        self.assertFalse(entry["context_complete"])
+        self.assertEqual(["Could not read conversation: Something went wrong"], entry["warnings"])
+        self.assertNotIn("labels", entry)
+
+    def test_pr_labels_join_their_adding_events(self):
+        value = detail("pr", labels=[label("stale", "No recent activity")],
+                       events=[label_event("stale", "2026-12-01T08:17:03Z", actor="github-actions")])
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertEqual([{"name": "stale", "description": "No recent activity", "added_at": "2026-12-01T08:17:03Z",
+                           "added_by": "github-actions", "added_by_type": "Bot"}], entry["labels"])
+        self.assertTrue(entry["label_events_complete"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+        for raw in ("labels", "labelEvents", "linkedIssues"):
+            self.assertNotIn(raw, entry["detail"])
+        del value["labelEvents"]
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertIsNone(entry["labels"][0]["added_at"])
+        self.assertIsNone(entry["labels"][0]["added_by"])
+        self.assertFalse(entry["label_events_complete"])
+        self.assertIn("detail.labelEvents: not returned; treated as unavailable.", entry["warnings"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+
+    def test_unreadable_label_event_hides_older_additions(self):
+        # Events arrive oldest first; the unreadable node may re-add "stale" later.
+        value = detail(labels=[label("stale"), label("bug")], events=[
+            label_event("stale", "2026-10-01T00:00:00Z", actor="old-bot"), None,
+            label_event("bug", "2026-11-05T00:00:00Z", actor="carol", typename="User")])
+        entry = self.labeled("issue", value)["items"][0]
+        stale, bug = entry["labels"]
+        self.assertEqual((None, None, None), (stale["added_at"], stale["added_by"], stale["added_by_type"]))
+        self.assertEqual(("2026-11-05T00:00:00Z", "carol", "User"),
+                         (bug["added_at"], bug["added_by"], bug["added_by_type"]))
+        self.assertFalse(entry["label_events_complete"])
+        self.assertIn("detail.labelEvents.nodes: some activity is unavailable.", entry["warnings"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+
+    def test_malformed_label_event_hides_older_additions(self):
+        value = detail(labels=[label("stale"), label("bug")], events=[
+            label_event("stale", "2026-10-01T00:00:00Z", actor="old-bot"), {"createdAt": None, "label": {"name": "x"}},
+            label_event("bug", "2026-11-05T00:00:00Z", actor="carol", typename="User")])
+        entry = self.labeled("issue", value)["items"][0]
+        stale, bug = entry["labels"]
+        self.assertEqual((None, None, None), (stale["added_at"], stale["added_by"], stale["added_by_type"]))
+        self.assertEqual("2026-11-05T00:00:00Z", bug["added_at"])
+        self.assertFalse(entry["label_events_complete"])
+        self.assertIn("detail.labelEvents.nodes[1]: a malformed label event was skipped.", entry["warnings"])
+
+    def test_pr_label_event_coverage_uses_the_filtered_count(self):
+        # On pull requests GitHub's totalCount counts every timeline item despite itemTypes.
+        value = detail("pr", labels=[label("stale")], events=[label_event("stale", "2026-12-01T08:17:03Z")])
+        value["labelEvents"].update(totalCount=253, filteredCount=1)
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertTrue(entry["label_events_complete"])
+        self.assertEqual("2026-12-01T08:17:03Z", entry["labels"][0]["added_at"])
+        self.assertFalse([w for w in entry["warnings"] if w.startswith("detail.labelEvents")], entry["warnings"])
+        value["labelEvents"].update(filteredCount=25, pageInfo={"hasNextPage": False, "hasPreviousPage": True})
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertFalse(entry["label_events_complete"])
+        self.assertIn("detail.labelEvents: activity is truncated; earlier or later entries were not inspected.",
+                      entry["warnings"])
+
+    def test_every_recorded_label_fact_is_sanitized(self):
+        value = detail("pr", labels=[label("stale")], linked=[dict(
+            linked_issue(9, labels=[label("triage\x07", "Not ‮reviewed")]),
+            url="https://github.com/acme/widgets/issues/9\x1b[2J", state="OPEN\x07",
+            repository={"nameWithOwner": "acme/widgets​"})],
+            events=[{"createdAt": "2026-11-01T00:00:00Z\x07", "label": {"name": "stale"},
+                     "actor": {"login": "bot\x1b[31m", "__typename": "Bot‮"}}])
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertEqual({"name": "stale", "description": None, "added_at": "2026-11-01T00:00:00Z",
+                          "added_by": "bot", "added_by_type": "Bot"}, entry["labels"][0])
+        self.assertEqual({"number": 9, "url": "https://github.com/acme/widgets/issues/9", "state": "OPEN",
+                          "repository": "acme/widgets", "same_repository": True,
+                          "labels": [{"name": "triage", "description": "Not reviewed"}], "labels_complete": True},
+                         entry["linked_issues"][0])
+
+    def test_skipped_label_nodes_keep_names_and_events_aligned(self):
+        value = detail(labels=[None, {"description": "no name"}, label("stale"), label("bug")],
+                       events=[label_event("stale", "2026-12-01T08:17:03Z"),
+                               label_event("bug", "2026-12-02T00:00:00Z", actor="carol", typename="User")])
+        entry = self.labeled("issue", value)["items"][0]
+        self.assertEqual([("stale", "2026-12-01T08:17:03Z", "stale-bot"), ("bug", "2026-12-02T00:00:00Z", "carol")],
+                         [(entry_label["name"], entry_label["added_at"], entry_label["added_by"])
+                          for entry_label in entry["labels"]])
+        self.assertFalse(entry["labels_complete"])
+
+    def test_label_events_join_on_unsanitized_names(self):
+        # Two names that differ only in a character clean_text removes keep their own events.
+        value = detail(labels=[label("a‍b"), label("ab")], events=[
+            label_event("a‍b", "2026-11-01T00:00:00Z", actor="first\x1b[2J"),
+            label_event("ab", "2026-12-01T00:00:00Z", actor="second", typename="User")])
+        entry = self.labeled("issue", value)["items"][0]
+        self.assertEqual([("ab", "2026-11-01T00:00:00Z", "first", "Bot"), ("ab", "2026-12-01T00:00:00Z", "second", "User")],
+                         [(entry_label["name"], entry_label["added_at"], entry_label["added_by"],
+                           entry_label["added_by_type"]) for entry_label in entry["labels"]])
+        self.assertTrue(entry["label_events_complete"])
+
+    def test_pr_linked_issues_record_repository_and_labels(self):
+        value = detail("pr", linked=[
+            linked_issue(122, labels=[label("triage", "Not reviewed yet")]),
+            linked_issue(123, repository="ACME/Widgets"),
+            linked_issue(7, repository="other/project", labels=[label("ready")], state="CLOSED"),
+            dict(linked_issue(9), repository=None)])
+        value["linkedIssues"]["nodes"][1]["labels"].update(
+            totalCount=30, pageInfo={"hasNextPage": True, "hasPreviousPage": False})
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertEqual([
+            {"number": 122, "url": "https://github.com/acme/widgets/issues/122", "state": "OPEN",
+             "repository": "acme/widgets", "same_repository": True,
+             "labels": [{"name": "triage", "description": "Not reviewed yet"}], "labels_complete": True},
+            {"number": 123, "url": "https://github.com/ACME/Widgets/issues/123", "state": "OPEN",
+             "repository": "ACME/Widgets", "same_repository": True, "labels": [], "labels_complete": False},
+            {"number": 7, "url": "https://github.com/other/project/issues/7", "state": "CLOSED",
+             "repository": "other/project", "same_repository": False,
+             "labels": [{"name": "ready", "description": None}], "labels_complete": True},
+            # An unreadable repository is never taken for the inbox repository.
+            {"number": 9, "url": "https://github.com/acme/widgets/issues/9", "state": "OPEN", "repository": None,
+             "same_repository": False, "labels": [], "labels_complete": True}],
+            entry["linked_issues"])
+        self.assertTrue(entry["linked_issues_complete"])
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+        self.assertIn("detail.linkedIssues.nodes[1].labels: activity is truncated", " ".join(entry["warnings"]))
+        self.assertNotIn("linkedIssues", entry["detail"])
+
+    def test_linked_issue_truncation_and_malformed_nodes(self):
+        value = detail("pr", linked=[linked_issue(n) for n in range(1, 11)])
+        value["linkedIssues"].update(totalCount=12, pageInfo={"hasNextPage": True, "hasPreviousPage": False})
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertEqual(list(range(1, 11)), [issue["number"] for issue in entry["linked_issues"]])
+        self.assertFalse(entry["linked_issues_complete"])
+        self.assertIn("detail.linkedIssues: activity is truncated", " ".join(entry["warnings"]))
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+        value = detail("pr", linked=[linked_issue(5), dict(linked_issue(6), number=0), dict(linked_issue(8), number=True)])
+        entry = self.labeled("pr", value)["items"][0]
+        self.assertEqual([5], [issue["number"] for issue in entry["linked_issues"]])
+        self.assertFalse(entry["linked_issues_complete"])
+        warnings = " ".join(entry["warnings"])
+        self.assertIn("detail.linkedIssues.nodes[1]: a malformed linked issue was skipped", warnings)
+        self.assertIn("detail.linkedIssues.nodes[2]: a malformed linked issue was skipped", warnings)
+        self.assertTrue(entry["context_complete"], entry["warnings"])
+
+    def repository_calls(self):
+        return [call for call in self.calls() if any(a.startswith("query=query InboxRepository") for a in call)]
+
+    def test_repository_context_reads_permission_and_label_set(self):
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": [
+            {"permission": "MODERATE", "nodes": [label("ready\x1b[31m", "Approved ‮for work"), label("bug")]}]})
+        self.assertEqual({"viewer_permission": "MODERATE", "labels_total": 2, "labels_complete": True,
+                          "labels": [{"name": "ready", "description": "Approved for work"},
+                                     {"name": "bug", "description": None}]}, snap["repository_context"])
+        calls = self.repository_calls()
+        self.assertEqual(1, len(calls))
+        self.assertFalse(any(a.startswith("cursor=") for a in calls[0]))
+        self.assertIn("owner=acme", calls[0])
+        self.assertIn("name=widgets", calls[0])
+        query = next(a for a in calls[0] if a.startswith("query="))
+        self.assertIn("viewerPermission labels(first: 100, after: $cursor, orderBy: {field: NAME, direction: ASC})",
+                      query)
+        self.assertFalse([w for w in snap["warnings"] if w.startswith("repository:")])
+
+    def test_repository_label_set_pages_at_most_five_times(self):
+        pages = [{"nodes": [label("l" + str(i))], "total": 6, "more": i < 5} for i in range(6)]
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": pages})
+        context = snap["repository_context"]
+        self.assertEqual(["l0", "l1", "l2", "l3", "l4"], [entry["name"] for entry in context["labels"]])
+        self.assertEqual(6, context["labels_total"])
+        self.assertFalse(context["labels_complete"])
+        self.assertEqual("READ", context["viewer_permission"])
+        cursors = [[a for a in call if a.startswith("cursor=")] for call in self.repository_calls()]
+        self.assertEqual([[], ["cursor=c1"], ["cursor=c2"], ["cursor=c3"], ["cursor=c4"]], cursors)
+        self.assertIn("repository: label set limited to 500 labels", " ".join(snap["warnings"]))
+
+    def test_repository_label_set_stops_without_end_cursor(self):
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": [
+            {"nodes": [label("a")], "total": 150, "more": True, "cursor": None}]})
+        self.assertFalse(snap["repository_context"]["labels_complete"])
+        self.assertEqual(1, len(self.repository_calls()))
+        self.assertIn("repository: label set pagination is unavailable", " ".join(snap["warnings"]))
+
+    def test_repository_context_failure_is_a_warning_not_a_failed_run(self):
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": "resource not accessible",
+                                                          "search": {"issue": {"authored": {"nodes": [item()]}}},
+                                                          "details": {"issue-1": detail()}})
+        self.assertEqual({"viewer_permission": None, "labels": [], "labels_total": None, "labels_complete": False},
+                         snap["repository_context"])
+        self.assertIn("repository: label set or permission is unavailable: resource not accessible",
+                      snap["warnings"])
+        self.assertEqual(1, len(snap["items"]))
+        self.assertTrue(snap["items"][0]["context_complete"])
+
+    def test_later_label_page_failure_keeps_permission_and_says_so(self):
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": [
+            {"permission": "TRIAGE", "nodes": [label("a"), None], "total": 3, "more": True}, "rate limited"]})
+        context = snap["repository_context"]
+        self.assertEqual("TRIAGE", context["viewer_permission"])
+        self.assertEqual(["a"], [entry["name"] for entry in context["labels"]])
+        self.assertFalse(context["labels_complete"])
+        warnings = " ".join(snap["warnings"])
+        self.assertIn("repository: some labels are unavailable.", warnings)
+        self.assertIn("repository: later labels are unavailable: rate limited", warnings)
+        self.assertNotIn("permission is unavailable", warnings)
+
+    def test_repository_label_set_short_of_its_total_is_incomplete(self):
+        for nodes, total in (([label("a"), None], 2), ([label("a")], 3)):
+            with self.subTest(total=total):
+                snap = self.snapshot("--type", "issue", fixture={"repository_labels": [{"nodes": nodes, "total": total}]})
+                context = snap["repository_context"]
+                self.assertEqual(["a"], [entry["name"] for entry in context["labels"]])
+                self.assertEqual(total, context["labels_total"])
+                self.assertFalse(context["labels_complete"])
+                self.assertIn("repository: label set is incomplete; some labels were not returned.", snap["warnings"])
+                self.assertEqual(None in nodes, "repository: some labels are unavailable." in snap["warnings"])
+
+    def test_unreadable_repository_is_a_warning_not_a_failed_run(self):
+        response = {"data": {"repository": None},
+                    "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a Repository"}]}
+        snap = self.snapshot("--type", "issue", fixture={
+            "repository_labels": [{"response": response, "exit_code": 1}],
+            "search": {"issue": {"authored": {"nodes": [item()]}}}, "details": {"issue-1": detail()}})
+        self.assertEqual({"viewer_permission": None, "labels": [], "labels_total": None, "labels_complete": False},
+                         snap["repository_context"])
+        self.assertTrue([w for w in snap["warnings"] if w.startswith("repository: label set or permission is unavailable:")])
+        self.assertEqual(1, len(snap["items"]))
+        self.assertTrue(snap["items"][0]["context_complete"])
+        response["data"]["repository"] = "bad shape"
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": [{"response": response}]})
+        self.assertIsNone(snap["repository_context"]["viewer_permission"])
+        self.assertIn("repository: repository data is unavailable.", snap["warnings"])
+
+    def test_repository_partial_response_keeps_permission(self):
+        response = {"data": {"repository": {"viewerPermission": "WRITE", "labels": None}},
+                    "errors": [{"message": "labels unavailable", "path": ["repository", "labels"]}]}
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": [{"response": response, "exit_code": 1}]})
+        context = snap["repository_context"]
+        self.assertEqual("WRITE", context["viewer_permission"])
+        self.assertFalse(context["labels_complete"])
+        warnings = " ".join(snap["warnings"])
+        self.assertIn("repository: partial data: labels unavailable", warnings)
+        self.assertIn("repository: label set is unavailable", warnings)
+
+    def test_deprecated_triage_plus_permission_maps_to_moderate(self):
+        snap = self.snapshot("--type", "issue", fixture={"repository_labels": [{"permission": "TRIAGE_PLUS"}]})
+        self.assertEqual("MODERATE", snap["repository_context"]["viewer_permission"])
+        self.assertNotIn("repository: viewer permission is unavailable or unknown.", snap["warnings"])
+
+    def test_unknown_viewer_permission_is_null_with_a_warning(self):
+        # A list or object must not crash the alias lookup (unhashable values).
+        for permission in ("OWNER", None, ["WRITE"], {"name": "WRITE"}):
+            with self.subTest(permission=permission):
+                snap = self.snapshot("--type", "issue", fixture={"repository_labels": [{"permission": permission}]})
+                self.assertIsNone(snap["repository_context"]["viewer_permission"])
+                self.assertTrue(snap["repository_context"]["labels_complete"])
+                self.assertIn("repository: viewer permission is unavailable or unknown.", snap["warnings"])
+
+    def test_label_bounds_in_scope_and_no_extra_request_per_item(self):
+        kinds = ("pr", "issue", "discussion")
+        fixture = {"search": {kind: {"authored": {"nodes": [item(kind, n) for n in (1, 2)]}} for kind in kinds},
+                   "details": {f"{kind}-{n}": detail(kind, n, labels=[label("a")]) for kind in kinds for n in (1, 2)},
+                   "repository_labels": [{"nodes": [label("a")], "total": 3, "more": True},
+                                         {"nodes": [label("b")], "total": 3, "more": True},
+                                         {"nodes": [label("c")], "total": 3}]}
+        snap = self.snapshot(fixture=fixture)
+        bounds = snap["scope"]["detail_bounds"]
+        self.assertEqual({"labels": 20, "label_events": 20, "linked_issues": 10, "repository_labels": 500},
+                         {key: bounds[key] for key in ("labels", "label_events", "linked_issues", "repository_labels")})
+        self.assertEqual(6, len(snap["items"]))
+        details = [a for call in self.calls() for a in call if a.startswith("query=query InboxDetail_")]
+        self.assertEqual(6, len(details))
+        self.assertEqual(3, len(self.repository_calls()))
+        # Every GitHub request of the run: identity, three label pages, one search per
+        # type, and exactly one detail request per item (SC-004).
+        self.assertEqual(1 + 3 + 3 + 6, len([call for call in self.calls() if "graphql" in call]))
+        self.assertTrue(all(entry["context_complete"] for entry in snap["items"]), snap["warnings"])
+        self.assertTrue(snap["repository_context"]["labels_complete"])
 
     def test_opencode_install_exposes_inbox_and_resolves_core(self):
         result = subprocess.run(["bash", str(ROOT / "review/opencode/install.sh"),

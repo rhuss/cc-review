@@ -28,8 +28,18 @@
       "replies": 10,
       "body_characters": 2000,
       "activity_body_characters": 1000,
-      "people": 100
+      "people": 100,
+      "labels": 20,
+      "label_events": 20,
+      "linked_issues": 10,
+      "repository_labels": 500
     }
+  },
+  "repository_context": {
+    "viewer_permission": "READ",
+    "labels": [],
+    "labels_total": 0,
+    "labels_complete": true
   },
   "sources": [
     {"type": "pr", "status": "ok", "discovered": 0, "selected": 0, "queries": [], "warnings": []},

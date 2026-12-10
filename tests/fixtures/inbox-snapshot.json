@@ -28,19 +28,35 @@
       "replies": 10,
       "body_characters": 2000,
       "activity_body_characters": 1000,
-      "people": 100
+      "people": 100,
+      "labels": 20,
+      "label_events": 20,
+      "linked_issues": 10,
+      "repository_labels": 500
     }
   },
+  "repository_context": {
+    "viewer_permission": "READ",
+    "labels": [
+      {"name": "accepted", "description": "Approved for a community PR"},
+      {"name": "inactive", "description": "No activity; closes automatically"},
+      {"name": "needs-triage", "description": "New, not yet reviewed by a maintainer"},
+      {"name": "question", "description": "Further information is requested"}
+    ],
+    "labels_total": 4,
+    "labels_complete": true
+  },
   "sources": [
-    {"type": "pr", "status": "ok", "discovered": 3, "selected": 3,
+    {"type": "pr", "status": "ok", "discovered": 4, "selected": 4,
      "queries": [
        {"reason": "review_requested", "total": 1, "incomplete": false},
-       {"reason": "authored", "total": 1, "incomplete": false},
+       {"reason": "authored", "total": 3, "incomplete": false},
        {"reason": "reviewed", "total": 1, "incomplete": false}
      ],
      "warnings": []},
-    {"type": "issue", "status": "ok", "discovered": 2, "selected": 2,
+    {"type": "issue", "status": "ok", "discovered": 3, "selected": 3,
      "queries": [
+       {"reason": "authored", "total": 1, "incomplete": false},
        {"reason": "mentioned", "total": 1, "incomplete": false},
        {"reason": "assigned", "total": 1, "incomplete": false}
      ],
@@ -65,6 +81,11 @@
       "reasons": ["review_requested"],
       "context_complete": true,
       "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
       "detail": {
         "body": "Adds a bounded retry budget so a flapping dependency cannot amplify load.",
         "headRefOid": "aaa1090000000000000000000000000000000109",
@@ -93,6 +114,11 @@
       "reasons": ["authored"],
       "context_complete": true,
       "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
       "detail": {
         "body": "Make CLI flags win over env, env over file.",
         "headRefOid": "bbb0440000000000000000000000000000000044",
@@ -121,6 +147,12 @@
       "reasons": ["mentioned"],
       "context_complete": true,
       "warnings": [],
+      "labels": [
+        {"name": "needs-triage", "description": "New, not yet reviewed by a maintainer",
+         "added_at": "2026-11-04T10:00:00Z", "added_by": "triage-bot", "added_by_type": "Bot"}
+      ],
+      "labels_complete": true,
+      "label_events_complete": true,
       "detail": {
         "body": "Since 1.4 the client times out under load.",
         "comments": {
@@ -143,6 +175,12 @@
       "reasons": ["commented"],
       "context_complete": true,
       "warnings": [],
+      "labels": [
+        {"name": "question", "description": "Further information is requested",
+         "added_at": null, "added_by": null, "added_by_type": null}
+      ],
+      "labels_complete": true,
+      "label_events_complete": true,
       "detail": {
         "body": "Trying to decide the budget scope.",
         "isAnswered": false,
@@ -166,6 +204,11 @@
       "reasons": ["authored"],
       "context_complete": true,
       "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
       "detail": {
         "body": "Docs for the new flags.",
         "headRefOid": "ccc0500000000000000000000000000000000050",
@@ -195,9 +238,75 @@
       "reasons": ["assigned"],
       "context_complete": true,
       "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
       "detail": {
         "body": "Badge points at the old CI.",
         "comments": {"nodes": []}
+      }
+    },
+    {
+      "id": "I_kwDOA7",
+      "type": "issue",
+      "number": 120,
+      "title": "Make the retry budget configurable per host",
+      "url": "https://github.com/acme/widget/issues/120",
+      "author": "me",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-11-01T08:17:03Z",
+      "reasons": ["authored"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [
+        {"name": "inactive", "description": "No activity; closes automatically",
+         "added_at": "2026-11-01T08:17:03Z", "added_by": "stale-bot", "added_by_type": "Bot"}
+      ],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": {
+        "body": "Hosts with different limits need their own retry budget.",
+        "comments": {
+          "nodes": [
+            {"author": {"login": "stale-bot", "__typename": "Bot"}, "url": "https://github.com/acme/widget/issues/120#issuecomment-11", "body": "This issue has had no recent activity. It may be closed in 14 days if no further activity occurs.", "createdAt": "2026-11-01T08:17:02Z", "updatedAt": "2026-11-01T08:17:02Z"}
+          ]
+        }
+      }
+    },
+    {
+      "id": "PR_kwDOA8",
+      "type": "pr",
+      "number": 121,
+      "title": "Add a per-host budget option",
+      "url": "https://github.com/acme/widget/pull/121",
+      "author": "me",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-11-03T14:00:00Z",
+      "reasons": ["authored"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [
+        {"number": 122, "url": "https://github.com/acme/widget/issues/122", "state": "OPEN", "repository": "acme/widget",
+         "same_repository": true,
+         "labels": [{"name": "needs-triage", "description": "New, not yet reviewed by a maintainer"}],
+         "labels_complete": true}
+      ],
+      "linked_issues_complete": true,
+      "detail": {
+        "body": "Fixes #122. Adds a per-host budget option.",
+        "headRefOid": "ddd1210000000000000000000000000000000121",
+        "reviewThreads": {"nodes": []},
+        "comments": {"nodes": []}
+      },
+      "assessment": {
+        "host": "github.com", "repository": "acme/widget", "number": 121, "user": "me",
+        "review": {"eligible": false, "role": "reviewer", "reason": "No outstanding request or earlier personal cc-review marker", "evidence": [], "uncertain": false, "complete": true, "exclusion": "not-requested"},
+        "triage": {"eligible": false, "role": "author", "reason": "No unresolved feedback on your PR", "evidence": [], "uncertain": false, "complete": true, "exclusion": "no-open-threads"}
       }
     }
   ],

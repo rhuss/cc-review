@@ -200,3 +200,12 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: `assessment.repair_dashes` (narrow `CODE_SPANS`) and `reply.prepare_body` (fenced, indented and quoted code, links, reference labels) are two dash-repair engines sharing only `DASH_RULES`; drafts from `issue` pass the weaker one first.
 
 > Moving the masking into one `protect(text)` helper used by both would give every posted draft the same FR-009 protection and stop the two policies from drifting.
+
+### label-timeline-own-alias
+
+- **Source**: deep-review
+- **Date**: 2026-12-09
+- **Reference**: 017-inbox-labels-triage-state
+- **Summary**: The inbox `labelFacts` alias groups the nullable `labels` and `linkedIssues` with the non-null `timelineItems`, so a timeline failure also loses current labels and linked issues.
+
+> A third alias of the same node for the label timeline alone would keep labels, needs-triage and acceptance facts on a timeline failure, still within one request per item.

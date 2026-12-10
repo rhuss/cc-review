@@ -30,6 +30,15 @@ from reviewer_activity import load_activity
 
 TYPES = ("pr", "issue", "discussion")
 DETAIL_COLLECTION_TIMEOUT_SECONDS = 120
+LABELS_PER_ITEM = 20
+LABEL_EVENTS_PER_ITEM = 20
+LINKED_ISSUES_PER_PR = 10
+REPOSITORY_LABELS_PER_PAGE = 100
+REPOSITORY_LABEL_PAGES = 5
+LABEL_FIELDS = ("labels", "labelEvents", "linkedIssues")
+PERMISSIONS = ("ADMIN", "MAINTAIN", "WRITE", "TRIAGE", "MODERATE", "READ")
+# GitHub still answers with deprecated aliases on some hosts.
+PERMISSION_ALIASES = {"TRIAGE_PLUS": "MODERATE"}
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]+"
 REASONS = {
     "pr": {"authored": "author", "assigned": "assignee", "mentioned": "mentions",
@@ -348,6 +357,7 @@ def detail_query(kind):
     actor = "author { login __typename }"
     comment = "id databaseId body url createdAt updatedAt " + actor
     page = "totalCount pageInfo { hasNextPage hasPreviousPage }"
+    labels = "labels(first: " + str(LABELS_PER_ITEM) + ") { " + page + " nodes { name description } }"
     common = "id number title url updatedAt body " + actor
     comments = "comments(last: 20) { " + page + " nodes { " + comment + " } }"
     if kind == "pr":
@@ -372,8 +382,28 @@ def detail_query(kind):
                   + " replies(last: 10) { " + page + " nodes { " + comment + " } } } }")
     else:
         fields = common + " state " + comments + " assignees(first: 100) { " + page + " nodes { login } }"
+    # Label facts come from a second alias of the same node in the same request. GitHub
+    # nulls the nearest nullable parent of a failing non-null field (timelineItems is
+    # non-null), which is then this alias and never the conversation itself.
+    facts = labels
+    if kind != "discussion":
+        # last: keeps the most recent label events, so a fresh stale label is never cut off.
+        # filteredCount: on pull requests totalCount counts every timeline item despite itemTypes.
+        facts += (" labelEvents: timelineItems(itemTypes: [LABELED_EVENT], last: " + str(LABEL_EVENTS_PER_ITEM)
+                  + ") { filteredCount " + page + " nodes { ... on LabeledEvent { createdAt actor { login __typename }"
+                  + " label { name } } } }")
+    if kind == "pr":
+        facts += (" linkedIssues: closingIssuesReferences(first: " + str(LINKED_ISSUES_PER_PR) + ") { " + page
+                  + " nodes { number url state repository { nameWithOwner } " + labels + " } }")
     return ("query InboxDetail_" + kind + "($id: ID!) { node(id: $id) { __typename ... on "
-            + TYPENAMES[kind] + " { " + fields + " } } }")
+            + TYPENAMES[kind] + " { " + fields + " } }"
+            + " labelFacts: node(id: $id) { __typename ... on " + TYPENAMES[kind] + " { " + facts + " } } }")
+
+
+def connection_total(value):
+    """The connection's item count: filteredCount where GitHub provides it, else totalCount."""
+    filtered = value.get("filteredCount")
+    return filtered if isinstance(filtered, int) and not isinstance(filtered, bool) else value.get("totalCount")
 
 
 def normalize_detail(value):
@@ -381,7 +411,8 @@ def normalize_detail(value):
 
     def visit(current, path):
         connection_name = path.rsplit(".", 1)[-1]
-        if connection_name in ("comments", "replies", "reviews", "commits", "reviewThreads", "reviewRequests", "assignees"):
+        if connection_name in ("comments", "replies", "reviews", "commits", "reviewThreads", "reviewRequests",
+                               "assignees") + LABEL_FIELDS:
             if (not isinstance(current, dict) or not isinstance(current.get("nodes"), list)
                     or not isinstance(current.get("totalCount"), int)
                     or not isinstance(current.get("pageInfo"), dict)):
@@ -394,7 +425,7 @@ def normalize_detail(value):
                 if not isinstance(page, dict):
                     page = {}
                     warnings.append(path + ": pagination is unavailable.")
-                total = current.get("totalCount", len(current["nodes"]))
+                total = connection_total(current)
                 if (page.get("hasNextPage") or page.get("hasPreviousPage")
                         or (isinstance(total, int) and total > len(current["nodes"]))):
                     warnings.append(path + ": activity is truncated; earlier or later entries were not inspected.")
@@ -416,6 +447,108 @@ def normalize_detail(value):
     return visit(value, "detail"), warnings
 
 
+def read_connection(container, name, path, warnings):
+    """Pop a connection; return its nodes and whether nothing was cut off.
+
+    normalize_detail already warns about present but malformed connections.
+    """
+    if name not in container:
+        warnings.append(path + ": not returned; treated as unavailable.")
+        return [], False
+    value = container.pop(name)
+    if not isinstance(value, dict) or not isinstance(value.get("nodes"), list):
+        return [], False
+    page, total = value.get("pageInfo"), connection_total(value)
+    complete = (isinstance(page, dict) and not page.get("hasNextPage") and not page.get("hasPreviousPage")
+                and isinstance(total, int) and not isinstance(total, bool) and total <= len(value["nodes"]))
+    return value["nodes"], complete
+
+
+def label_nodes(nodes, path, warnings, raw_names=None):
+    """Sanitized labels; raw_names, when given, receives each kept label's unsanitized name in order."""
+    labels = []
+    for index, node in enumerate(nodes):
+        if node is None:
+            continue
+        if not isinstance(node, dict) or not isinstance(node.get("name"), str):
+            warnings.append(path + ".nodes[" + str(index) + "]: a malformed label was skipped.")
+            continue
+        description = node.get("description")
+        labels.append({"name": clean_text(node["name"]),
+                       "description": clean_text(description) if isinstance(description, str) else None})
+        if raw_names is not None:
+            raw_names.append(node["name"])
+    return labels
+
+
+def cleaned(value):
+    return clean_text(value) if isinstance(value, str) else None
+
+
+def attach_label_facts(entry, facts, repository, warnings):
+    """Record current labels with their most recent adding event and, for a PR, its linked closing issues.
+
+    facts is the raw labelFacts answer: events join labels on their unsanitized names (two names
+    can differ only in characters clean_text removes), and every recorded value is sanitized here.
+    Facts only: no triage state, close date, or acceptance verdict.
+    """
+    nodes, complete = read_connection(facts, "labels", "detail.labels", warnings)
+    raw_names = []
+    labels = label_nodes(nodes, "detail.labels", warnings, raw_names)
+    entry["labels_complete"] = complete and len(labels) == len(nodes)
+    latest, gap = {}, -1
+    if entry["type"] == "discussion":
+        entry["label_events_complete"] = True  # Discussions keep no label events.
+    else:
+        events, events_complete = read_connection(facts, "labelEvents", "detail.labelEvents", warnings)
+        for index, event in enumerate(events):
+            if event is None:
+                # normalize_detail warns; the unreadable event may be a newer addition of any label.
+                events_complete, gap = False, index
+                continue
+            label = event.get("label") if isinstance(event, dict) else None
+            if isinstance(event, dict) and label is None:
+                continue  # A deleted label has no name and is no current label.
+            name = label.get("name") if isinstance(label, dict) else None
+            created = event.get("createdAt") if isinstance(event, dict) else None
+            if not isinstance(name, str) or not isinstance(created, str):
+                warnings.append("detail.labelEvents.nodes[" + str(index) + "]: a malformed label event was skipped.")
+                events_complete, gap = False, index
+                continue
+            if name not in latest or created >= latest[name][1]["createdAt"]:
+                latest[name] = (index, event)
+        entry["label_events_complete"] = events_complete
+    for label, raw_name in zip(labels, raw_names):
+        index, event = latest.get(raw_name, (-1, {}))
+        if index < gap:
+            event = {}  # Events arrive oldest first: a newer adding event may be the unreadable one.
+        actor = event.get("actor") if isinstance(event.get("actor"), dict) else {}
+        label.update(added_at=cleaned(event.get("createdAt")), added_by=cleaned(actor.get("login")),
+                     added_by_type=cleaned(actor.get("__typename")))
+    entry["labels"] = labels
+    if entry["type"] != "pr":
+        return
+    nodes, complete = read_connection(facts, "linkedIssues", "detail.linkedIssues", warnings)
+    linked = []
+    for index, node in enumerate(nodes):
+        path = "detail.linkedIssues.nodes[" + str(index) + "]"
+        number = node.get("number") if isinstance(node, dict) else None
+        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+            if node is not None:
+                warnings.append(path + ": a malformed linked issue was skipped.")
+            continue
+        issue_repository = node.get("repository")
+        name = cleaned(issue_repository.get("nameWithOwner") if isinstance(issue_repository, dict) else None)
+        issue_nodes, issue_complete = read_connection(node, "labels", path + ".labels", warnings)
+        issue_labels = label_nodes(issue_nodes, path + ".labels", warnings)
+        linked.append({"number": number, "url": cleaned(node.get("url")), "state": cleaned(node.get("state")),
+                       "repository": name,
+                       "same_repository": bool(name and repository and name.lower() == repository.lower()),
+                       "labels": issue_labels, "labels_complete": issue_complete and len(issue_labels) == len(issue_nodes)})
+    entry["linked_issues"] = linked
+    entry["linked_issues_complete"] = complete and len(linked) == len(nodes)
+
+
 def attach_assessment(entry, raw, context):
     value = dict(entry, detail=raw, host=context["host"])
     evidence = normalize_pr(value, "inbox", context["repository"], context["user"])
@@ -423,13 +556,17 @@ def attach_assessment(entry, raw, context):
     entry["assessment"] = assess_pr(evidence, context["handled"])
 
 
-def hydrate(entry, github, deadline=None, action_context=None):
+def hydrate(entry, github, repository, deadline=None, action_context=None):
     try:
         response = github.graphql(detail_query(entry["type"]), {"id": entry["id"]}, deadline=deadline)
-        node = (response.get("data") or {}).get("node")
+        data = response.get("data") or {}
+        node = data.get("node")
         if (not isinstance(node, dict) or node.get("__typename") != TYPENAMES[entry["type"]]
                 or node.get("id") != entry["id"]):
-            raise InboxError("Conversation is unavailable or the item type changed.")
+            # The label-facts alias can survive alone; keep GitHub's reason for the lost conversation.
+            reasons = "; ".join(clean_text(str(error.get("message", "GraphQL error")))
+                                for error in response.get("errors") or [])
+            raise InboxError(reasons[:400] or "Conversation is unavailable or the item type changed.")
         if entry["type"] == "pr" and action_context:
             # Fingerprints must use original bodies and exact identities,
             # before display sanitization or the 1000-character body cap.
@@ -446,9 +583,26 @@ def hydrate(entry, github, deadline=None, action_context=None):
                 required["isAnswered"] = bool
         warnings.extend("detail." + name + ": required context is unavailable."
                         for name, expected in required.items() if not isinstance(node.get(name), expected))
-        warnings.extend("Partial detail: " + clean_text(str(error.get("message", "GraphQL error")))
-                        for error in response.get("errors") or [])
-        entry.update(detail=detail, warnings=warnings, context_complete=not warnings)
+        label_warnings = []
+        for error in response.get("errors") or []:
+            message = "Partial detail: " + clean_text(str(error.get("message", "GraphQL error")))
+            path = error.get("path")
+            if isinstance(path, list) and path[:1] == ["labelFacts"]:
+                field = path[1] if len(path) > 1 and path[1] in LABEL_FIELDS else "labels"
+                label_warnings.append("detail." + field + ": " + message)
+            else:
+                warnings.append(message)
+        facts = data.get("labelFacts")
+        if isinstance(facts, dict) and facts.get("__typename") == TYPENAMES[entry["type"]]:
+            # Coverage warnings only: attach_label_facts joins on raw names and sanitizes what it records.
+            label_warnings.extend(normalize_detail(facts)[1])
+        else:
+            facts = {}  # attach_label_facts reports each label connection as unavailable.
+        # Label gaps do not make the conversation context incomplete: they are reported per
+        # path and through the *_complete flags, which inbox.md uses to qualify label rules.
+        entry.update(detail=detail, context_complete=not warnings)
+        attach_label_facts(entry, facts, repository, label_warnings)
+        entry["warnings"] = warnings + label_warnings
     except InboxError as exc:
         entry.update(detail=None, context_complete=False, warnings=["Could not read conversation: " + str(exc)])
         if entry["type"] == "pr" and action_context:
@@ -458,6 +612,66 @@ def hydrate(entry, github, deadline=None, action_context=None):
             if not entry["assessment"][action]["complete"]:
                 entry["warnings"].append(action + ": " + entry["assessment"][action]["reason"])
                 entry["context_complete"] = False
+
+
+def collect_repository_context(github, repository):
+    """Read the viewer's permission and the repository label set; failures become warnings, never errors."""
+    owner, name = repository.split("/", 1)
+    query = ("query InboxRepository($owner: String!, $name: String!, $cursor: String) {"
+             " repository(owner: $owner, name: $name) { viewerPermission"
+             " labels(first: " + str(REPOSITORY_LABELS_PER_PAGE) + ", after: $cursor,"
+             " orderBy: {field: NAME, direction: ASC}) { totalCount pageInfo { hasNextPage endCursor }"
+             " nodes { name description } } } }")
+    context = {"viewer_permission": None, "labels": [], "labels_total": None, "labels_complete": False}
+    warnings, cursor = [], None
+    for page_number in range(REPOSITORY_LABEL_PAGES):
+        variables = {"owner": owner, "name": name}
+        if cursor:
+            variables["cursor"] = cursor
+        try:
+            response = github.graphql(query, variables)
+        except InboxError as exc:
+            what = "label set or permission is unavailable: " if page_number == 0 else "later labels are unavailable: "
+            warnings.append(what + str(exc))
+            break
+        warnings.extend("partial data: " + clean_text(str(error.get("message", "GraphQL error")))
+                        for error in response.get("errors") or [])
+        data = response["data"].get("repository")
+        if not isinstance(data, dict):
+            warnings.append("repository data is unavailable.")
+            break
+        if page_number == 0:
+            permission = data.get("viewerPermission")
+            permission = PERMISSION_ALIASES.get(permission, permission) if isinstance(permission, str) else None
+            if permission in PERMISSIONS:
+                context["viewer_permission"] = permission
+            else:
+                warnings.append("viewer permission is unavailable or unknown.")
+        labels = data.get("labels")
+        if not isinstance(labels, dict) or not isinstance(labels.get("nodes"), list):
+            warnings.append("label set is unavailable.")
+            break
+        if any(node is None for node in labels["nodes"]):
+            warnings.append("some labels are unavailable.")
+        context["labels"].extend(label_nodes(labels["nodes"], "labels", warnings))
+        total = labels.get("totalCount")
+        if isinstance(total, int) and not isinstance(total, bool):
+            context["labels_total"] = total
+        page = labels.get("pageInfo") if isinstance(labels.get("pageInfo"), dict) else {}
+        cursor = page.get("endCursor")
+        if page.get("hasNextPage") is False:
+            context["labels_complete"] = (context["labels_total"] is not None
+                                          and len(context["labels"]) >= context["labels_total"])
+            if not context["labels_complete"]:
+                warnings.append("label set is incomplete; some labels were not returned.")
+            break
+        if page.get("hasNextPage") is not True or not isinstance(cursor, str) or not cursor:
+            warnings.append("label set pagination is unavailable; later labels were not read.")
+            break
+    else:
+        warnings.append("label set limited to " + str(REPOSITORY_LABELS_PER_PAGE * REPOSITORY_LABEL_PAGES)
+                        + " labels; later labels were not read.")
+    return context, ["repository: " + warning for warning in warnings]
 
 
 def collect(args, github, now=None):
@@ -490,6 +704,7 @@ def collect(args, github, now=None):
     except InboxError as exc:
         raise InboxError("Cannot identify the authenticated user; run gh auth login --hostname "
                          + github.host + ". " + str(exc)) from exc
+    repository_context, repository_warnings = collect_repository_context(github, repository)
     discussion_since = args.since or (now.date() - timedelta(days=90)).isoformat()
     handled, state_warnings = load_activity(github.host, repository, login) if "pr" in args.types else ({}, [])
     action_context = dict(host=github.host, repository=repository, user=login,
@@ -506,8 +721,12 @@ def collect(args, github, now=None):
                   "detail_collection_timeout_seconds": DETAIL_COLLECTION_TIMEOUT_SECONDS,
                   "known_limits": [KNOWN_LIMITS[kind] for kind in args.types if kind in KNOWN_LIMITS],
                   "detail_bounds": {"activity": 20, "replies": 10, "body_characters": 2000,
-                                    "activity_body_characters": 1000, "people": 100}},
-        "sources": [], "items": [], "warnings": state_warnings,
+                                    "activity_body_characters": 1000, "people": 100,
+                                    "labels": LABELS_PER_ITEM, "label_events": LABEL_EVENTS_PER_ITEM,
+                                    "linked_issues": LINKED_ISSUES_PER_PR,
+                                    "repository_labels": REPOSITORY_LABELS_PER_PAGE * REPOSITORY_LABEL_PAGES}},
+        "repository_context": repository_context,
+        "sources": [], "items": [], "warnings": list(state_warnings) + repository_warnings,
     }
     detail_deadline = None
     for kind in args.types:
@@ -521,7 +740,7 @@ def collect(args, github, now=None):
         for entry in entries:
             if detail_deadline is None:
                 detail_deadline = time.monotonic() + DETAIL_COLLECTION_TIMEOUT_SECONDS
-            hydrate(entry, github, deadline=detail_deadline, action_context=action_context)
+            hydrate(entry, github, deadline=detail_deadline, action_context=action_context, repository=repository)
             snapshot["warnings"].extend(kind + " #" + str(entry["number"]) + ": " + warning
                                         for warning in entry["warnings"])
         snapshot["sources"].append(source)
