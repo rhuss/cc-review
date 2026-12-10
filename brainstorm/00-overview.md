@@ -13,7 +13,7 @@ Last updated: 2026-12-09
 | 19 | 2026-11-24 | external-finding-verification | idea | - | - |
 | 21 | 2026-12-09 | inbox-decisive-context | idea | - | - |
 | 22 | 2026-12-09 | inbox-labels-triage-state | spec-created | 017 | - |
-| 23 | 2026-12-09 | tour-follow-ups-reply-intent | draft | - | - |
+| 23 | 2026-12-09 | tour-follow-ups-reply-intent | spec-created | 016 | - |
 | 24 | 2026-12-09 | inbox-run-context-budget | idea | - | - |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
@@ -52,8 +52,10 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Do stale attention items sort by close date within `Explicit`, or by the usual update order? (from #22)
 - How strong must "the thread shows the user intends to implement it" be before "Ask for acceptance" becomes a next step? (from #22)
 - #21 and #22 both change `detail_query` and the 6b briefing prompt: land the specs one after the other. (from #22)
-- If intent passes to `reply`, how is "the user's verbatim words" enforced, and how does `reply` show it? (from #23)
-- Should the 6d recommendation to `/clear` wait until open follow-ups have been shown or copied? (from #23)
+- Can `reply --intent` and `--draft-file` be combined, or do they exclude each other? (from #23)
+- In the 6c degradation path, how is the intent quoted so the printed command stays copyable? (from #23)
+- In the multi-select PR question, how does a free-text answer combine with the ticked options? (from #23)
+- Does the intent need a length limit? (from #23)
 - Which step of an inbox run dominates context use in practice? Measure a real tour before choosing. (from #24)
 - When the context budget runs out, does the tour shrink the batch up front or stop mid-batch? (from #24)
 - Should the tour's issue choice move to worker-based assessment (`issue --bulk` with an explicit list, or a per-issue subagent)? (from #24)
