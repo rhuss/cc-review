@@ -12,7 +12,7 @@ Last updated: 2026-12-09
 | 18 | 2026-11-23 | bulk-runner-scripts | idea | - | - |
 | 19 | 2026-11-24 | external-finding-verification | idea | - | - |
 | 21 | 2026-12-09 | inbox-decisive-context | idea | - | - |
-| 22 | 2026-12-09 | inbox-labels-triage-state | idea | - | - |
+| 22 | 2026-12-09 | inbox-labels-triage-state | spec-created | 017 | - |
 | 23 | 2026-12-09 | tour-follow-ups-reply-intent | draft | - | - |
 | 24 | 2026-12-09 | inbox-run-context-budget | idea | - | - |
 
@@ -48,11 +48,10 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - For PR review threads, is the decisive set every thread the viewer commented on, or only threads the viewer owns according to `reviewer_activity.py`? (from #21)
 - Does "never recommend Skip on incomplete text" get too pushy on bot-heavy threads? (from #21)
 - Should `assess_issue.py` follow the same decisive-window rule for its own shortening? (from #21)
-- Bundled default triage label names with project overrides, or purely configuration-driven? (from #22)
-- Stale close date: label event plus configured days, or parsing the bot comment? (from #22)
-- Should a stale-soon item the user authored count as "Needs your attention" when no human is waiting on them? (from #22)
-- Does linked-issue acceptance on PRs belong in inbox, or in `review`'s PR context checks? (from #22)
-- Is a foreign checkout's project configuration acceptable input for label classification? (from #22)
+- Is the repository label set paged in full or capped with a coverage warning, and are 10 label events enough where bots relabel often? (from #22)
+- Do stale attention items sort by close date within `Explicit`, or by the usual update order? (from #22)
+- How strong must "the thread shows the user intends to implement it" be before "Ask for acceptance" becomes a next step? (from #22)
+- #21 and #22 both change `detail_query` and the 6b briefing prompt: land the specs one after the other. (from #22)
 - If intent passes to `reply`, how is "the user's verbatim words" enforced, and how does `reply` show it? (from #23)
 - Should the 6d recommendation to `/clear` wait until open follow-ups have been shown or copied? (from #23)
 - Which step of an inbox run dominates context use in practice? Measure a real tour before choosing. (from #24)
