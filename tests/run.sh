@@ -3964,8 +3964,10 @@ test_reply_command_shims() {
     assert_eq "reply shim exists: ${f#$ROOT/}" "yes" "$([ -s "$f" ] && echo yes || echo no)"
     assert_contains "${f#$ROOT/} runs the reply command" "$(cat "$f" 2>/dev/null)" "commands/reply.md"
     assert_contains "${f#$ROOT/} verifies the participant voice" "$(cat "$f" 2>/dev/null)" "templates/participant-voice.md"
+    assert_contains "${f#$ROOT/} forwards --intent last (spec 016)" "$(cat "$f" 2>/dev/null)" "--intent TEXT (always last; everything after it is the intent)"
   done
   assert_contains "skill name is reply" "$(sed -n '/^name:/p' "$ROOT/review/skills/reply/SKILL.md" 2>/dev/null)" "name: reply"
+  assert_contains "reply skill argument hint shows --intent" "$(sed -n '/^argument-hint:/p' "$ROOT/review/skills/reply/SKILL.md" 2>/dev/null)" "[--intent TEXT]"
   assert_contains "spec-kit registers the reply command" "$(cat "$ROOT/speckit/extension.yml")" "file: commands/speckit.cc-review.reply.md"
   assert_eq "participant voice template exists" "yes" "$([ -s "$ROOT/review/core/templates/participant-voice.md" ] && echo yes || echo no)"
 }

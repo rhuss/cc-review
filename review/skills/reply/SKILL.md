@@ -1,7 +1,7 @@
 ---
 name: reply
 description: Use when the user wants to answer someone in a GitHub issue, Discussion, or pull request conversation; drafts the reply in their voice and posts exactly one comment after they approve it
-argument-hint: "<issue#N|pr#N|discussion#N|URL> [--repo owner/name]"
+argument-hint: "<issue#N|pr#N|discussion#N|URL> [--repo owner/name] [--intent TEXT]"
 ---
 
 # Reply to a Conversation
@@ -14,7 +14,7 @@ Resolve cc-review core in order:
 
 Use the first directory containing commands/reply.md, scripts/reply.py, and templates/participant-voice.md. If none exists, report “cc-review reply core not found; update or reinstall cc-review.”
 
-Set CC_REVIEW_CORE_DIR to that absolute directory in every shell block, except the reply.py commands, which use the literal absolute script path as the command describes. Read and execute commands/reply.md, preserving the invoking working directory and forwarding all user arguments unchanged: the target (issue#N, pr#N, discussion#N, or the item URL), --repo owner/name, --draft-file PATH, --since TIME, --help.
+Set CC_REVIEW_CORE_DIR to that absolute directory in every shell block, except the reply.py commands, which use the literal absolute script path as the command describes. Read and execute commands/reply.md, preserving the invoking working directory and forwarding all user arguments unchanged: the target (issue#N, pr#N, discussion#N, or the item URL), --repo owner/name, --draft-file PATH, --since TIME, --help, --intent TEXT (always last; everything after it is the intent).
 
 The script needs network access to the GitHub API. In a sandboxed harness, request network permission for its first run, as commands/reply.md describes.
 

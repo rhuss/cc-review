@@ -6,6 +6,6 @@ Resolve core from the installed plugin's core directory, or the path in .opencod
 
 If no core is found, report “cc-review reply core not found; update or reinstall cc-review.”
 
-Set CC_REVIEW_CORE_DIR to the resolved absolute path in every shell block, except the reply.py commands, which use the literal absolute script path as the command describes. Read and execute commands/reply.md, preserving the invoking working directory. Forward all arguments unchanged: the target (issue#N, pr#N, discussion#N, or the item URL), --repo owner/name, --draft-file PATH, --since TIME, --help.
+Set CC_REVIEW_CORE_DIR to the resolved absolute path in every shell block, except the reply.py commands, which use the literal absolute script path as the command describes. Read and execute commands/reply.md, preserving the invoking working directory. Forward all arguments unchanged: the target (issue#N, pr#N, discussion#N, or the item URL), --repo owner/name, --draft-file PATH, --since TIME, --help, --intent TEXT (always last; everything after it is the intent).
 
 The script needs network access to the GitHub API; in a sandboxed harness, request network permission for its first run. reply posts only a draft the user approved, needs no checkout, and has no unattended mode.

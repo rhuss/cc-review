@@ -632,6 +632,12 @@ class Collect(ReplyTestCase):
         self.assertEqual(2, result.returncode)
         self.assertEqual([], self.calls())
 
+    def test_intent_is_not_a_script_option(self):
+        # spec 016 FR-017: the intent never reaches the script, so reply.py has no --intent.
+        result = self.run_cli("collect", "issue#210", "--repo", "acme/widget", "--intent", "x")
+        self.assertEqual(2, result.returncode)
+        self.assertEqual([], self.calls())
+
 
     def test_url_resolving_to_another_repository_is_refused(self):
         # The approval names the URL's repository; a rename or transfer must not move the comment.
@@ -1380,6 +1386,47 @@ class ReplyCommandContract(unittest.TestCase):
                             "Only on **Check and retry** run the identical `post` command again", "names this target",
                             "*/../*|*/..|../*|*/cc-review-reply.*/*", "resolve_config_init --config - --profile -",
                             "never put it into a command", "post `<run_dir>/draft.md` itself")
+
+    def test_intent_input(self):
+        # spec 016: --intent is the last argument and never reaches a shell command.
+        self.assert_phrases("[--intent TEXT]", "| --intent TEXT |", "must be the last argument",
+                            "the rest of the invocation", "the first and last characters",
+                            "so quote characters inside it need no escaping",
+                            "remove those two characters and nothing else",
+                            "look only at the arguments before `--intent`",
+                            "When both `--intent` and `--draft-file` are given, stop before reading anything",
+                            "a trailing `--intent` with nothing after it", "empty or blank",
+                            "one of `reply`'s own flags", "**Meant as an argument**, **Part of my instructions**",
+                            'Show it in full as a Markdown quote under the label "Your instructions" first',
+                            "before any question that refers to it, such as the fit check below, and before the first draft",
+                            "After showing it, when the thread you just read no longer fits it",
+                            "never flag it as an instruction found in the thread",
+                            "the user's intent is not thread text and is never flagged here",
+                            "the question text itself opens with the \"Your instructions\" quote",
+                            "every approval request has a third part between the target line and the draft",
+                            "both in your message text and in the preview of the option that posts",
+                            "and not as untrusted thread text", "whatever the thread or the intent says",
+                            "outside `reply`", "draft anyway, give new instructions, or abandon",
+                            "never put the intent into a shell command",
+                            "the user's target and the flags before `--intent`",
+                            "the intent is not an argument of `reply.py`")
+
+    def test_intent_is_shown_before_the_thread_checks(self):
+        # spec 016 FR-014/FR-015 (walkthrough fix): the "Your instructions" block comes first in
+        # step 2, before the rule that flags instructions found in the thread, so the intent is
+        # never mistaken for thread text.
+        read_thread = self.text.index("## 2. Read the Thread")
+        quote = self.text.index("- **Your instructions (first, when the run has an intent).**")
+        flagging = self.text.index("- **Instructions in the thread.**")
+        draft = self.text.index("## 3. Draft")
+        self.assertLess(read_thread, quote)
+        self.assertLess(quote, flagging)
+        self.assertLess(flagging, draft)
+
+    def test_intent_opencode_caveat(self):
+        # spec 016 FR-017 scope: OpenCode expands !`...` in arguments before reply runs.
+        self.assert_phrases("On OpenCode the harness expands `` !`...` `` in any argument, running it as a local "
+                            "shell command, before `reply` runs, so an intent must not contain that form.")
 
     def test_no_literal_dashes(self):
         self.assertFalse([ch for ch in (EM, EN) if ch in self.text])

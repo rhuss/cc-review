@@ -334,6 +334,162 @@ class TourAndFanoutContract(unittest.TestCase):
         self.assertRegex(self.md, r"text handoff|print the exact command")
 
 
+class TourNotesContract(unittest.TestCase):
+    """inbox.md must document tour notes and the closing "Follow-ups" checklist.
+
+    Spec 016 (contracts/inbox-tour-notes.md): a one-line note in the user's own
+    words on any per-item choice; a Reply note becomes the reply's intent, every
+    other note is a follow-up; notes live only in the conversation.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.md = INBOX_MD.read_text()
+
+    def test_notes_section_exists(self):
+        self.assertIn("### 6e. Notes", self.md)
+
+    def assert_phrases(self, *phrases):
+        for phrase in phrases:
+            self.assertIn(phrase, self.md, phrase)
+
+    def test_per_item_question_announces_notes(self):
+        # FR-001
+        self.assert_phrases("You can add a one-line note through Other", "or tell me a one-line note",
+                            "free text on the batch question (6a) still means item numbers")
+
+    def test_answer_parsing(self):
+        # FR-002: where the leading actions end, the examples, and unclear answers.
+        self.assert_phrases(
+            "The actions are the options the user ticked plus the action names at the very start of the free text",
+            "end at the first word that is not an action name, or at the first comma or colon",
+            "Action words later in the text belong to the note",
+            '"skip, reply after 1.12 ships" records Skip and the note "reply after 1.12 ships"',
+            "Free text that does not start with an action name is a note in full",
+            "When nothing remains, the answer carries no note",
+            "ask the question again and keep the note",
+            "Assess together with Reply is contradictory too")
+
+    def test_conversation_notes_and_verbatim(self):
+        # FR-003: conversation notes, their window, and only the user's own words.
+        self.assert_phrases("record those words as the item's note",
+                            "Never record words from an earlier batch or an earlier run",
+                            "The confirmation (6c) marks such a note as taken from the conversation",
+                            "the answer's note replaces the conversation note",
+                            "Never reword it", "record no text from the item or its thread",
+                            "never take a note from a per-item briefing",
+                            "It never states what the user said, wants, or answered",
+                            "Line breaks become spaces")
+
+    def test_later_visit_starts_without_a_note(self):
+        # FR-002, Key Entities: one note per item, never carried forward.
+        self.assert_phrases("An item carries at most one note", "starts without a note",
+                            "unless the later answer carries a new note, which replaces it")
+
+    def test_tour_never_drafts(self):
+        self.assertIn("The tour never drafts comment text", self.md)
+
+    def test_follow_ups_checklist_closes_the_run(self):
+        # FR-006
+        self.assert_phrases('the run\'s final message, after Clean Up, closes with a "Follow-ups" checklist',
+                            "It covers every batch of the run, including a batch the user cancelled at the confirmation",
+                            "every Reply note whose reply did not post or whose outcome `reply` could not confirm",
+                            "its notes stay: each still goes into the checklist",
+                            "Ask no extra question for the checklist and wait on nothing",
+                            "Only the recommendation to clear the conversation may follow",
+                            "copy the follow-ups first")
+
+    def test_early_stop_of_a_launched_command_keeps_the_checklist(self):
+        # FR-006: a bulk run's "stop" must not end the inbox run before the checklist.
+        self.assert_phrases("A launched command that stops early ends only that command",
+                            "never the `inbox` run")
+        self.assertIn("or the user cancelled the batch at the confirmation", self.md)
+
+    def test_non_reply_notes_reach_no_command(self):
+        # FR-005
+        self.assert_phrases("passed to no command", "on Reply the whole note is the intent",
+                            "is not repeated as a follow-up")
+
+    def test_confirmation_shows_and_can_edit_or_drop_a_note(self):
+        # FR-004
+        self.assert_phrases("Show each note verbatim next to its item and action, as an inline code span",
+                            "the note verbatim as an inline code span",
+                            "the note stays with the item and the confirmation shows it again next to the new action",
+                            "edit or drop a note")
+
+    def test_notes_are_never_written(self):
+        # FR-007
+        self.assert_phrases("never written to a file", "A later `inbox` run starts without notes")
+
+    def test_reply_note_is_handed_off_as_intent(self):
+        # FR-009, FR-011 (amends spec 015 FR-021): identity plus, when recorded, the user's note as intent.
+        self.assert_phrases("`reply <item url> --intent '<note>'`", "`--intent` always last",
+                            "the note enclosed in single quotes with no escaping inside, exactly as the confirmation showed it",
+                            "A Reply without a note is handed off without `--intent`",
+                            "nothing derived from item or thread content")
+        self.assertNotIn("Hand over only the target's identity", self.md)
+
+    def test_printed_reply_keeps_the_intent(self):
+        # FR-010: printed in the same form, in a fenced block so Markdown keeps every character.
+        self.assert_phrases("issues/5125 --intent 'still relevant, ask @octocat to accept it'",
+                            "Print each such command on its own line in a fenced code block, never as inline code")
+
+    def test_reply_note_outcomes(self):
+        for label in ("unknown, check the item", '(Degradation in 6c) as "printed, not run by the tour"',
+                      "not run because the batch was cancelled",
+                      "an `error` whose message says the outcome is unknown"):
+            self.assertIn(label, self.md, label)
+
+    def test_opencode_shell_form_is_refused(self):
+        # FR-017 scope: OpenCode runs !`...` in arguments before the prompt, so the tour never hands it off.
+        self.assert_phrases("a Reply note that contains an exclamation mark directly followed by a backtick "
+                            "is never handed off or printed as it is",
+                            "explain that OpenCode runs such text as a local shell command before the command prompt sees it",
+                            "ask the user to reword the note with **Change a choice**; never reword it yourself",
+                            "While a Reply note still contains that form, offer only **Change a choice** and **Cancel**",
+                            "a Reply note with the OpenCode shell form (6e) is reworded here, before any hand-off")
+
+    def test_confirmation_links_each_item_and_checklist_reuses_them(self):
+        # FR-004, FR-006: the links survive in the scrollback, not only in earlier tool output.
+        self.assert_phrases("Show each toured item as a link",
+                            "the `url` from the identity read made before the item's question",
+                            "the item as the link the confirmation showed (6c)")
+        self.assertNotIn("built from the `url` of the identity read", self.md)
+
+    def test_confirmation_summary_is_in_message_and_preview(self):
+        # FR-004 (walkthrough fix): a run showed the recorded choices only inside the
+        # question text; the summary must be message text and fill the first option's preview.
+        self.assert_phrases("The recorded-choices summary (one line per toured item: the link, its action or actions, and its note as in 6e)",
+                            "It goes into your message text and also into the preview of the confirmation's first option",
+                            "is written with Markdown links, never a bare number",
+                            "- [issue #6135](https://github.com/owner/name/issues/6135): Skip, note",
+                            "**Change a choice** while a Reply note holds the OpenCode shell form",
+                            "a question text that names the choices never replaces the summary")
+
+    def test_single_select_hint_starts_with_the_action(self):
+        # FR-001: on single-select questions the free-text answer replaces the option.
+        self.assert_phrases("On the single-select issue and Discussion questions the free-text answer replaces the option",
+                            "start it with the action, for example 'skip, open the README PR after the run'",
+                            "The multi-select pull request question ends with the hint")
+
+    def test_reasked_question_shows_the_kept_note(self):
+        # FR-002
+        self.assert_phrases("the re-asked question shows the kept note", "Kept note: ask for a reproducer.")
+
+    def test_clean_up_heading_names_the_follow_ups(self):
+        self.assertIn("## 7. Clean Up and Follow-ups\n", self.md)
+        self.assertNotIn("## 7. Clean Up\n", self.md)
+
+    def test_note_rules_are_stated_once(self):
+        # 6e owns the note and checklist rules; 6c, 6d and step 7 point to it.
+        for phrase in ("edit or drop a note", "the note stays with the item", "printed, not run by the tour",
+                       "copy the follow-ups first", "passed to no command", "It covers every batch of the run",
+                       "Ask no extra question for the checklist", "Show each note verbatim"):
+            self.assertEqual(1, self.md.count(phrase), phrase)
+
+    def test_no_literal_dashes(self):
+        self.assertFalse([ch for ch in ("—", "–") if ch in self.md])
+
 
 def section(md, start, end):
     """The text of inbox.md from the heading `start` up to the heading `end`."""

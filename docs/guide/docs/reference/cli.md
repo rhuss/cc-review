@@ -105,6 +105,7 @@ Arguments and options for the `reply` command. The command takes exactly one tar
 | `--draft-file PATH` | Start from this draft and keep its voice (the `issue` hand-off uses it). |
 | `--since TIME` | Before the first approval, show what changed in the thread after this ISO 8601 time (the `issue` hand-off uses it). |
 | `--help` | Show the options without contacting GitHub. |
+| `--intent TEXT` | Your instructions for what the reply should say. `reply` shows them as "Your instructions" before the first draft and drafts from them; they are never posted themselves. Must be the last argument: everything after it is the text, so quote the whole text or none of it. Cannot be combined with `--draft-file`. On OpenCode, do not write `` !`...` `` in the text: OpenCode runs it as a local shell command before `reply` sees the arguments. |
 
 `--unattended` is rejected: `reply` always needs your approval. Each run ends in one of these outcomes:
 

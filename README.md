@@ -99,6 +99,8 @@ After the report, the inbox can offer an opt-in guided tour of the attention ite
 
 Once you confirm the batch, the replies run first, one at a time, through the `reply` command while you are still at the keyboard. The bulk review and triage runs and the issue assessments follow. Review, triage, and issue assessment need a local checkout of the repository; reply does not, so with `--repo` outside a checkout, reply is the only action the tour offers. The inbox itself never posts. Every reply comes from `reply` after your approval, and the other commands act under their own confirmation.
 
+You can add a one-line note in your own words to any item choice, through the free-text answer (Other in Claude Code), for example `skip, open the README PR after the run`. The tour never drafts a reply itself. A note on Reply becomes your instructions for `reply`: the tour hands it off as `reply <item url> --intent '<note>'`, and `reply` drafts from your words. A note on any other choice is a follow-up that no command receives. The confirmation shows every note, and the run's final message closes with a **Follow-ups** checklist (the item link and the note, plus any reply with a note that did not post, whose outcome is unknown, or that was only printed for you to run) right before the advice to clear the conversation, so copy it first. Notes live only in the conversation and are never written to a file.
+
 | Option | Behavior |
 |--------|----------|
 | `--repo owner/name` | Select a repository explicitly, including outside a checkout. Default follows the invoking `gh` repository context. |
@@ -153,9 +155,12 @@ reply issue#210
 reply pr#109 --repo owner/project
 reply discussion#12 --repo owner/project
 reply https://github.com/owner/project/discussions/12#discussioncomment-4
+reply issue#5125 --intent 'still relevant, ask @octocat to accept it'
 ```
 
 `reply` reads the current thread, drafts an answer in your own voice, and shows you the full draft. You ask for changes until it reads right and then approve it; `reply` posts exactly one comment and shows you its link. Every approval request names where the comment goes: the repository and the item's type, number, and title. For a Discussion it also names the comment the reply answers, or says that it starts a new top-level comment.
+
+With `--intent` you tell `reply` what the answer should say: it shows your words as "Your instructions" before the first draft, drafts from them, and never posts them as such. `--intent` must be the last argument, because everything after it is your text (quote the whole text or none of it), and it cannot be combined with `--draft-file`. On OpenCode, do not write `` !`...` `` in the text: OpenCode runs it as a local shell command before `reply` sees the arguments.
 
 The target is `issue#N`, `pr#N`, `discussion#N`, or the item URL. Typed references use `--repo`, or the invoking `gh` repository context when you leave it out; a URL selects its own repository. A URL can carry a comment anchor: `#discussioncomment-N` answers that Discussion comment (a nested reply threads under its top-level comment), and `#issuecomment-N` or `#pullrequestreview-N` marks the comment you are answering in an issue or pull request conversation. A bare number is refused, and so is a number of another type, for example `pr#70` when #70 is an issue. Inline review comments belong to `triage`.
 

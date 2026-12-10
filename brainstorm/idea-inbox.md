@@ -209,3 +209,57 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: The inbox `labelFacts` alias groups the nullable `labels` and `linkedIssues` with the non-null `timelineItems`, so a timeline failure also loses current labels and linked issues.
 
 > A third alias of the same node for the label timeline alone would keep labels, needs-triage and acceptance facts on a timeline failure, still within one request per item.
+
+### follow-ups-term-collision
+
+- **Source**: deep-review
+- **Date**: 2026-12-09
+- **Reference**: 016-tour-follow-ups-reply-intent
+- **Summary**: The inbox's closing "Follow-ups" checklist reuses the word the README and guide already use for incremental PR follow-up reviews.
+
+> A distinct label ("Your follow-ups", "Notes to act on") would avoid a user expecting review follow-ups; FR-006 fixes the name today.
+
+### reply-outcome-coupling
+
+- **Source**: deep-review
+- **Date**: 2026-12-09
+- **Reference**: 016-tour-follow-ups-reply-intent
+- **Summary**: inbox.md 6e maps Reply note outcomes from `reply`'s internal status names (`unknown`, `busy`, `pending`, **Stop**), with no test linking the two files.
+
+> Mapping from the user-facing outcome `reply` states at its end, or a contract test that fails when the two lists drift, would keep the checklist correct when `reply` changes.
+
+### compaction-note-warning
+
+- **Source**: deep-review
+- **Date**: 2026-12-09
+- **Reference**: 016-tour-follow-ups-reply-intent
+- **Summary**: Notes given through the question tool are tool results, which compaction may drop in long bulk runs; the checklist can then be silently incomplete, and nothing tells the user the confirmation is the reliable copy.
+
+> One sentence at the confirmation of a batch that launches a bulk run, and one in README and guide, would surface the known limit until brainstorm #24 reduces it.
+
+### greedy-action-parse
+
+- **Source**: deep-review
+- **Date**: 2026-12-09
+- **Reference**: 016-tour-follow-ups-reply-intent
+- **Summary**: FR-002's rule (actions end at the first comma) turns "reply, review" into Reply with the intent "review", and "reply please" into the intent "please".
+
+> Amending FR-002 so that a remainder made only of action names joined by commas or "and" counts as further actions would fix the common plain-text multi-action answer.
+
+### intent-round-trip-test
+
+- **Source**: deep-review
+- **Date**: 2026-12-09
+- **Reference**: 016-tour-follow-ups-reply-intent
+- **Summary**: The inbox side (single quotes, no escaping, `--intent` last) and the reply side (rest verbatim, strip one pair) of the hand-off are pinned in separate test files that never reference each other.
+
+> One test reading both files would document the coupling SC-004 depends on.
+
+### tour-text-before-questions
+
+- **Source**: walkthrough
+- **Date**: 2026-12-10
+- **Reference**: 016-tour-follow-ups-reply-intent (RUNBOOK.md steps 6 and 9)
+- **Summary**: In the walkthrough session the model wrote no message text between dialogs: the per-item briefings (items 2 to 4, later all items), the reply draft, and the recorded-choices summary appeared only inside question text or previews, although the "Briefing first, then one tool call, then the question" rule asks for message text.
+
+> Structural fixes worked where they target the dialog (the "Your instructions" quote and the recorded-choices summary in the option preview). Briefings need their own design: single-select issue and Discussion questions could carry the briefing in the recommended option's preview, but pull request questions are multi-select and have no preview. Also consider flagging an OpenCode `` !` `` note already at the item's answer, not only at the confirmation, and avoiding the duplicate "Your instructions" quote when no fit question precedes the approval request.
