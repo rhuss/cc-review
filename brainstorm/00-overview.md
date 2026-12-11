@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-12-09
+Last updated: 2026-12-10
 
 ## Sessions
 
@@ -15,6 +15,7 @@ Last updated: 2026-12-09
 | 22 | 2026-12-09 | inbox-labels-triage-state | spec-created | 017 | - |
 | 23 | 2026-12-09 | tour-follow-ups-reply-intent | spec-created | 016 | - |
 | 24 | 2026-12-09 | inbox-run-context-budget | idea | - | - |
+| 25 | 2026-12-10 | implementer-handoff | active | - | - |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
 
@@ -62,6 +63,13 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Can a reply be drafted well from a subagent's thread summary? (from #24)
 - Can Claude Code expose context use to the model, and what is the fallback on Codex and OpenCode? (from #24)
 - How does a shortened batch fit 6d's "end the tour, then recommend `/clear`"? (from #24)
+- Is the review verdict a new label, or existing GitHub state such as the follow-up review's "no outstanding material concerns"? (from #25)
+- Where does the written project scope live, and what exactly are the hard acceptance criteria for feature requests? (from #25)
+- Does the advisory risk rating go into the posted assessment (see #48) or stay in local and CI output? (from #25)
+- How do `cc-review:pursue` and `ready-for-agent` relate: two labels, or one? (from #25)
+- Does the small fix lane of `issue --bulk` stay in cc-review once cc-implement's plan-first route exists? (from #25)
+- Inside the review loop, who fixes findings: cc-implement's agent, or `/cc-review fix`? (from #25)
+- Order of the prerequisite fixes #44, #32, #43. (from #25)
 
 ## Parked Ideas
 
