@@ -1,50 +1,42 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+# cc-review Constitution
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. Minimal Posted Markers
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+Everything cc-review posts to GitHub (reviews, inline comments, thread replies, issue and pull
+request comments) is read by people, often on projects the user does not maintain. Text that exists
+for cc-review rather than for those readers is noise to them, and some projects forbid it.
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+- New features MUST NOT add markers to posted content. A marker is any text that exists for
+  cc-review's own bookkeeping: hidden HTML comments (`<!-- cc-review... -->`), `_Source:` lines,
+  tool signatures, or similar.
+- Markers that existed when this principle was ratified MAY stay until a spec removes, shrinks or
+  replaces them.
+- The allowed set of markers is minimal: state markers that readers would not take for noise, each
+  used only when every marker-free alternative is much worse.
+- A change that seems to need state on GitHub MUST first design a marker-free alternative (who
+  authored the content, GitHub state such as labels, reviews and threads, or local files). It MUST
+  lay out the pros and cons of both options and get the maintainer's explicit approval before
+  adopting a marker. The proposal names the marker, its purpose, who reads it and what breaks
+  without it.
+- One marker document lists every marker cc-review posts, with its purpose and its readers. A
+  change that adds, alters or removes a marker MUST update that document in the same change.
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
-
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
-
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
-
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
-
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
-
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
+Rationale: upstream projects such as ai-openshell/openshell, whose AGENTS.md forbids mentioning AI
+agents in issues, find markers and machine blocks unacceptable, and a marker posted by a
+contributor can be ignored by cc-review itself (rhuss/cc-review#48). Users must be able to see what
+cc-review leaves on GitHub and why. Decided by the maintainer on 2026-12-10.
 
 ## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
 
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
+- This constitution takes precedence over feature specs, plans and command documents. Every plan
+  checks compliance in its Constitution Check, and reviews of spec and code changes check it too.
+- Amendments go through `/speckit-constitution`, need the maintainer's explicit approval, and bump
+  the version.
+- Versioning follows semantic versioning: MAJOR for removing or redefining a principle, MINOR for a
+  new principle or materially expanded guidance, PATCH for clarifications and wording.
+- Runtime development guidance lives in `CLAUDE.md` and `AGENTS.md`; where they conflict with this
+  constitution, the constitution wins.
 
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+**Version**: 1.0.0 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
