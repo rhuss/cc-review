@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-12-10
+Last updated: 2026-12-15
 
 ## Sessions
 
@@ -16,6 +16,7 @@ Last updated: 2026-12-10
 | 23 | 2026-12-09 | tour-follow-ups-reply-intent | spec-created | 016 | - |
 | 24 | 2026-12-09 | inbox-run-context-budget | idea | - | - |
 | 25 | 2026-12-10 | implementer-handoff | active | - | - |
+| 26 | 2026-12-15 | posted-marker-modes | active | - | [#48](https://github.com/rhuss/cc-review/issues/48) |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
 
@@ -70,6 +71,12 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Does the small fix lane of `issue --bulk` stay in cc-review once cc-implement's plan-first route exists? (from #25)
 - Inside the review loop, who fixes findings: cc-implement's agent, or `/cc-review fix`? (from #25)
 - Order of the prerequisite fixes #44, #32, #43. (from #25)
+- Where do local records live so that resumed runs, later runs and other worktrees of the same repository find them (a per-repository store rather than the per-run directory)? (from #26)
+- In marker-free mode, does triage recognize "owned" review threads by authorship alone when the local record is missing (everything the user posted counts as theirs), consistent with brainstorm #21's decision B? (from #26)
+- Can a local attempt record plus a text match of the user's own recent comments replace `cc-review:issue-bulk run=<id>` and the review `run-id` duplicate check reliably? (from #26)
+- Which payloads survive the "read by code" rule in marker mode: `cc-review-scope:v1`, `cc-review-activity:v1`, `cc-review:ci:v1`? (from #26)
+- Where does the per-repository override live for repositories the user cannot commit to: in user config keyed by repository? (from #26)
+- Names of the config key, its values and the per-run flag. (from #26)
 
 ## Parked Ideas
 
