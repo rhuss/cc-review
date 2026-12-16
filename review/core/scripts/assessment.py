@@ -3,12 +3,13 @@
 
 Shared by the CI publisher (ci.py) and the manual issue command.
 
-Usage: assessment.py render --input FILE [--config CI_YML] [--output PATH]
+Usage: assessment.py render --input FILE --mode marker-free|markers [--config CI_YML] [--output PATH]
 
-FILE holds {"body": "<reply to the reporter>", "assessment": {...}}. The
-rendered comment (reply plus an "### Assessment" section) goes to stdout.
-With --output, the identical text also replaces PATH (mode 0600), so the
-issue command can hand exactly the shown draft to the reply command.
+FILE holds {"body": "<reply to the reporter>", "assessment": {...}}. In
+marker-free mode the rendered comment is the reply only. In markers mode it
+also carries a collapsed assessment block for maintainers. The text goes to
+stdout; with --output, the identical text also replaces PATH (mode 0600), so
+the issue command can hand exactly the shown draft to the reply command.
 Exit codes: 0 success, 1 invalid assessment or input, 2 usage error.
 """
 import argparse
@@ -18,9 +19,6 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import run_state  # noqa: E402  (the bulk run id format has one definition)
 
 CORE = Path(__file__).resolve().parents[1]
 KINDS = ('bug', 'feature', 'question', 'other')
@@ -46,8 +44,7 @@ VERDICTS = {'pursue': 'worth doing', 'needs_evidence': 'needs an example',
 RECOMMENDATIONS = {'pursue': 'Pursue', 'needs_evidence': 'Needs more evidence',
                    'direction': 'Needs a maintainer decision', 'decline': 'Not planned for now'}
 HIDDEN_PREFIX = '<!-- cc-review:assessment '
-RUN_MARKER = '<!-- cc-review:issue-bulk run={} -->'
-RUN_ID = re.compile(run_state.run_id_pattern('issue'))
+MODES = ('marker-free', 'markers')
 
 CODE_SPANS = re.compile(r'(```.*?```|`[^`\n]*`)', re.S)
 DASH_RULES = (
@@ -170,43 +167,29 @@ def _cell(text):
     return _flat(text).replace('|', '\\|')
 
 
-def render(body, assessment, labels, run_id=None):
-    """Three layers: the reply for everyone, a collapsed assessment for maintainers, hidden JSON for agents.
+def render(body, assessment, labels, mode, assessment_marker=False):
+    """Render the posted comment for the mode.
 
-    With run_id (a bulk issue run), a last line marks the comment as posted by that run.
+    Marker-free mode returns the reply only. Markers mode renders the reply plus a
+    collapsed assessment block for maintainers (summary and recommendation), and
+    with assessment_marker one bare marker line that later runs read.
     """
-    if run_id is not None and not RUN_ID.fullmatch(str(run_id)):
-        raise AssessmentError('run_id must be a bulk issue run id.')
+    if mode not in MODES:
+        raise AssessmentError('mode must be marker-free or markers.')
+    if mode == 'marker-free':
+        return _safe(body.strip()) + '\n'
     a = assessment
     key = a['recommendation']
     title = [VERDICTS.get(key, key), KIND_LABELS[a['kind']]]
     if a['severity'] is not None: title.append(f"{a['severity']} impact")
     out = [_safe(body.strip()), '', '<details>', '<summary><b>Assessment:</b> ' + ' \u00b7 '.join(title) + '</summary>', '',
-           _flat(a['summary']), '']
-    rows = [(name, a[field]) for name, field in (('Use case', 'use_case'), ('Why it matters', 'why'), ('Fits the project', 'fit'))
-            if a[field].strip()]
-    if rows:
-        out += ['| | |', '|---|---|'] + [f'| **{name}** | {_cell(value)} |' for name, value in rows] + ['']
-    if a['alternatives']:
-        out += ['**Other ways to solve it**', ''] + ['- ' + _flat(item) for item in a['alternatives']] + ['']
-    out += [f"**Recommendation:** {RECOMMENDATIONS.get(key, key)} (`{labels[key]}`). " + _flat(a['recommendation_reason']), '']
-    evidence = []
-    result, note = a['check']['result'], _flat(a['check']['note'])
-    if a['kind'] == 'bug':
-        evidence.append('- **Bug check:** ' + _with_note(BUG_CHECK[result], note))
-    elif a['kind'] == 'feature':
-        evidence.append('- **Need:** ' + _with_note(REAL_NEED[result], note))
-    if a['severity'] is not None and a['severity_reason'].strip():
-        evidence.append(f"- **Impact:** {a['severity'].capitalize()}. " + _flat(a['severity_reason']))
-    if a['limits'].strip():
-        evidence.append('- **Not inspected:** ' + _flat(a['limits']).rstrip('.') + '.')
-    if evidence:
-        out += ['<details><summary>Evidence and limits</summary>', ''] + evidence + ['', '</details>']
-    out += ['</details>', '']
-    # Escape < and > so the JSON cannot close its own comment; JSON decoding restores them.
-    data = json.dumps(a, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
-    text = '\n'.join(out) + '\n' + HIDDEN_PREFIX + data + ' -->\n'
-    return text + RUN_MARKER.format(run_id) + '\n' if run_id is not None else text
+           _flat(a['summary']), '',
+           f"**Recommendation:** {RECOMMENDATIONS.get(key, key)} (`{labels[key]}`). " + _flat(a['recommendation_reason']),
+           '', '</details>']
+    if assessment_marker:
+        # One line without a payload: it lets later issue --bulk runs skip this issue (FR-018).
+        out.append(HIDDEN_PREFIX.rstrip() + ' -->')
+    return '\n'.join(out) + '\n'
 
 
 def load_labels(config_path):
@@ -242,6 +225,9 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('render', help='validate and render an assessment file')
     p.add_argument('--input', required=True)
+    p.add_argument('--mode', required=True, choices=MODES)
+    p.add_argument('--assessment-marker', default='no', choices=('yes', 'no'),
+                   help='append the bare assessment marker line; markers mode only')
     p.add_argument('--config', default='')
     p.add_argument('--output', default='', help='also write the rendered comment to this file (mode 0600)')
     args = parser.parse_args(argv)
@@ -252,7 +238,9 @@ def main(argv=None):
         labels = load_labels(args.config)
         validate(data.get('assessment'), labels)
         body, fixed, _ = repair(data['body'], data['assessment'])
-        text = render(body, fixed, labels)
+        if args.assessment_marker == 'yes' and args.mode != 'markers':
+            raise AssessmentError('--assessment-marker yes needs --mode markers.')
+        text = render(body, fixed, labels, args.mode, assessment_marker=args.assessment_marker == 'yes')
         if args.output:
             write_output(args.output, text)
         sys.stdout.write(text)

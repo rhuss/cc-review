@@ -3991,7 +3991,8 @@ test_issue_offers_reply_handoff() {
   assert_contains "issue renders the draft to a private file" "$md" '--output "$ASSESS_TMP/reply-draft.md"'
   assert_contains "issue offers the reply hand-off" "$md" 'Post this reply with `reply`'
   assert_contains "issue can finish without posting" "$md" 'Finish without posting'
-  assert_contains "hand-off passes the rendered draft and the collection time" "$md" "--draft-file '<ASSESS_TMP>/reply-draft.md' --since"
+  assert_contains "hand-off passes the rendered draft and the collection time" "$md" "--draft-file '<ASSESS_TMP>/reply-draft.md' --assessment-file '<ASSESS_TMP>/assessment.json' --since"
+  assert_contains "hand-off passes the resolved mode" "$md" "the flag matching the resolved mode"
   assert_contains "clean-up keeps the draft while the hand-off offer is open" "$md" 'The step 5 hand-off offer is the one exception'
   assert_contains "no hand-off for provisional, unattended or bulk runs" "$md" 'Never offer the hand-off for a provisional draft, under `--unattended`, or in bulk mode'
   assert_contains "the follow-up rule names the hand-off as the exception" "$md" 'Do not launch follow-up actions other than the `reply` hand-off'
@@ -5580,6 +5581,24 @@ test_reply() {
   fi
 }
 
+test_posting_mode() {
+  local output
+  if output="$(python3 -B "$ROOT/tests/test_posting_mode.py" 2>&1)"; then
+    _pass
+  else
+    _fail "posting mode resolver suite" "$output"
+  fi
+}
+
+test_local_record() {
+  local output
+  if output="$(python3 -B "$ROOT/tests/test_local_record.py" 2>&1)"; then
+    _pass
+  else
+    _fail "local record store suite" "$output"
+  fi
+}
+
 test_ci() {
   local output
   if output="$(python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
@@ -5773,6 +5792,124 @@ test_triage_preview() {
   if output="$(python3 -B "$ROOT/tests/test_triage_preview.py" 2>&1)"; then _pass; else _fail "triage preview tests" "$output"; fi
 }
 
+test_command_files_posting_header() {
+  local f body profile
+  for f in review triage bulk issue issue-bulk reply unattended; do
+    body="$(cat "$ROOT/review/core/commands/$f.md")"
+    assert_contains "$f.md runs the posting mode resolver" "$body" "posting_mode.py"
+    assert_contains "$f.md resolves the mode" "$body" "resolve --repo"
+    assert_contains "$f.md prints the header as the first line" "$body" "first line of output, before any other text, warning or question"
+    assert_contains "$f.md stops on a resolver error" "$body" "stops the run before anything is posted"
+  done
+  for f in issue-bulk bulk; do
+    body="$(cat "$ROOT/review/core/commands/$f.md")"
+    assert_contains "$f.md prints a recorded mode on resume" "$body" "recorded --mode"
+  done
+  for profile in "$ROOT"/review/config/profiles/*.yml; do
+    if grep -q '^posting:' "$profile"; then
+      _fail "profile $(basename "$profile") sets no posting key" "unexpected: a top-level posting key"
+    else
+      _pass
+    fi
+  done
+}
+
+test_shims_pass_marker_flags() {
+  local command f path body lines
+  for command in issue reply review triage; do
+    for path in "$ROOT/review/skills/$command/SKILL.md" \
+                "$ROOT/review/opencode/command/$command.md" \
+                "$ROOT/speckit/commands/speckit.cc-review.$command.md"; do
+      f="$(basename "$path")"
+      body="$(cat "$path")"
+      assert_contains "$f forwards --markers" "$body" "--markers"
+      assert_contains "$f forwards --no-markers" "$body" "--no-markers"
+      lines="$(wc -l < "$path")"
+      if [ "$lines" -lt 50 ]; then
+        _pass
+      else
+        _fail "$f stays under 50 lines" "has: $lines lines"
+      fi
+    done
+  done
+}
+
+test_marker_free_fixtures_have_no_markers() {
+  # SC-001: the converted commands post no hidden cc-review lines in marker-free mode.
+  local src out rendered
+  src="$TEST_TMP/marker-free-assessment.json"
+  out="$TEST_TMP/marker-free-reply.md"
+  cat > "$src" <<'JSON'
+{"body": "Thanks for the clear steps. Could you share the exact command you ran?",
+ "assessment": {"kind": "question", "use_case": "", "why": "", "concrete_example": false,
+   "check": {"result": null, "note": ""}, "severity": null, "severity_reason": "",
+   "alternatives": [], "fit": "", "recommendation": "needs_evidence",
+   "recommendation_reason": "We need one concrete example.", "limits": "", "summary": "Needs an example."}}
+JSON
+  if ! python3 -B "$ROOT/review/core/scripts/assessment.py" render --input "$src" \
+       --mode marker-free --output "$out" >/dev/null 2>"$TEST_TMP/mf.stderr"; then
+    _fail "marker-free fixture renders" "$(cat "$TEST_TMP/mf.stderr")"
+    return
+  fi
+  rendered="$(cat "$out")"
+  assert_eq "marker-free reply is exactly the approved body" \
+    "Thanks for the clear steps. Could you share the exact command you ran?" "$rendered"
+  assert_not_contains "marker-free reply has no cc-review comment" "$rendered" "<!-- cc-review"
+  assert_not_contains "marker-free reply carries no collapsed block" "$rendered" "<details>"
+  # The markers-mode render of the same input keeps its markers for later runs to read.
+  python3 -B "$ROOT/review/core/scripts/assessment.py" render --input "$src" \
+    --mode markers --assessment-marker yes --output "$out.marker" >/dev/null
+  assert_contains "markers-mode render still ends with the marker line" "$(cat "$out.marker")" "<!-- cc-review:assessment -->"
+}
+
+test_markers_doc_complete() {
+  local doc sources names name entry field
+  doc="$ROOT/docs/markers.md"
+  if [ ! -f "$doc" ]; then
+    _fail "markers document exists" "docs/markers.md is missing"
+    return
+  fi
+  sources="$(cat "$ROOT"/review/core/scripts/*.py "$ROOT"/review/core/scripts/*.sh "$ROOT"/review/core/commands/*.md)"
+  names="$( { printf '%s\n' "$sources" | grep -oE '<!-- cc-review[a-z0-9:-]*' | sed -E 's/^<!-- //; s/[:-]+$//';
+              printf '%s\n' "$sources" | grep -oE 'cc-review-[a-z-]+:v1|cc-review:[a-z-]+:v1'; } | sort -u)"
+  if [ -z "$names" ]; then
+    _fail "marker names extracted" "none found"
+    return
+  fi
+  for name in $names; do
+    if grep -qF "## $name" "$doc"; then
+      _pass
+    else
+      _fail "marker $name has a docs/markers.md entry" "no heading: ## $name"
+    fi
+    entry="$(awk -v n="## $name" '$0 == n {found=1; next} /^## / {found=0} found' "$doc")"
+    for field in "Format:" "Surface:" "Reader:" "Purpose:" "Effect of removal:" "Marker-free behavior:" \
+                 "Decision:" "Phase:" "Decision date:"; do
+      case "$entry" in
+        *"$field"*) _pass ;;
+        *) _fail "marker $name documents $field" "missing in its entry" ;;
+      esac
+    done
+  done
+  local body
+  body="$(cat "$doc")"
+  assert_contains "not markers section exists" "$body" "## Not markers"
+  assert_contains "not markers name _Source lines" "$body" "_Source:"
+  assert_contains "not markers name the attribution sentence" "$body" "attribution sentence"
+  assert_contains "not markers name the labels" "$body" "cc-review:*"
+}
+
+test_init_asks_posting_mode() {
+  local body
+  body="$(cat "$ROOT/review/core/commands/init.md")"
+  assert_contains "init asks the posting mode question" "$body" "How should cc-review post on GitHub from your machine?"
+  assert_contains "init explains marker-free" "$body" "Marker-free (recommended): posts only what you approve, with no hidden lines; cc-review remembers its own work in a local record on this machine."
+  assert_contains "init explains markers" "$body" "Markers: adds one-line hidden markers so cc-review recognizes its own work from any machine; CI always uses this mode."
+  assert_contains "init writes posting.mode with yq" "$body" ".posting.mode = "
+  assert_contains "init names the user config" "$body" "~/.cc-review/config.yml"
+  assert_contains "init never writes posting to the project config" "$body" 'never write a `posting` key into the project'
+}
+
 main() {
   run_test test_discovery_exit_code_and_shape
   run_test test_discovery_valid_file_form
@@ -5938,6 +6075,8 @@ main() {
   run_test test_bulk_state_abandon_removes_worktrees
   run_test test_inbox
   run_test test_inbox_report
+  run_test test_posting_mode
+  run_test test_local_record
   run_test test_reply
   run_test test_issue_assessment
   run_test test_issue_bulk
@@ -5948,6 +6087,11 @@ main() {
   run_test test_pr_actions
   run_test test_reviewer_summary
   run_test test_triage_preview
+  run_test test_command_files_posting_header
+  run_test test_shims_pass_marker_flags
+  run_test test_markers_doc_complete
+  run_test test_marker_free_fixtures_have_no_markers
+  run_test test_init_asks_posting_mode
   run_test test_command_files_show_text_rule
   run_test test_bulk_apply_reviewer_permission_is_terminal
   run_test test_bulk_apply_reviewer_permission_denied_mutation_is_terminal

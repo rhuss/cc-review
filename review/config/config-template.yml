@@ -37,6 +37,18 @@
 #   ignore_authors:
 #     - k8s-ci-robot
 #     - openshift-ci-robot
+#
+# Posting mode (marker-free or markers) decides whether the text cc-review posts
+# on GitHub carries one-line hidden markers. These keys are read ONLY from
+# ~/.cc-review/config.yml (the user config), never from this project file: a
+# checkout must not decide what is posted under your name. Every posting command
+# prints its active mode as its first line; per-run flags --markers and
+# --no-markers override the setting, and CI always uses markers.
+#
+# posting:
+#   mode: marker-free            # marker-free | markers; default when unset: marker-free
+#   repositories:                # optional per target repository overrides (case-insensitive)
+#     owner/name: markers
 
 severity:
   min_confidence: 70

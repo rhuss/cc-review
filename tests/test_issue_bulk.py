@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import json
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import shutil
@@ -453,6 +454,35 @@ class SelectionTests(BulkTestCase):
                 node[key] = None
                 self.assertEqual(bulk.classify(node, REPO)["reason"], "history_too_long")
 
+    def test_classify_counts_the_bare_assessment_marker(self):
+        bulk = load("issue_bulk")
+        bare = gh_comment("maint", "Hi\n<!-- cc-review:assessment -->", "MEMBER")
+        old_form = gh_comment("maint", 'Hi\n<!-- cc-review:assessment {"kind":"bug"} -->', "MEMBER")
+        for comment in (bare, old_form):
+            with self.subTest(body=comment["body"][-30:]):
+                self.assertEqual("already_assessed",
+                                 bulk.classify(recheck_node(12, comments=[comment]), REPO)["reason"])
+        stranger = gh_comment("stranger", "Hi\n<!-- cc-review:assessment -->", "NONE")
+        self.assertIsNone(bulk.classify(recheck_node(12, comments=[stranger]), REPO)["reason"])
+
+    def test_classify_and_select_skip_locally_assessed_issues(self):
+        bulk = load("issue_bulk")
+        record = load("local_record").open_record("github.com", REPO, "maint")
+        record.put_assessment(140, BUG, label="cc-review:pursue", fingerprint=None, comment_url=None,
+                              command="issue", run_id="20200101-000000-issue", mode="marker-free")
+        verdict = bulk.classify(recheck_node(140), REPO, record=record)
+        self.assertEqual("already_assessed", verdict["reason"])
+        self.assertIn("assessed on this machine", bulk.SKIP_DETAILS["already_assessed"](verdict))
+        self.assertIsNone(bulk.classify(recheck_node(140), REPO)["reason"])
+        # Selection skips the same issue with the local record named as the reason.
+        self.gh_rules(search_rules() + [USER])
+        result, out = self.select()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selection = json.loads(out.read_text())
+        self.assertEqual(["already_assessed"],
+                         [s["reason"] for s in selection["skipped"] if s["number"] == 140])
+        self.assertNotIn(140, [c["number"] for c in selection["selected"]])
+
     def test_ceiling_on_a_page_boundary_is_not_exhausted(self):
         self.gh_rules(search_rules())
         result, out = self.select("--limit", "20", "--scan", "20")
@@ -605,17 +635,33 @@ class ValidateTests(BulkTestCase):
 
     def test_defaults(self):
         self.assertEqual(self.ok("--bulk"), {"mode": "new", "search": None, "limit": 10, "scan": 100,
-                                             "repo": None, "resume_id": None})
+                                             "repo": None, "resume_id": None, "posting_flag": None})
 
     def test_full_new_run(self):
         self.assertEqual(self.ok("--bulk", "--search", "label:bug crash", "--limit", "5", "--scan", "30",
                                  "--repo", REPO),
                          {"mode": "new", "search": "label:bug crash", "limit": 5, "scan": 30,
-                          "repo": REPO, "resume_id": None})
+                          "repo": REPO, "resume_id": None, "posting_flag": None})
         self.assertEqual(self.ok("--search=label:docs", "--bulk", "--limit=100", "--scan=1000")["limit"], 100)
         self.assertEqual(self.ok("--bulk", "--limit", "1", "--scan", "1")["scan"], 1)
         self.assertEqual(self.ok("--bulk", "--search", "type:bug label:\"good first issue\"")["search"],
                          "type:bug label:\"good first issue\"")
+
+    def test_marker_flags(self):
+        self.assertEqual("markers", self.ok("--bulk", "--markers")["posting_flag"])
+        self.assertEqual("marker-free", self.ok("--bulk", "--no-markers")["posting_flag"])
+        self.assertIsNone(self.ok("--bulk")["posting_flag"])
+        self.rejected("--bulk", "--markers", "--no-markers",
+                      message="use either --markers or --no-markers, not both.")
+        for flag in ("--markers", "--no-markers"):
+            with self.subTest(flag=flag):
+                error = self.rejected("--resume", flag)
+                self.assertIn("a resumed run keeps its recorded posting mode; remove " + flag + ".", error)
+                self.rejected("--bulk", "--resume", "20261123-091446-issue", flag,
+                              message="a resumed run keeps its recorded posting mode")
+        error = self.rejected("--bulk", "--post")
+        self.assertIn("--markers", error)
+        self.assertIn("--no-markers", error)
 
     def test_resume_modes(self):
         self.assertEqual(self.ok("--resume"), {"mode": "resume", "search": None, "limit": None, "scan": None,
@@ -709,7 +755,7 @@ class StartTests(BulkTestCase):
         work, _ = self.make_repo(origin_url="https://github.com/acme/widgets.git")
         sel = self.write_selection(make_selection([candidate(12, [OPEN_PR]), candidate(11)]))
         self.gh_rules([REPO_VIEW, USER])
-        out = self.bulk_ok("start", "--selection", sel, cwd=work)
+        out = self.bulk_ok("start", "--selection", sel, "--posting-mode", "markers", cwd=work)
         self.assertEqual((out["selected"], out["fixes_available"], out["fixes_unavailable_reason"]), (2, True, None))
         self.assertRegex(out["run_id"], r"^[0-9]{8}-[0-9]{6}-issue(-[0-9]+)?$")
         # Run state never lives in the checkout, even when it is the verified clone that enables fixes.
@@ -734,14 +780,14 @@ class StartTests(BulkTestCase):
         view = json.loads(json.dumps(REPO_VIEW))
         view["stdout"]["viewerPermission"] = "READ"
         self.gh_rules([view, USER])
-        out = self.bulk_ok("start", "--selection", sel, cwd=work)
+        out = self.bulk_ok("start", "--selection", sel, "--posting-mode", "markers", cwd=work)
         self.assertFalse(out["fixes_available"])
         self.assertIn("push", out["fixes_unavailable_reason"])
 
     def test_without_matching_checkout_state_is_per_user(self):
         sel = self.write_selection(make_selection([candidate(12)]))
         self.gh_rules([REPO_VIEW, USER])
-        out = self.bulk_ok("start", "--selection", sel, cwd=self.base)
+        out = self.bulk_ok("start", "--selection", sel, "--posting-mode", "markers", cwd=self.base)
         self.assertFalse(out["fixes_available"])
         self.assertIn("checkout", out["fixes_unavailable_reason"])
         self.assertTrue(out["run_dir"].startswith(str(self.state_home / "cc-review/issue-bulk/acme__widgets")))
@@ -752,11 +798,26 @@ class StartTests(BulkTestCase):
         sel = self.write_selection(make_selection([], skipped=[{"number": 3, "url": "u", "title": "t",
                                                                 "reason": "maintainer_replied", "pr": None}]))
         self.gh_rules([REPO_VIEW, USER])
-        result = self.bulk("start", "--selection", sel)
+        result = self.bulk("start", "--selection", sel, "--posting-mode", "markers")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Error: ", result.stderr)
         self.assertEqual(self.gh_calls(), [])
         self.assertFalse(self.state_home.exists())
+
+    def test_start_records_the_posting_mode(self):
+        work, _ = self.make_repo(origin_url="https://github.com/acme/widgets.git")
+        sel = self.write_selection(make_selection([candidate(12)]))
+        self.gh_rules([REPO_VIEW, USER])
+        out = self.bulk_ok("start", "--selection", sel, "--posting-mode", "marker-free", cwd=work)
+        state = json.loads((Path(out["run_dir"]) / "state.json").read_text())
+        self.assertEqual("marker-free", state["options"]["posting_mode"])
+        # The selection copy keeps its own options; the posting mode lives in the run state.
+        self.assertNotIn("posting_mode", json.loads((Path(out["run_dir"]) / "selection.json").read_text())["options"])
+        # start without a mode is a usage error; the mode comes from the resolver step.
+        result = self.bulk("start", "--selection", sel, cwd=work)
+        self.assertEqual(2, result.returncode)
+        result = self.bulk("start", "--selection", sel, "--posting-mode", "off", cwd=work)
+        self.assertEqual(2, result.returncode)
 
     def test_resolve_repo(self):
         self.gh_rules([{"match": ["repo", "view", "github.com/acme/widgets"],
@@ -789,7 +850,7 @@ def collect_rules(number):
 class RunTestCase(BulkTestCase):
     """Creates runs directly with run_state, as start would, without gh."""
 
-    def new_run(self, candidates, root=None, **extra):
+    def new_run(self, candidates, root=None, posting_mode="markers", **extra):
         bulk = load("issue_bulk")
         rs = load("run_state")
         settings = {"fixes_available": True, "fixes_unavailable_reason": None, "default_branch": "main",
@@ -797,7 +858,8 @@ class RunTestCase(BulkTestCase):
         settings.update(extra)
         items = {str(c["number"]): bulk.new_item(c) for c in candidates}
         run_dir = rs.init(str(root or self.base / "runs"), "issue", REPO, "maint",
-                          {"search": None, "limit": 10, "scan": 100, "repo": REPO}, settings, items)
+                          {"search": None, "limit": 10, "scan": 100, "repo": REPO,
+                           "posting_mode": posting_mode}, settings, items)
         (Path(run_dir) / "selection.json").write_text(json.dumps(make_selection(candidates)))
         return Path(run_dir)
 
@@ -806,6 +868,28 @@ class RunTestCase(BulkTestCase):
 
     def item(self, run_dir, number):
         return self.state(run_dir)["items"][str(number)]
+
+    def open_record(self):
+        return load("local_record").open_record("github.com", REPO, "maint")
+
+    def begin_attempt(self, run, number=12, when=None):
+        """Simulate the crashed run: the attempt is in the record, nothing else is."""
+        record = self.open_record()
+        body = (run / ("items/%d/rendered.md" % number)).read_text()
+        module = load("local_record")
+        original = module._now
+        if when is not None:
+            module._now = lambda: when
+        try:
+            attempt = record.begin("issue/%d" % number, "issue-comment", body,
+                                   command="issue-bulk", run_id=run.name, mode="markers")
+        finally:
+            module._now = original
+        return record, attempt
+
+    def comment_posts(self, number=12):
+        return [c for c in self.writes()
+                if ("repos/acme/widgets/issues/%d/comments" % number) in c["args"]]
 
     def set_item(self, run_dir, number, **fields):
         load("run_state").set_item(str(run_dir), number, **fields)
@@ -875,10 +959,37 @@ class RenderItemTests(RunTestCase):
         self.assertEqual(out, {"number": 12, "recommendation": "pursue", "label": "cc-review:pursue",
                                "fix_eligible": True, "fix_ineligible_reason": None, "linked_open_prs": []})
         rendered = (run / "items/12/rendered.md").read_text()
-        run_id = run.name
-        self.assertTrue(rendered.endswith("<!-- cc-review:issue-bulk run=%s -->\n" % run_id))
-        self.assertIn("<!-- cc-review:assessment {", rendered)
+        self.assertNotIn("cc-review:issue-bulk run=", rendered)
+        self.assertIn("<summary><b>Assessment:</b> worth doing \u00b7 bug report \u00b7 medium impact</summary>",
+                      rendered)
+        self.assertNotIn("<!-- cc-review:assessment", rendered)
         self.assertNotIn("\u2014", rendered)
+        # A marker-free run renders the reply only, and records its mode for the resume.
+        free = self.collected_run(posting_mode="marker-free")
+        assessment_file(free, 12)
+        self.assertEqual(self.bulk_ok("render-item", free, "12")["number"], 12)
+        reply_only = (free / "items/12/rendered.md").read_text()
+        self.assertEqual("Thanks for the clear steps. We can reproduce this.\n", reply_only)
+        self.assertNotIn("<details>", reply_only)
+        self.assertNotIn("<!--", reply_only)
+        self.assertEqual("marker-free", json.loads((free / "state.json").read_text())["options"]["posting_mode"])
+        self.assertEqual("marker-free", json.loads((free / "state.json").read_text())["options"]["posting_mode"])
+
+    def test_render_item_appends_the_marker_line_only_when_it_counts(self):
+        for permission, expect in (("ADMIN", True), ("MAINTAIN", True), ("WRITE", True), ("TRIAGE", True),
+                                   ("READ", False), (None, False)):
+            with self.subTest(permission=permission):
+                run = self.collected_run(viewer_permission=permission)
+                assessment_file(run, 12)
+                self.bulk_ok("render-item", run, "12")
+                rendered = (run / "items/12/rendered.md").read_text()
+                self.assertEqual(expect, rendered.endswith("<!-- cc-review:assessment -->\n"))
+        # Marker-free mode never appends the line, whatever the permission is.
+        free = self.collected_run(posting_mode="marker-free", viewer_permission="ADMIN")
+        assessment_file(free, 12)
+        self.bulk_ok("render-item", free, "12")
+        self.assertEqual("Thanks for the clear steps. We can reproduce this.\n",
+                         (free / "items/12/rendered.md").read_text())
         item = self.item(run, 12)
         self.assertEqual(item["rendered_sha256"], hashlib.sha256(rendered.encode()).hexdigest())
         self.assertEqual((item["phase"], item["kind"], item["label"]), ("assessed", "bug", "cc-review:pursue"))
@@ -1110,9 +1221,11 @@ def recheck_node(number, state="OPEN", comments=(), timeline=()):
                               "nodes": list(timeline)}}
 
 
-def gh_comment(login, body, association="NONE", number=12, cid=1, typename="User"):
+def gh_comment(login, body, association="NONE", number=12, cid=1, typename="User",
+               created="2026-11-01T10:05:00Z", database_id=None):
     return {"url": "https://github.com/acme/widgets/issues/%d#issuecomment-%d" % (number, cid), "body": body,
-            "authorAssociation": association, "author": {"login": login, "__typename": typename}}
+            "authorAssociation": association, "author": {"login": login, "__typename": typename},
+            "createdAt": created, "databaseId": 1000 + cid if database_id is None else database_id}
 
 
 def recheck_rule(node):
@@ -1184,10 +1297,10 @@ class ItemGuardLockTests(RunTestCase):
 
 
 class PostTests(RunTestCase):
-    def decided_run(self, action=None, post="post"):
+    def decided_run(self, action=None, post="post", body=None):
         run = self.new_run([candidate(12)])
         self.set_item(run, 12, phase="collected")
-        assessment_file(run, 12)
+        assessment_file(run, 12, **({"body": body} if body is not None else {}))
         self.bulk_ok("render-item", run, "12")
         args = ["decide", run, "12", "--post", post] + (["--action", action] if action else [])
         self.bulk_ok(*args)
@@ -1201,7 +1314,8 @@ class PostTests(RunTestCase):
         self.gh_rules([recheck_rule(recheck_node(12)), COMMENT_OK, LABEL_EXISTS, LABEL_ADD])
         out = self.bulk_ok("post", run, "12", "--session", "S1")
         self.assertEqual(out, {"number": 12, "comment": "posted", "label": "applied", "reason": None,
-                               "comment_url": "https://github.com/acme/widgets/issues/12#issuecomment-77"})
+                               "comment_url": "https://github.com/acme/widgets/issues/12#issuecomment-77",
+                               "comment_id": "77"})
         calls = self.gh_calls()
         comment = [c for c in calls if "repos/acme/widgets/issues/12/comments" in c["args"]][0]
         self.assertEqual(json.loads(comment["input"]), {"body": (run / "items/12/rendered.md").read_text()})
@@ -1209,6 +1323,19 @@ class PostTests(RunTestCase):
         self.assertEqual(json.loads(label["input"]), {"labels": ["cc-review:pursue"]})
         self.assertLess(calls.index(comment), calls.index(label))
         self.assertFalse(any("PATCH" in c["args"] or "assignees" in " ".join(c["args"]) for c in calls))
+        # The local record costs no extra GitHub request: exactly the calls from before, in order.
+        kinds = []
+        for c in self.gh_calls():
+            joined = " ".join(c["args"])
+            if "BulkIssueRecheck" in joined:
+                kinds.append("recheck")
+            elif "issues/12/comments" in joined:
+                kinds.append("comment")
+            elif "issues/12/labels" in joined:
+                kinds.append("label-add")
+            elif "labels/cc-review" in joined:
+                kinds.append("label-check")
+        self.assertEqual(["recheck", "comment", "label-check", "label-add"], kinds)
         item = self.item(run, 12)
         self.assertEqual((item["phase"], item["attempt_session"]["post"]), ("done", "S1"))
 
@@ -1277,7 +1404,7 @@ class PostTests(RunTestCase):
         self.assertEqual(self.bulk_ok("post", run, "12")["comment"], "posted")
         other = json.loads(json.dumps(own))
         other["source"]["headRefName"] = "someone-else"
-        run = self.decided_run(action="fix")
+        run = self.decided_run(action="fix", body="A different reply, so no earlier post of it exists.")
         self.gh_rules([recheck_rule(recheck_node(12, timeline=[other])), COMMENT_OK, LABEL_EXISTS, LABEL_ADD])
         self.assertEqual(self.bulk_ok("post", run, "12")["comment"], "withheld")
 
@@ -1339,15 +1466,81 @@ class PostTests(RunTestCase):
         self.assertIsNone(self.bulk_ok("next", run, "post", "--session", "S1")["number"])
         self.assertEqual(self.bulk_ok("next", run, "post", "--session", "S2")["number"], 12)
 
-    def test_crash_after_comment_is_not_posted_twice(self):
+    def test_interruption_before_the_post_posts_once(self):
+        run = self.decided_run()
+        _, attempt = self.begin_attempt(run)
+        self.gh_rules([recheck_rule(recheck_node(12)), COMMENT_OK, LABEL_EXISTS, LABEL_ADD])
+        out = self.bulk_ok("post", run, "12", "--session", "S1")
+        self.assertEqual(out["comment"], "unsettled")
+        self.assertEqual(out["started_at"], attempt["started_at"])
+        self.assertEqual(self.comment_posts(), [])
+        self.assertEqual(self.item(run, 12)["phase"], "decided")
+        self.assertEqual(self.item(run, 12)["post"]["comment"], "pending")
+        out = self.bulk_ok("post", run, "12", "--session", "S1", "--earlier-attempt", "retry")
+        self.assertEqual((out["comment"], out["label"]), ("posted", "applied"))
+        self.assertEqual(len(self.comment_posts()), 1)
+        self.assertEqual(self.item(run, 12)["phase"], "done")
+
+    def test_interruption_after_the_post_settles_by_text_match(self):
         run = self.decided_run()
         rendered = (run / "items/12/rendered.md").read_text()
-        node = recheck_node(12, comments=[gh_comment("Maint", rendered, "OWNER", cid=55)])
+        _, attempt = self.begin_attempt(run)
+        node = recheck_node(12, comments=[gh_comment("maint", rendered, "OWNER", cid=55,
+                                                     created=attempt["started_at"])])
         self.gh_rules([recheck_rule(node), COMMENT_OK, LABEL_EXISTS, LABEL_ADD])
         out = self.bulk_ok("post", run, "12")
         self.assertEqual((out["comment"], out["label"]), ("posted", "applied"))
         self.assertEqual(out["comment_url"], "https://github.com/acme/widgets/issues/12#issuecomment-55")
-        self.assertFalse(any("repos/acme/widgets/issues/12/comments" in c["args"] for c in self.gh_calls()))
+        self.assertEqual(out["comment_id"], "1055")
+        self.assertEqual(self.comment_posts(), [])
+        record = self.open_record()
+        post = record.posted("issue/12", "issue-comment", rendered)
+        self.assertEqual(("text-match", "1055"), (post["settled_by"], post["post_id"]))
+        stored = record.assessment(12)
+        self.assertEqual(BUG, stored["assessment"])
+        self.assertEqual("https://github.com/acme/widgets/issues/12#issuecomment-55", stored["comment_url"])
+
+    def test_interruption_after_recording_returns_the_recorded_result(self):
+        run = self.decided_run()
+        rendered = (run / "items/12/rendered.md").read_text()
+        record, attempt = self.begin_attempt(run)
+        record.finish(attempt, post_id="77",
+                      url="https://github.com/acme/widgets/issues/12#issuecomment-77")
+        record.put_assessment(12, BUG, label="cc-review:pursue", fingerprint=None,
+                              comment_url="https://github.com/acme/widgets/issues/12#issuecomment-77",
+                              command="issue-bulk", run_id=run.name, mode="markers")
+        self.gh_rules([recheck_rule(recheck_node(12)), LABEL_EXISTS, LABEL_ADD])
+        out = self.bulk_ok("post", run, "12")
+        self.assertEqual((out["comment"], out["label"]), ("posted", "applied"))
+        self.assertEqual(out["comment_url"], "https://github.com/acme/widgets/issues/12#issuecomment-77")
+        self.assertEqual(out["comment_id"], "77")
+        self.assertEqual(self.comment_posts(), [])
+
+    def test_old_own_comment_does_not_settle_the_attempt(self):
+        run = self.decided_run()
+        rendered = (run / "items/12/rendered.md").read_text()
+        _, attempt = self.begin_attempt(run)
+        earlier = (datetime.strptime(attempt["started_at"], "%Y-%m-%dT%H:%M:%SZ")
+                   - timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        node = recheck_node(12, comments=[gh_comment("maint", rendered, "OWNER", cid=55, created=earlier)])
+        self.gh_rules([recheck_rule(node), COMMENT_OK, LABEL_EXISTS, LABEL_ADD])
+        out = self.bulk_ok("post", run, "12")
+        self.assertEqual(out["comment"], "unsettled")
+        self.assertEqual(self.comment_posts(), [])
+        self.assertEqual(self.item(run, 12)["phase"], "decided")
+
+    def test_earlier_attempt_posted_confirms_without_a_post(self):
+        run = self.decided_run()
+        rendered = (run / "items/12/rendered.md").read_text()
+        record, attempt = self.begin_attempt(run)
+        self.gh_rules([recheck_rule(recheck_node(12)), COMMENT_OK, LABEL_EXISTS, LABEL_ADD])
+        out = self.bulk_ok("post", run, "12", "--earlier-attempt", "posted")
+        self.assertEqual((out["comment"], out["label"]), ("posted", "applied"))
+        self.assertIsNone(out["comment_url"])
+        self.assertEqual(self.comment_posts(), [])
+        post = self.open_record().posted("issue/12", "issue-comment", rendered)
+        self.assertEqual("user", post["settled_by"])
+        self.assertEqual(self.item(run, 12)["post"]["comment"], "posted")
 
     def test_failed_label_is_retried_without_new_comment(self):
         run = self.decided_run()
@@ -1532,7 +1725,7 @@ class FixTestCase(RunTestCase):
         self.set_item(self.run, 12, phase="posted", kind="bug", title="Crash: fixes #3 when @admin runs --fast",
                       decision={"post": "post", "action": "fix", "rendered_sha256": "x"},
                       post={"comment": "posted", "comment_url": "https://github.com/acme/widgets/issues/12#c",
-                            "label": "applied", "reason": None})
+                            "comment_id": "1007", "label": "applied", "reason": None})
         git(self.work, "config", "core.hooksPath", str(alt))
 
     def gh_rules(self, rules):
@@ -1632,8 +1825,7 @@ class FixPrepareTests(FixTestCase):
             "headRepository": {"nameWithOwner": "contrib/widgets"},
             "reviews": {"totalCount": 0, "pageInfo": {"hasPreviousPage": False}, "nodes": []},
             "comments": {"totalCount": 0, "pageInfo": {"hasPreviousPage": False}, "nodes": []}}}
-        own_comment = gh_comment("maint", "Reply\n<!-- cc-review:assessment {} -->\n"
-                                 + "<!-- cc-review:issue-bulk run=%s -->" % self.run.name, "OWNER")
+        own_comment = gh_comment("maint", "Our reply from this run.", "OWNER", cid=7)
         cases = [(recheck_node(12, state="CLOSED"), "closed after selection"),
                  (recheck_node(12, timeline=[contributor]), "contributor pull request now references the issue (#710)"),
                  (recheck_node(12, comments=[gh_comment("member1", "On it.", "MEMBER")]), "a maintainer replied"),
@@ -2211,9 +2403,11 @@ class ResumeTests(PublishTestCase):
         self.assertEqual((out["comment"], out["label"]), ("posted", "applied"))
         self.assertEqual(self.gh_calls(), [])
 
-    def test_comment_found_by_run_marker_is_not_duplicated(self):
+    def test_comment_found_by_text_match_is_not_duplicated(self):
         rendered = (self.run / "items/15/rendered.md").read_text()
-        node = recheck_node(15, comments=[gh_comment("maint", rendered, "OWNER", number=15, cid=9)])
+        _, attempt = self.begin_attempt(self.run, number=15)
+        node = recheck_node(15, comments=[gh_comment("maint", rendered, "OWNER", number=15, cid=9,
+                                                     created=attempt["started_at"])])
         self.gh_rules([recheck_rule(node),
                        {"match": ["repos/acme/widgets/labels/cc-review%3Apursue"], "stdout": {"name": "x"}},
                        {"match": ["repos/acme/widgets/issues/15/labels"], "stdout": "[]"}])

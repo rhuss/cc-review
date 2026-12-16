@@ -110,6 +110,7 @@ Parse the user's arguments. Every value flag consumes the next argument as its v
 | `--pr <n>` | `PR_FLAG=<n>` | always rejected |
 | `--spec <path>`, `--output <path>` | `SPEC_FLAG`, `OUTPUT_FLAG` | rejected: `--spec` for bulk review and bulk triage (a spec belongs to one change), `--output` for bulk review |
 | `--config <path>`, `--profile <name>` | `CONFIG_FLAG`, `PROFILE_FLAG` | apply to every PR |
+| `--markers`, `--no-markers` | `MARKERS_FLAG=true`, `NO_MARKERS_FLAG=true` | posting mode flags for this run; both together are refused, and `--resume` refuses them (a resumed run keeps its recorded posting mode) |
 | `--no-fix` | `NO_FIX=true` | review: "apply fixes" is not offered |
 | `--full` | `FULL_REVIEW=true` | review only: also retain `--full` in `PER_PR_OPTIONS`/recorded options and pass it to selection; force full scope, keeping draft/scope exclusions |
 | `--idea-inbox <path>` | `IDEA_INBOX_FLAG` | triage: offered once after the decision step (deferred only) |
@@ -138,6 +139,8 @@ All of these stop before any PR is touched. The last column names where each che
 | `--resume` with selector or per-PR flags while an unfinished run exists | `Error: --resume continues run <id> with its recorded options; remove <flags>` | Resume |
 | `--resume --unattended` on a deferred run, or `--resume` without `--unattended` on an unattended run in a non-interactive context | `Error: run <id> was started in <mode> mode` | Resume |
 | `--resume <id>` unknown | `Error: no unfinished <command> run '<id>'; unfinished runs: <ids or "none">` | `bulk-state.sh find-unfinished` |
+| `--markers` together with `--no-markers` | `Error: use either --markers or --no-markers, not both.` | below |
+| `--markers` or `--no-markers` with `--resume` while an unfinished run exists | `Error: a resumed run keeps its recorded posting mode; remove --markers.` (or `--no-markers`) | Resume |
 
 For a new run (no `--resume`, or `--resume --unattended` with no unfinished run), validate the flags:
 
@@ -173,6 +176,9 @@ if [ -n "${SPEC_FLAG:-}" ]; then bulk_fail "--spec is not supported with --bulk"
 if [ "$BULK_COMMAND" = review ] && [ -n "${OUTPUT_FLAG:-}" ]; then
   bulk_fail "--output is not supported with --bulk"
 fi
+if [ "${MARKERS_FLAG:-}" = true ] && [ "${NO_MARKERS_FLAG:-}" = true ]; then
+  bulk_fail "use either --markers or --no-markers, not both."
+fi
 if [ "${SEARCH_GIVEN:-}" = true ]; then
   "$S/bulk-select.sh" check-query "$SEARCH_QUERY" || exit 1
 fi
@@ -199,6 +205,32 @@ echo "GH_USER=$GH_USER OWNER=$OWNER REPO=$REPO"
 ```
 
 Keep `GH_USER`, `OWNER` and `REPO`.
+
+## Posting Mode
+
+Resolve the posting mode before any other text of this run is shown; its header line is this command's first output.
+
+**New run** (this invocation creates the run: no `--resume`, or `--resume --unattended` with no unfinished run): run the resolver as one simple command with the repository from the Prerequisites block, the user's `--markers` or `--no-markers`, and `--config '<path>'` when the invocation gave one:
+
+~~~bash
+# Substitute the absolute core path; append --markers or --no-markers, and --config '<path>' when given.
+python3 -B '<core>/scripts/posting_mode.py' resolve --repo "$OWNER/$REPO" --command bulk
+~~~
+
+It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `header`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop.
+
+Record the effective mode in `RECORDED_OPTIONS`: append `--markers` when the resolved mode is `markers`, otherwise `--no-markers`, so a resumed run reuses it.
+
+**Resuming a run** (the unfinished-run check below found the run to continue, or the user chose **Resume it**): read the recorded posting mode from the run's `options` (`--markers` present: `markers`; `--no-markers`: `marker-free`) and print the recorded header instead, before `Resuming run <id>.`:
+
+~~~bash
+# Substitute the absolute core path; <mode> is the recorded mode of the resumed run.
+python3 -B '<core>/scripts/posting_mode.py' recorded --mode <mode> --repo "$OWNER/$REPO" --command bulk
+~~~
+
+Print its `header` verbatim as the first line of output, before any other text, warning or question. A non-zero exit stops the run before anything is posted.
+
+In marker-free mode the header names the markers this command still posts; a later delivery phase removes them. Nothing else in this command changes with the mode.
 
 ## Unfinished-Run Check
 
@@ -277,7 +309,7 @@ echo "RUN_ID=$RUN_ID"
 echo "STATE=$PROJECT_DIR/.cc-review/bulk/$RUN_ID/state.md"
 ```
 
-Before the block, set `RECORDED_OPTIONS` as a shell array (empty when there is nothing to record): every element of `PER_PR_OPTIONS`, then `--no-fix` when `NO_FIX=true`, `--config <value>`, `--profile <value>` and `--idea-inbox <value>` when given, each value as its own element (for example `RECORDED_OPTIONS=(--only security --no-fix --config ./ci.yml)`). Every later step reads these four flags from the recorded `options` (the "apply fixes" keep rule, the fix-round config, Resume), so leaving one out changes the run. Keep `RUN_ID`. Tell the user in one line how many PRs were selected and excluded, the run id, and that `state.md` shows progress at any time.
+Before the block, set `RECORDED_OPTIONS` as a shell array (empty when there is nothing to record): every element of `PER_PR_OPTIONS`, then `--no-fix` when `NO_FIX=true`, `--config <value>`, `--profile <value>` and `--idea-inbox <value>` when given, each value as its own element (for example `RECORDED_OPTIONS=(--only security --no-fix --config ./ci.yml)`), and the posting mode flag chosen in [Posting Mode](#posting-mode) (`--markers` or `--no-markers` matching the resolved mode). Every later step reads these four flags and the posting mode from the recorded `options` (the "apply fixes" keep rule, the fix-round config, Resume), so leaving one out changes the run. Keep `RUN_ID`. Tell the user in one line how many PRs were selected and excluded, the run id, and that `state.md` shows progress at any time.
 
 ## Analysis Loop
 
@@ -1292,7 +1324,7 @@ Show the summary to the user (FR-034): every selected and excluded PR with its o
 
 ## Resume
 
-Reached from the [Unfinished-Run Check](#unfinished-run-check) with a run id: the given `RESUME_ID` (unknown ids already failed there with `Error: no unfinished <command> run '<id>'; unfinished runs: ...`), or the newest unfinished run of `BULK_COMMAND`, or the run the user chose to resume in deferred mode. With no unfinished run, that check already decided: unattended starts a new run with the flags given, deferred prints `No unfinished <command> run to resume.` and stops. Print `Resuming run <id>.` and keep it as `RUN_ID`.
+Reached from the [Unfinished-Run Check](#unfinished-run-check) with a run id: the given `RESUME_ID` (unknown ids already failed there with `Error: no unfinished <command> run '<id>'; unfinished runs: ...`), or the newest unfinished run of `BULK_COMMAND`, or the run the user chose to resume in deferred mode. With no unfinished run, that check already decided: unattended starts a new run with the flags given, deferred prints `No unfinished <command> run to resume.` and stops. Before printing `Resuming run <id>.`, print the recorded posting mode header as [Posting Mode](#posting-mode) describes (the first line of output). Keep it as `RUN_ID`.
 
 A paused run (rate limit) and an interrupted run resume the same way.
 
@@ -1313,6 +1345,12 @@ if [ -n "${CONFIG_FLAG:-}" ]; then extra --config; fi
 if [ -n "${PROFILE_FLAG:-}" ]; then extra --profile; fi
 if [ -n "${IDEA_INBOX_FLAG:-}" ]; then extra --idea-inbox; fi
 if [ -n "${PER_PR_GIVEN:-}" ]; then extra "$PER_PR_GIVEN"; fi
+if [ "${MARKERS_FLAG:-}" = true ]; then
+  echo "Error: a resumed run keeps its recorded posting mode; remove --markers." >&2; exit 1
+fi
+if [ "${NO_MARKERS_FLAG:-}" = true ]; then
+  echo "Error: a resumed run keeps its recorded posting mode; remove --no-markers." >&2; exit 1
+fi
 if [ -n "${PR_FLAG:-}" ]; then
   echo "Error: --bulk and --pr cannot be combined; --pr names a single PR" >&2; exit 1
 fi

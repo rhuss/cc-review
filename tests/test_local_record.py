@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Tests for the local record store: paths, damage handling, attempts, posts, assessments."""
+import fcntl
+import hashlib
+import importlib.util
+import json
+import multiprocessing
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'review/core/scripts/local_record.py'
+WARNING = 'Local record for rhuss/cc-review is unreadable; continuing without it.'
+SURFACES = ('issue-comment', 'pr-comment', 'discussion-comment', 'review', 'thread-reply')
+ASSESSMENT = {
+    'kind': 'bug', 'use_case': 'Crash on start.', 'why': 'The config is read twice.',
+    'concrete_example': True, 'check': {'result': 'confirmed', 'note': 'Read `ci.py:120`.'},
+    'severity': 'low', 'severity_reason': 'A workaround exists.', 'alternatives': [],
+    'fit': 'Yes.', 'recommendation': 'pursue', 'recommendation_reason': 'Small fix.',
+    'limits': 'none', 'summary': 'Confirmed, small fix.',
+}
+
+
+def load():
+    spec = importlib.util.spec_from_file_location('local_record', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_attempts(record_file, state_home, worker):
+    os.environ['XDG_STATE_HOME'] = state_home
+    os.environ['CC_REVIEW_RECORD_FILE'] = record_file
+    spec = importlib.util.spec_from_file_location('local_record', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    record = module.open_record('github.com', 'rhuss/cc-review', 'me')
+    for index in range(50):
+        record.begin('issue/%d' % (worker * 1000 + index + 1), 'issue-comment',
+                     'Body %d-%d' % (worker, index), command='issue',
+                     run_id='run-%d' % worker, mode='markers')
+
+
+class LocalRecordTest(unittest.TestCase):
+    def setUp(self):
+        self.lr = load()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state = Path(self._tmp.name) / 'state'
+        self.record_file = Path(self._tmp.name) / 'record.json'
+        self._saved_env = {name: os.environ.get(name) for name in ('XDG_STATE_HOME', 'CC_REVIEW_RECORD_FILE')}
+        os.environ['XDG_STATE_HOME'] = str(self.state)
+        os.environ['CC_REVIEW_RECORD_FILE'] = str(self.record_file)
+
+        def restore():
+            for name, value in self._saved_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.addCleanup(restore)
+
+    def open(self, repository='rhuss/cc-review', user='me', host='github.com'):
+        return self.lr.open_record(host, repository, user)
+
+    def stamp(self, attempt, delta):
+        start = datetime.strptime(attempt['started_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        return (start + delta).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    @staticmethod
+    def comment(author, created, body, identifier='C1'):
+        return {'id': identifier, 'url': 'https://github.com/rhuss/cc-review/issues/5#issuecomment-' + identifier,
+                'author': author, 'createdAt': created, 'body': body}
+
+    def test_path_layout_and_permissions(self):
+        os.environ.pop('CC_REVIEW_RECORD_FILE', None)
+        record = self.lr.open_record('github.com', 'RHUSS/CC-Review', 'me')
+        record.put_assessment(1, ASSESSMENT, label='cc-review:pursue', fingerprint='f1',
+                              comment_url=None, command='issue', run_id='run-1', mode='markers')
+        expected = self.state / 'cc-review/records/github.com/rhuss/cc-review/me.json'
+        self.assertTrue(expected.is_file())
+        self.assertEqual(0o600, stat.S_IMODE(expected.stat().st_mode))
+        for directory in ('cc-review', 'cc-review/records', 'cc-review/records/github.com',
+                          'cc-review/records/github.com/rhuss', 'cc-review/records/github.com/rhuss/cc-review'):
+            path = self.state / directory
+            self.assertTrue(path.is_dir(), directory)
+            self.assertEqual(0o700, stat.S_IMODE(path.stat().st_mode), directory)
+        on_disk = json.loads(expected.read_text())
+        self.assertEqual(('github.com', 'rhuss/cc-review', 'me'),
+                         (on_disk['host'], on_disk['repository'], on_disk['user']))
+
+    def test_missing_file_opens_empty_without_warning(self):
+        record = self.open()
+        self.assertIsNone(record.warning)
+        self.assertEqual([], record.open_attempts())
+        self.assertIsNone(record.assessment(5))
+
+    def test_damaged_files_open_empty_with_warning(self):
+        valid = json.dumps({'schema_version': 1, 'host': 'github.com', 'repository': 'rhuss/cc-review',
+                            'user': 'me', 'attempts': {}, 'posts': {}, 'assessments': {}})
+        cases = {
+            'invalid JSON': '{oops',
+            'wrong schema_version': json.dumps({'schema_version': 2, 'host': 'github.com',
+                                                'repository': 'rhuss/cc-review', 'user': 'me',
+                                                'attempts': {}, 'posts': {}, 'assessments': {}}),
+            'identity mismatch': json.dumps({'schema_version': 1, 'host': 'github.com',
+                                             'repository': 'other/repo', 'user': 'me',
+                                             'attempts': {}, 'posts': {}, 'assessments': {}}),
+            'identity mismatch on user': valid.replace('"user": "me"', '"user": "someone-else"'),
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                self.record_file.write_text(content)
+                record = self.open()
+                self.assertEqual(WARNING, record.warning)
+                self.assertEqual([], record.open_attempts())
+                self.assertIsNone(record.assessment(5))
+                # The next write moves the damaged file aside instead of overwriting it.
+                attempt = record.begin('issue/1', 'issue-comment', 'Hello', command='issue',
+                                       run_id='run-1', mode='markers')
+                moved = sorted(self.record_file.parent.glob(self.record_file.name + '.damaged-*'))
+                self.assertEqual(1, len(moved), name)
+                self.assertIn(content, moved[0].read_text(), name)
+                reopened = self.open()
+                self.assertIsNone(reopened.warning, name)
+                self.assertEqual([attempt['attempt_id']], [a['attempt_id'] for a in reopened.open_attempts()], name)
+
+    def test_unknown_top_level_keys_survive_a_rewrite(self):
+        data = {'schema_version': 1, 'host': 'github.com', 'repository': 'rhuss/cc-review', 'user': 'me',
+                'attempts': {}, 'posts': {}, 'assessments': {}, 'future_section': {'kept': True}}
+        self.record_file.write_text(json.dumps(data))
+        record = self.open()
+        record.begin('issue/2', 'issue-comment', 'Hi', command='issue', run_id='run-1', mode='markers')
+        on_disk = json.loads(self.record_file.read_text())
+        self.assertEqual({'kept': True}, on_disk['future_section'])
+
+    def test_two_logins_keep_separate_files(self):
+        os.environ.pop('CC_REVIEW_RECORD_FILE', None)
+        alice = self.lr.open_record('github.com', 'rhuss/cc-review', 'alice')
+        alice.put_assessment(1, ASSESSMENT, label='cc-review:pursue', fingerprint='f1',
+                             comment_url=None, command='issue', run_id='run-a', mode='markers')
+        bob = self.lr.open_record('github.com', 'rhuss/cc-review', 'bob')
+        self.assertIsNone(bob.assessment(1))
+        bob.begin('issue/3', 'issue-comment', 'Bob writes his own reply', command='issue',
+                  run_id='run-b', mode='markers')
+        self.assertTrue((self.state / 'cc-review/records/github.com/rhuss/cc-review/alice.json').is_file())
+        self.assertTrue((self.state / 'cc-review/records/github.com/rhuss/cc-review/bob.json').is_file())
+
+    def test_begin_writes_a_persisted_attempt(self):
+        record = self.open()
+        before = datetime.now(timezone.utc)
+        attempt = record.begin('issue/5', 'issue-comment', 'Line one', command='issue',
+                               run_id='run-1', mode='markers')
+        after = datetime.now(timezone.utc)
+        self.assertEqual('issue:run-1:issue/5:issue-comment', attempt['attempt_id'])
+        self.assertEqual('issue/5', attempt['item'])
+        self.assertEqual('issue-comment', attempt['surface'])
+        self.assertIsNone(attempt['target'])
+        self.assertEqual(hashlib.sha256(b'Line one').hexdigest(), attempt['body_sha256'])
+        started = datetime.strptime(attempt['started_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        self.assertLessEqual(before - timedelta(seconds=2), started)
+        self.assertLessEqual(started, after + timedelta(seconds=2))
+        self.assertEqual(('issue', 'run-1', 'markers'), (attempt['command'], attempt['run_id'], attempt['mode']))
+        # The attempt is on disk before begin returns.
+        reopened = self.open()
+        self.assertEqual([attempt], reopened.open_attempts())
+        # Normalization: CRLF to LF, leading blank lines and trailing whitespace stripped.
+        noisy = record.begin('issue/6', 'issue-comment', '\r\n\r\nHello \t\r\nworld  \n', command='issue',
+                             run_id='run-1', mode='markers')
+        self.assertEqual(hashlib.sha256(b'Hello \t\nworld').hexdigest(), noisy['body_sha256'])
+        self.assertEqual(self.lr.normalize('\r\n\r\nHello \t\r\nworld  \n'), 'Hello \t\nworld')
+        # A target names the thread or comment being answered.
+        targeted = record.begin('pr/7', 'thread-reply', 'Answer', target='PRRC_1', command='reply',
+                                run_id='run-2', mode='marker-free')
+        self.assertEqual('reply:run-2:pr/7:thread-reply:PRRC_1', targeted['attempt_id'])
+        for bad in ('email', 'issue'):
+            with self.assertRaises(ValueError, msg=bad):
+                record.begin('issue/8', bad, 'Body', command='issue', run_id='run-1', mode='markers')
+        with self.assertRaises(ValueError):
+            record.begin('not-an-item', 'issue-comment', 'Body', command='issue', run_id='run-1', mode='markers')
+
+    def test_finish_turns_an_attempt_into_a_post(self):
+        record = self.open()
+        attempt = record.begin('issue/5', 'issue-comment', 'Line one', command='issue',
+                               run_id='run-1', mode='markers')
+        post = record.finish(attempt, post_id='IC_1', url='https://github.com/rhuss/cc-review/issues/5#issuecomment-1')
+        self.assertEqual('IC_1', post['post_id'])
+        self.assertEqual('response', post['settled_by'])
+        self.assertEqual('https://github.com/rhuss/cc-review/issues/5#issuecomment-1', post['url'])
+        self.assertEqual(attempt['body_sha256'], post['body_sha256'])
+        self.assertTrue(post['posted_at'])
+        self.assertEqual([], record.open_attempts())
+        self.assertEqual(post['post_id'], record.posted('issue/5', 'issue-comment', 'Line one')['post_id'])
+        self.assertIsNone(record.posted('issue/5', 'issue-comment', 'Different text'))
+        self.assertIsNone(record.posted('issue/7', 'issue-comment', 'Line one'))
+        self.assertIsNone(record.posted('issue/5', 'pr-comment', 'Line one'))
+
+    def test_settle_matches_only_own_recent_identical_comments(self):
+        record = self.open()
+
+        def fresh(item):
+            return record.begin(item, 'issue-comment', 'Exact reply', command='reply',
+                                run_id='run-1', mode='marker-free')
+
+        # A comment created after the attempt started settles.
+        attempt = fresh('issue/10')
+        post = record.settle(attempt, [self.comment('me', self.stamp(attempt, timedelta(seconds=30)), 'Exact reply')])
+        self.assertIsNotNone(post)
+        self.assertEqual('text-match', post['settled_by'])
+        self.assertEqual('C1', post['post_id'])
+        self.assertEqual([], record.open_attempts('issue/10'))
+        # The clock allowance: a comment 60 seconds before started_at still settles,
+        # and the normalized body must match.
+        attempt = fresh('issue/11')
+        post = record.settle(attempt, [self.comment('me', self.stamp(attempt, timedelta(seconds=-60)),
+                                                    'Exact reply\r\n')])
+        self.assertIsNotNone(post)
+        self.assertEqual('text-match', post['settled_by'])
+        # 121 seconds before started_at is too old.
+        attempt = fresh('issue/12')
+        self.assertIsNone(record.settle(attempt, [self.comment('me', self.stamp(attempt, timedelta(seconds=-121)),
+                                                              'Exact reply')]))
+        # An edited body does not settle.
+        attempt = fresh('issue/13')
+        self.assertIsNone(record.settle(attempt, [self.comment('me', self.stamp(attempt, timedelta()),
+                                                               'Exact reply, edited')]))
+        # Another author's identical comment does not settle.
+        attempt = fresh('issue/14')
+        self.assertIsNone(record.settle(attempt, [self.comment('someone-else', self.stamp(attempt, timedelta()),
+                                                               'Exact reply')]))
+        self.assertEqual(['issue/12', 'issue/13', 'issue/14'],
+                         sorted(a['item'] for a in record.open_attempts()))
+
+    def test_settle_by_user_and_retry(self):
+        record = self.open()
+        counter = [0]
+
+        def fake_now():
+            counter[0] += 1
+            return datetime(2026, 12, 16, 10, 0, counter[0], tzinfo=timezone.utc)
+        self.lr._now = fake_now
+        attempt = record.begin('issue/5', 'issue-comment', 'Body', command='reply',
+                               run_id='run-1', mode='markers')
+        retried = record.retry(attempt)
+        self.assertEqual(attempt['attempt_id'], retried['attempt_id'])
+        self.assertNotEqual(attempt['started_at'], retried['started_at'])
+        self.assertEqual([retried['attempt_id']], [a['attempt_id'] for a in record.open_attempts()])
+        post = record.settle_by_user(retried, post_id='IC_9',
+                                     url='https://github.com/rhuss/cc-review/issues/5#issuecomment-9')
+        self.assertEqual('user', post['settled_by'])
+        self.assertEqual('IC_9', post['post_id'])
+        self.assertEqual([], record.open_attempts())
+
+    def test_begin_reports_busy_inside_the_lease(self):
+        record = self.open()
+        real_now = self.lr._now
+        self.lr._now = lambda: real_now() - timedelta(seconds=60)
+        record.begin('issue/5', 'issue-comment', 'Body', command='reply', run_id='run-a', mode='markers')
+        self.lr._now = real_now
+        with self.assertRaises(self.lr.RecordBusy):
+            record.begin('issue/5', 'issue-comment', 'Body', command='reply', run_id='run-b', mode='markers')
+        # A different body, surface or item is a different intended post.
+        record.begin('issue/5', 'issue-comment', 'Other body', command='reply', run_id='run-b', mode='markers')
+        record.begin('pr/5', 'pr-comment', 'Body', command='reply', run_id='run-b', mode='markers')
+        # The lease has expired for the 31 minute old attempt: begin works again.
+        self.lr._now = lambda: real_now() - timedelta(seconds=31 * 60)
+        record.begin('issue/6', 'issue-comment', 'Old', command='reply', run_id='run-a', mode='markers')
+        self.lr._now = real_now
+        record.begin('issue/6', 'issue-comment', 'Old', command='reply', run_id='run-c', mode='markers')
+
+    def test_lock_wait_raises_record_busy(self):
+        record = self.open()
+        os.makedirs(self.record_file.parent, exist_ok=True)
+        handle = os.open(str(self.record_file) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            record.lock_wait = 0.05
+            with self.assertRaises(self.lr.RecordBusy):
+                record.begin('issue/1', 'issue-comment', 'Body', command='issue', run_id='run-1', mode='markers')
+        finally:
+            os.close(handle)
+
+    def test_concurrent_processes_keep_every_attempt(self):
+        context = multiprocessing.get_context('spawn')
+        procs = [context.Process(target=_write_attempts,
+                                 args=(str(self.record_file), str(self.state), worker))
+                 for worker in (0, 1)]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(120)
+            self.assertEqual(0, proc.exitcode)
+        record = self.open()
+        self.assertEqual(100, len(record.open_attempts()))
+        json.loads(self.record_file.read_text())
+
+    def test_abandon_drops_an_attempt_that_never_posted(self):
+        record = self.open()
+        attempt = record.begin('issue/5', 'issue-comment', 'Body', command='reply',
+                               run_id='run-1', mode='markers')
+        record.abandon(attempt)
+        self.assertEqual([], record.open_attempts())
+        self.assertIsNone(record.posted('issue/5', 'issue-comment', 'Body'))
+        with self.assertRaises(self.lr.RecordError):
+            record.abandon(attempt)
+
+    def test_put_assessment_round_trip(self):
+        record = self.open()
+        record.put_assessment(5, ASSESSMENT, label='cc-review:pursue', fingerprint='f1',
+                              comment_url='https://github.com/rhuss/cc-review/issues/5#issuecomment-1',
+                              command='issue', run_id='run-1', mode='markers')
+        stored = record.assessment(5)
+        self.assertEqual(ASSESSMENT, stored['assessment'])
+        self.assertEqual('pursue', stored['recommendation'])
+        self.assertEqual('cc-review:pursue', stored['label'])
+        self.assertEqual('f1', stored['fingerprint'])
+        self.assertEqual('https://github.com/rhuss/cc-review/issues/5#issuecomment-1', stored['comment_url'])
+        self.assertEqual(('issue', 'run-1', 'markers'), (stored['command'], stored['run_id'], stored['mode']))
+        self.assertTrue(stored['assessed_at'])
+        self.assertIsNone(record.assessment(6))
+        # An assessment without a posted comment keeps a null URL.
+        record.put_assessment(6, ASSESSMENT, label='cc-review:decline', fingerprint='f2',
+                              comment_url=None, command='issue', run_id='run-1', mode='marker-free')
+        self.assertIsNone(record.assessment(6)['comment_url'])
+
+    def test_show_cli(self):
+        record = self.open()
+        record.begin('issue/5', 'issue-comment', 'Hello', command='issue', run_id='run-1', mode='markers')
+        env = {name: value for name, value in os.environ.items()}
+        env['XDG_STATE_HOME'] = str(self.state)
+        env['CC_REVIEW_RECORD_FILE'] = str(self.record_file)
+        proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'show',
+                               '--repo', 'rhuss/cc-review', '--user', 'me'],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertTrue(proc.stdout.endswith('\n'))
+        self.assertEqual(1, proc.stdout.count('\n'))
+        data = json.loads(proc.stdout)
+        self.assertIsNone(data['warning'])
+        self.assertEqual(1, len(data['attempts']))
+        # A damaged record is reported in the same line and still exits 0.
+        self.record_file.write_text('{broken')
+        proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'show',
+                               '--repo', 'rhuss/cc-review', '--user', 'me'],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(WARNING, json.loads(proc.stdout)['warning'])
+        # Validation and usage errors.
+        proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'show',
+                               '--repo', 'cc-review', '--user', 'me'],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(1, proc.returncode)
+        self.assertTrue(proc.stderr.startswith('Error: '), proc.stderr)
+        proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'show', '--user', 'me'],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(2, proc.returncode)
+
+    def test_constants(self):
+        self.assertEqual(120, self.lr.CLOCK_ALLOWANCE)
+        self.assertEqual(SURFACES, self.lr.SURFACES)
+
+    def test_module_has_no_literal_dashes(self):
+        self.assertFalse(any(ch in SCRIPT.read_text() for ch in ('–', '—')))
+
+
+if __name__ == '__main__':
+    unittest.main()

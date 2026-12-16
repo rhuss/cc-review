@@ -1,0 +1,62 @@
+# Contract: Local Record
+
+Schema and transitions: [data-model.md](../data-model.md).
+
+## Location
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/cc-review/records/<host>/<owner>/<name>/<login>.json
+${XDG_STATE_HOME:-~/.local/state}/cc-review/records/<host>/<owner>/<name>/<login>.json.lock
+```
+
+- `<owner>` and `<name>` are lowercased; `<host>` is `github.com` unless `gh` reports another host.
+- `CC_REVIEW_RECORD_FILE` overrides the full path (tests only).
+- Directories 0700, file 0600. Writes: `flock` on the `.lock` file, mkstemp in the same directory, write, fsync, `os.replace`, fsync of the directory.
+- Nothing is pruned. Deleting the file loses: recognition of earlier posts, assessments and reviews on this machine (falls back to markers and authorship), incremental reviews, and duplicate protection for unsettled attempts.
+
+## Python API (`local_record.py`)
+
+```text
+open_record(host, repository, user) -> Record          never raises for a damaged file; Record.warning is set
+Record.warning -> str | None                            "Local record for <owner>/<name> is unreadable; continuing without it."
+Record.begin(item, surface, body, *, target=None, command, run_id, mode) -> Attempt
+Record.finish(attempt, *, post_id, url, posted_at=None) -> Post
+Record.open_attempts(item=None, surface=None) -> [Attempt]
+Record.settle(attempt, comments) -> Post | None         comments: [{id, url, author, createdAt, body}]; matches author == user,
+                                                        createdAt >= attempt.started_at - 120 s (CLOCK_ALLOWANCE), same normalized
+                                                        body hash; None means unsettled: the caller asks (interactive) or skips
+                                                        and reports (unattended), FR-010
+Record.settle_by_user(attempt, *, post_id=None, url=None) -> Post   the user said the earlier attempt was posted (settled_by=user)
+Record.retry(attempt) -> Attempt                        the user chose to post again: same attempt_id, new started_at
+Record.posted(item, surface, body) -> Post | None       a recorded post with the same body hash on the same item and surface
+Record.put_assessment(number, assessment, *, label, fingerprint, comment_url, command, run_id, mode)
+Record.assessment(number) -> Assessment | None
+```
+
+Phase 2 adds `put_review(pr, ReviewRecord)` and `latest_review(pr)`; phase 3 adds `thread_state(pr)`, `put_thread(pr, root_id, ...)` and `summary(pr)`, `put_summary(pr, ...)`.
+
+`settle` and `posted` never call GitHub; callers pass the comments they already fetched. The normalization is the one `reply.py prepare_body` applies before posting (CRLF to LF, leading blank lines and trailing whitespace stripped).
+
+## CLI (for Bash callers, used from phase 2)
+
+```text
+python3 -B <core>/scripts/local_record.py <subcommand> --repo owner/name --user <login> [--host github.com] ...
+  show                                          the record as JSON (debugging)
+  begin  --item pr/12 --surface review --body-file F --command review --run-id R --mode markers
+  finish --attempt-id A --post-id P --url U [--posted-at T]
+  settle --attempt-id A --comments-file F       comments JSON as in the API
+  open-attempts [--item I] [--surface S]
+```
+
+Each subcommand prints one JSON line. Exit codes: 0 ok; 1 error; 2 usage; 4 busy (another process holds the lock past 10 seconds). A damaged record adds `"warning": "..."` to the line and continues.
+
+## Callers
+
+| Phase | Caller | Uses |
+|---|---|---|
+| 1 | `issue_bulk.py post` | `begin` before the POST, `finish` after it; `settle` on a resumed item with comments from the recheck (now with `createdAt`, `databaseId`); `put_assessment` when an assessment is posted; `assessment` in `classify` |
+| 1 | `reply.py post` | `posted` and `open_attempts`/`settle` before posting; `begin`/`finish` around the mutation; `put_assessment` for a hand-off from `issue` |
+| 1 | `ci.py prepare/finish` (local runs only) | `assessment` with fingerprint for "already assessed"; `begin`/`finish`/`put_assessment` for the post |
+| 2 | `post-review.sh`, `review.md` continuation | CLI `begin`/`finish`/`settle`; `put_review` |
+| 2 | `review_scope.py`, `pr_actions.py` | `latest_review` |
+| 3 | `bulk-apply.sh`, `triage.md`, `reviewer_summary.py`, `reviewer_activity.py` | threads and summaries |

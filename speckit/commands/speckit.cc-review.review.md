@@ -39,6 +39,7 @@ Read and execute `core/commands/review.md` from resolved core, passing:
 - `--hints .specify/memory/constitution.md` (if exists)
 - `--output .specify/reports/review-report.md`
 - All user-provided arguments, including `--full` to override automatic personal incremental scope
+- `--markers` / `--no-markers`: Posting mode flags for this run (marker or marker-free mode)
 
 After completion, update `.specify/.spex-state`:
 - Set `review_status: completed`

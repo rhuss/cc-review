@@ -24,6 +24,7 @@ COMMENT_BODY_CHARS = 4000
 ISSUE_URL = r"https://github\.com/(" + REPO_PATTERN + r")/issues/([1-9][0-9]*)"
 QUERY = """query AssessIssue($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    viewerPermission
     issueOrPullRequest(number: $number) {
       __typename
       ... on Issue {
@@ -47,7 +48,13 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("issue", help="positive issue number or https://github.com/owner/repo/issues/N")
     parser.add_argument("--repo", help="repository owner/name (otherwise use URL or current gh context)")
+    parser.add_argument("--markers", action="store_true",
+                        help="posting mode flag of the invocation; the collector ignores it")
+    parser.add_argument("--no-markers", action="store_true",
+                        help="posting mode flag of the invocation; the collector ignores it")
     args = parser.parse_args(argv)
+    if args.markers and args.no_markers:
+        parser.error("use either --markers or --no-markers, not both.")
     if args.repo is not None and not valid_repo(args.repo):
         parser.error("--repo must be owner/name")
     url = re.fullmatch(ISSUE_URL, args.issue)
@@ -187,6 +194,8 @@ def collect_issue(repository, number):
             "repository_url": metadata["url"],
             "collected_at": datetime.now(timezone.utc).isoformat(),
             "local_context": project, "issue": selected, "comments": comments,
+            "viewer_permission": remote_repo.get("viewerPermission")
+            if isinstance(remote_repo, dict) and isinstance(remote_repo.get("viewerPermission"), str) else None,
             "comment_total": total, "conversation_complete": not warnings,
             "limits": {"max_comments": MAX_COMMENTS, "issue_body_chars": ISSUE_BODY_CHARS,
                        "comment_body_chars": COMMENT_BODY_CHARS},

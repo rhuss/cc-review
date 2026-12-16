@@ -130,7 +130,7 @@ issue --help
 
 Assessment reads the issue conversation and available matching project guidance, then separates the concrete need, project fit, and whether implementation is justified. Missing use-case evidence leads to a request for one real example before discussing a solution. Material uncertainty about project direction prompts a question to you. A supported offer to contribute usually receives a small, bounded outline; a real need outside project scope can receive a respectful recommendation against implementation.
 
-You receive maintainer reasoning and a separate friendly reply draft. The prose humanizer shapes wording when available; otherwise the bundled maintainer voice supplies the fallback. Interactive assessment never posts comments, edits code, or changes the issue itself. After a final draft it offers to hand the draft to [`reply`](#reply). `reply` shows the same text, including the hidden assessment block that marks the issue as assessed, tells you what changed on the issue since, and posts it only after you approve. Explicit `--unattended` posts the reply and configured triage labels under the [unattended policy](docs/CI.md).
+You receive maintainer reasoning and a separate friendly reply draft. The prose humanizer shapes wording when available; otherwise the bundled maintainer voice supplies the fallback. Interactive assessment never posts comments, edits code, or changes the issue itself. After a final draft it offers to hand the draft to [`reply`](#reply). `reply` shows the same text, tells you what changed on the issue since, and posts it only after you approve; in marker mode it also names the hidden assessment line the draft carries, in marker-free mode the assessment stays on your machine. Explicit `--unattended` posts the reply and configured triage labels under the [unattended policy](docs/CI.md).
 
 Requires Python 3.9+, jq, and authenticated gh. GitHub.com only; explicit issue target required; PRs are rejected. The opening body and latest 50 comments are bounded to 20,000 and 4,000 characters respectively, with omissions disclosed. A missing or unrelated checkout is reported as unavailable project context.
 
@@ -331,6 +331,25 @@ cp review/config/config-template.yml ~/.cc-review/config.yml
 ```
 
 Resolution order: CLI flags > `--config` > `--profile` > project config (`.cc-review/config.yml`) > user config (`~/.cc-review/config.yml`) > built-in defaults > the reviewer's own `enabled` default.
+
+### Posting mode
+
+Every command that posts to GitHub runs in one of two posting modes. In **marker-free** mode (the default for local runs) the posted text carries no hidden markers; cc-review remembers its own work in a local record on your machine instead. In **markers** mode it adds one-line hidden markers where a later run reads them, so its state survives without local files. CI always uses markers.
+
+Set the mode in `~/.cc-review/config.yml`, the user config only (a `posting` key in a project config or `--config` file is ignored with a warning: a checkout must not decide what is posted under your name):
+
+```yaml
+posting:
+  mode: marker-free            # or: markers; default when unset: marker-free
+  repositories:                # optional per target repository overrides, matched case-insensitively
+    owner/name: markers
+```
+
+Override it for one run with `--markers` or `--no-markers` on any posting command (`review`, `triage`, `--bulk` variants, `issue`, `issue --bulk`, `issue --unattended`, `reply`). The precedence is flag, then repository override, then global setting, then the default; every posting run states its active mode and where it came from in its first line of output. Commands whose marker conversion is not delivered yet name the markers they still post on that line. `cc-review:init` asks which mode to use. See [docs/markers.md](docs/markers.md) for every marker and its reader.
+
+The costs of marker-free mode: cc-review cannot recognize its own earlier work on another machine or after the local record is gone, so follow-up reviews cover the whole pull request and say why; duplicate protection relies on the local record and on matching your own comments created since an attempt started, which leaves a small risk of a second post when a run on another machine meets an earlier post whose text was edited. In marker mode the state survives on GitHub instead.
+
+Local records live in `~/.local/state/cc-review/records/<host>/<owner>/<name>/<login>.json` (one file per repository and GitHub login, shared by every clone and worktree on the machine). cc-review never deletes or prunes them. Deleting a record yourself costs the recognition of earlier posts, assessments and reviews on that machine: runs fall back to markers and authorship, follow-up reviews cover everything, and duplicate protection for interrupted attempts is gone.
 
 ### Configuration options
 

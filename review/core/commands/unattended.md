@@ -36,9 +36,19 @@ not silently resume another run. An explicit PR target is required.
 
 For `issue N --unattended`, use `.cc-review/ci.yml` when present or copy the
 bundled `config/ci.yml` to a fresh private temporary directory. Resolve the explicit
-repository (URL, --repo or current gh context), then resolve the actual posting login with `gh api user --jq .login` and set
+repository (URL, --repo or current gh context), then resolve the posting mode
+before anything else: run `python3 -B '<core>/scripts/posting_mode.py' resolve --repo 'owner/name' --command unattended-issue` with the user's `--markers` or
+`--no-markers`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of
+`warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop. Keep the resolved `mode` for the
+`ci.py` calls below. Then resolve the actual posting login with `gh api user --jq .login` and set
 identity.bot_login in the private config copy to that login (preserve the
-project configuration). Use that private --config for prepare/finish. Use `ci.py
+project configuration). Use that private --config for prepare/finish, and pass `--mode <resolved mode>`
+to both `ci.py prepare` and `ci.py finish`. A local run posts no `### cc-review
+CI` status comment and no result line in either mode: the reply and the label
+are its only writes, and the local record holds its state. When `finish`
+reports a skipped outcome ("an earlier attempt may already have posted; check
+the issue") or a record warning, state it in the run's result; never wait for
+an answer. Use `ci.py
 prepare` with a
 request `{number:N, operation:"assess", source:"dispatch", actor:"", permission:"none",
 repository:"owner/name"}` and a fresh private --work-dir. Read context.json and

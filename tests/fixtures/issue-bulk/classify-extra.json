@@ -25,7 +25,9 @@
               "login": "stranger",
               "__typename": "User"
             },
-            "body": "Copied from elsewhere: <!-- cc-review:assessment {} -->"
+            "body": "Copied from elsewhere: <!-- cc-review:assessment {} -->",
+            "createdAt": "2026-11-01T10:05:00Z",
+            "databaseId": 1001
           }
         ]
       },

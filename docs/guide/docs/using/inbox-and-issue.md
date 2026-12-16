@@ -106,7 +106,7 @@ Assessment works on GitHub.com issues only, the target must be an issue (pull re
 
    You can also pass a full issue URL, or add `--repo owner/name` to assess an issue in a repository you are not checked out in.
 
-2. Read the rendered comment. It has three layers: a friendly reply visible to everyone, a collapsed maintainer block, and the full assessment as hidden JSON for later agent runs. The renderer prints the reply first, then an `### Assessment` section that holds the collapsed block. The title of the collapsed block carries the verdict, the kind, and the impact. Inside are a short summary, a small table for the use case, why it matters, and fit, the alternatives, the recommendation with its label, and a nested Evidence and limits block. The recommendation is one of **Pursue**, **Need more evidence**, **Clarify project direction**, or **Do not pursue**.
+2. Read the rendered comment. In the default marker-free mode it is exactly the friendly reply to the reporter. With `--markers` it also carries a collapsed maintainer block whose title holds the verdict, the kind, and the impact, holding a short summary and the recommendation with its label, plus one hidden line (`<!-- cc-review:assessment -->`) that lets later `issue --bulk` runs skip the issue. The recommendation is one of **Pursue**, **Need more evidence**, **Clarify project direction**, or **Do not pursue**.
 
 3. Read the private part. The rendered reply is your draft, and `issue` itself never posts it. For you, the result also covers the coverage of the assessment (collected history and text limits, warnings, uninspected evidence, unavailable project context or an uncertain local revision, and the scope that was assessed), material uncertainties, and any pending maintainer question.
 
