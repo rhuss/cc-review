@@ -41,6 +41,12 @@ The execution machinery for unattended work mostly exists: `review`, `triage`, `
 - **Every item whose next step is a reply (rejected).** Uncertain items would get answers built on context the run itself flagged as incomplete.
 - **Explicit + Inferred (deferred).** Adds derived steps such as acceptance requests; more automation for more risk. Revisit once outcome data exists.
 
+### Whether unattended runs may post issue assessments
+
+- **`--auto` only (chosen).** Issues in a needs-triage or not-accepted state map to Assess in the `--auto` plan; the user confirms the plan and `issue` still asks its own approvals. `--unattended` never executes Assess; such items are `needs_attention`. Assessment posting and labeling keep a human approval.
+- **Never (rejected).** Auto plans would map issues to Reply or Skip only; the unattended issue machinery would go unused from inbox, and no plan line names the obvious maintainer action for a needs-triage issue.
+- **Full (rejected).** `--unattended` would post a maintainer-voice assessment and apply its recommendation label with nobody reviewing it; an unreviewed need-and-fit verdict posted publicly, with repository state applied, is a bigger risk than an unreviewed reply.
+
 ## Decision
 
 Two flags, three behaviors. Naming follows the established vocabulary (`--unattended` means the same here as in review, triage and issue) instead of `--full-auto`.
@@ -56,7 +62,7 @@ Two flags, three behaviors. Naming follows the established vocabulary (`--unatte
 ## Key Requirements
 
 1. **Report unchanged.** Steps 1 to 4 (collect, assess, present) are identical in all three behaviors. (settled by design)
-2. **`--auto` decides the actions** by mapping each attention item's assessment to the action its next step already names: a review request to Review; unresolved feedback on the user's own PR to Triage; "answer the comment" to Reply; a stale item to Skip with its decision as the reason ("comment before <date> or let it close"), never to an auto-drafted reply; an acceptance request (Inferred) to Reply in `--auto`, where the user approves the text in `reply`, and to `needs_attention` in `--unattended`; and anything uncertain, manual-only or without an applicable action to Skip with the reason in the plan. Whether an issue ever maps to Assess is the open question at the end of this document. Multi-action items (Reply plus Triage) stay possible. Without a local checkout of the target repository, actions are Reply or Skip only. (user, from picking option A; stale and acceptance mapping my call, from the builder check)
+2. **`--auto` decides the actions** by mapping each attention item's assessment to the action its next step already names: a review request to Review; unresolved feedback on the user's own PR to Triage; "answer the comment" to Reply; a stale item to Skip with its decision as the reason ("comment before <date> or let it close"), never to an auto-drafted reply; an acceptance request (Inferred) to Reply in `--auto`, where the user approves the text in `reply`, and to `needs_attention` in `--unattended`; an issue whose triage state is needs-triage or not accepted to Assess in `--auto` only, where the user confirms the plan and `issue` still asks its own approvals; in `--unattended` Assess never runs and such items are `needs_attention`; and anything uncertain, manual-only or without an applicable action to Skip with the reason in the plan. Multi-action items (Reply plus Triage) stay possible. Without a local checkout of the target repository, actions are Reply or Skip only. (user for the mapping base and the Assess trigger; stale and acceptance detail my call, from the builder check)
 3. **Plan format.** No per-item briefings, no notes: one line per item in the recorded-choices format (link, actions, skip reason). The assessment's detail blocks above the plan carry the context. (proposed, not objected)
 4. **One confirmation:** Run these / Change a choice / Cancel, with the plan in the message text and in the option preview (the must-see-text rule). Change a choice re-opens the per-item question only for the items the user names, with full note support from 6e. (user for the confirmation; note handling my call)
 5. **All attention items at once, in `--auto` and `--unattended`.** The top-five batching is gone in these two modes; it existed to cap per-item interaction, which the auto-decision removes. The no-flag tour keeps its batches unchanged. (proposed, not objected; tour scoping my call, from the builder check)
@@ -69,10 +75,3 @@ Two flags, three behaviors. Naming follows the established vocabulary (`--unatte
 12. **Non-interactive `--auto`.** When no person can answer the confirmation, print the plan and stop without handing anything off, pointing at `--unattended` for full automation. (my call)
 13. **Sequencing.** Builds on spec 018 phase 1 (reply, posting modes, the disclosure definition and constitution amendment 1.0.1); 019 itself adds the `Source:` line to the unattended reply and issue paths. Triage hand-offs in `--unattended` unlock when 018 phase 3 lands (requirement 7). Delivered as spec 019. (settled in session; detail my call, from the builder check)
 14. **Out of scope.** The maintainer-queue widening of discovery; recorded in `idea-inbox.md` (`maintainer-queue-inbox-scope`) with the note that it should be part of any potential CI workflow. (user)
-
-## Open Questions
-
-1. **Does an issue ever map to Assess in an auto plan, and may an unattended run post an issue assessment (the need-and-fit reply plus its recommendation label) without per-item approval?**
-   - **Never:** auto plans map issues to Reply or Skip only; `issue` stays interactive-only from inbox. Narrowest, but the existing unattended issue machinery goes unused from inbox.
-   - **`--auto` only (my recommendation):** issues whose triage state is needs-triage or not accepted map to Assess in the `--auto` plan; the user confirms the plan and `issue` still asks its own approvals. `--unattended` never executes Assess; such items are `needs_attention`.
-   - **Full:** `--unattended` also runs `issue N --unattended` for needs-triage issues on repositories where the user has write access, auto-posting the assessment and applying the label. Most automation; posts a maintainer-voice assessment nobody reviewed.
