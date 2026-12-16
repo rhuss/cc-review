@@ -29,6 +29,10 @@ The `review/` directory is a single distributable that contains native manifests
 
 Command shims (SKILL.md files) resolve the core directory at runtime and delegate to `core/commands/review.md` or `core/commands/triage.md`. Shims add no review logic.
 
+## Marker Changes
+
+A change that adds, alters or removes a marker updates `docs/markers.md` in the same change.
+
 ## SKILL.md Contract
 
 Every command shim must:

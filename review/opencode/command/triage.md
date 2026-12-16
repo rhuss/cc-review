@@ -30,6 +30,7 @@ Pass through all arguments from the user's invocation:
 - `--limit <n>`: Maximum number of PRs in a bulk run
 - `--unattended`: Bulk run without prompts, using the fixed policy
 - `--resume [<run-id>]`: Continue an unfinished bulk run
+- `--markers` / `--no-markers`: Posting mode flags for this run (marker or marker-free mode)
 
 A PR may need both review and triage. Review assesses a first or substantial code review; triage continues eligible feedback on an existing review. Reviewer triage verifies exact owned threads and never commits or pushes code. Draft PRs remain eligible for triage even though ordinary bulk review skips drafts.
 

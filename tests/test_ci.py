@@ -83,6 +83,15 @@ class PolicyTests(unittest.TestCase):
         self.ci = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.ci)
         self.config = self.ci.load_config(ROOT / 'review/config/ci.yml')
+        # These suites exercise CI behavior; local runs have their own class below.
+        self._saved_ci = os.environ.get('GITHUB_ACTIONS')
+        os.environ['GITHUB_ACTIONS'] = 'true'
+
+    def tearDown(self):
+        if self._saved_ci is None:
+            os.environ.pop('GITHUB_ACTIONS', None)
+        else:
+            os.environ['GITHUB_ACTIONS'] = self._saved_ci
 
     def request(self, operation='review', **kw):
         return {'number': 7, 'operation': operation, 'source': 'event',
@@ -1037,7 +1046,7 @@ class CLITests(unittest.TestCase):
             gh.write_text(FAKE_GH)
             gh.chmod(0o755)
             env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
-                'CI_TEST_STATE': str(state), 'GITHUB_REPOSITORY': 'acme/widget',
+                'CI_TEST_STATE': str(state), 'GITHUB_REPOSITORY': 'acme/widget', 'GITHUB_ACTIONS': 'true',
                 'GITHUB_RUN_ID': '123', 'GITHUB_STEP_SUMMARY': str(root / 'summary'),
                 'GITHUB_OUTPUT': str(root / 'outputs')}
             request = json.dumps({'number': 7, 'operation': 'assess', 'source': 'event', 'actor': '', 'permission': 'none'})
@@ -1063,6 +1072,188 @@ class CLITests(unittest.TestCase):
             self.assertIn('needs attention', (root / 'summary').read_text())
 
 
+class LocalRunTests(unittest.TestCase):
+    """Local runs (no GITHUB_ACTIONS): reply plus label only, state in the local record (FR-008 to FR-013)."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('cc_ci', SCRIPT)
+        self.ci = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ci)
+        self.config = self.ci.load_config(ROOT / 'review/config/ci.yml')
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.state = self.base / 'state.json'
+        self.state.write_text(json.dumps({'comments': [], 'labels': []}))
+        gh = self.base / 'gh'
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        self.state_home = self.base / 'state-home'
+        self.saved = {key: os.environ.get(key) for key in
+                      ('GITHUB_ACTIONS', 'GITHUB_STEP_SUMMARY', 'XDG_STATE_HOME', 'PATH', 'CI_TEST_STATE',
+                       'CI_TEST_PERMISSION')}
+        os.environ.update(PATH=str(self.base) + os.pathsep + os.environ['PATH'],
+                          CI_TEST_STATE=str(self.state), XDG_STATE_HOME=str(self.state_home))
+        os.environ.pop('GITHUB_ACTIONS', None)
+        os.environ.pop('GITHUB_STEP_SUMMARY', None)
+        os.environ.pop('CI_TEST_PERMISSION', None)
+
+        def restore():
+            for key, value in self.saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.addCleanup(restore)
+
+    def request(self, **kw):
+        return {'number': 7, 'operation': 'assess', 'source': 'dispatch', 'actor': '',
+                'permission': 'none', 'repository': 'acme/widget', **kw}
+
+    def worker(self, mode='marker-free'):
+        return self.ci.Coordinator(self.ci.GitHub(), 'acme/widget', self.config, 'local',
+                                   'https://github.com/acme/widget/actions/runs/local', mode=mode)
+
+    def recorded(self):
+        return self.ci.local_record.open_record('github.com', 'acme/widget', 'github-actions[bot]')
+
+    def stored(self):
+        return json.loads(self.state.read_text())
+
+    def test_local_run_posts_reply_and_label_only(self):
+        worker = self.worker()
+        context = worker.prepare(self.request())
+        self.assertNotIn('terminal', context)
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('completed', result['state'])
+        stored = self.stored()
+        self.assertEqual(['cc-review:pursue'], stored['labels'])
+        self.assertEqual(1, len(stored['comments']))
+        self.assertEqual('Thank you. This need fits.\n', stored['comments'][0]['body'])
+        record = self.recorded()
+        self.assertIsNotNone(record.posted('issue/7', 'issue-comment', 'Thank you. This need fits.\n'))
+        entry = record.assessment(7)
+        self.assertEqual(context['request']['fingerprint'], entry['fingerprint'])
+        self.assertEqual('pursue', entry['recommendation'])
+        self.assertEqual('marker-free', entry['mode'])
+
+    def test_second_prepare_with_same_fingerprint_skips(self):
+        worker = self.worker()
+        context = worker.prepare(self.request())
+        worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertIsNone(self.worker().prepare(self.request()))
+
+    def test_open_attempt_without_match_skips_without_prompting(self):
+        worker = self.worker()
+        context = worker.prepare(self.request())
+        self.recorded().begin('issue/7', 'issue-comment', 'Thank you. This need fits.\n',
+                              command='unattended-issue', run_id='local', mode='marker-free')
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('skipped', result['state'])
+        self.assertIn('an earlier attempt may already have posted', result['reason'])
+        self.assertEqual([], self.stored()['comments'])
+
+    def test_matching_comment_settles_the_attempt_without_a_second_post(self):
+        worker = self.worker()
+        context = worker.prepare(self.request())
+        from datetime import datetime, timezone
+        attempt = self.recorded().begin('issue/7', 'issue-comment', 'Thank you. This need fits.\n',
+                                        command='unattended-issue', run_id='local', mode='marker-free')
+        value = self.stored()
+        value['comments'].append({'id': 42, 'body': 'Thank you. This need fits.\n',
+                                  'user': {'login': 'github-actions[bot]'},
+                                  'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')})
+        self.state.write_text(json.dumps(value))
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(1, len(self.stored()['comments']))
+        post = self.recorded().posted('issue/7', 'issue-comment', 'Thank you. This need fits.\n')
+        self.assertEqual('text-match', post['settled_by'])
+
+    def test_unreadable_record_is_reported_and_the_run_continues(self):
+        path = (self.state_home / 'cc-review/records/github.com/acme/widget/github-actions[bot].json')
+        path.parent.mkdir(parents=True)
+        path.write_text('{broken')
+        worker = self.worker()
+        context = worker.prepare(self.request())
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('completed', result['state'])
+        self.assertIn('unreadable', str(result.get('record_warning')))
+        self.assertEqual(1, len(self.stored()['comments']))
+
+    def test_marker_mode_still_posts_no_status_comment_and_no_result_line(self):
+        worker = self.worker(mode='markers')
+        context = worker.prepare(self.request())
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('completed', result['state'])
+        stored = self.stored()
+        self.assertEqual(1, len(stored['comments']))
+        self.assertNotIn('### cc-review CI', stored['comments'][0]['body'])
+        self.assertNotIn('cc-review:ci-result', stored['comments'][0]['body'])
+        self.assertEqual(['cc-review:pursue'], stored['labels'])
+
+
+class CIHeaderTests(unittest.TestCase):
+    """Under GITHUB_ACTIONS the mode is fixed to markers and the step summary says so (FR-003)."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('cc_ci', SCRIPT)
+        self.ci = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ci)
+
+    def run_prepare_finish(self, root, config_path, mode='marker-free'):
+        env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+               'CI_TEST_STATE': str(root / 'state.json'), 'GITHUB_REPOSITORY': 'acme/widget',
+               'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '123',
+               'GITHUB_STEP_SUMMARY': str(root / 'summary'), 'GITHUB_OUTPUT': str(root / 'outputs')}
+        request = json.dumps({'number': 7, 'operation': 'assess', 'source': 'event', 'actor': '', 'permission': 'none'})
+        cmd = [sys.executable, '-B', str(SCRIPT), 'prepare', '--config', str(config_path),
+               '--request', request, '--work-dir', str(root / 'work'), '--mode', mode]
+        proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        result = root / 'result.json'
+        result.write_text(json.dumps(assess_proposal(body='Thank you. This need fits.')))
+        proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'finish', '--config', str(config_path),
+                               '--work-dir', str(root / 'work'), '--result', str(result), '--mode', mode],
+                              env=env, text=True, capture_output=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        return json.loads((root / 'state.json').read_text()), (root / 'summary').read_text()
+
+    def prepare_run(self, config_value=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'state.json').write_text(json.dumps({'comments': [], 'labels': []}))
+        gh = root / 'gh'
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        if config_value is None:
+            config_path = ROOT / 'review/config/ci.yml'
+        else:
+            config_path = root / 'ci.json'
+            config_path.write_text(json.dumps(config_value))
+        return root, config_path
+
+    def test_the_mode_argument_is_ignored_and_the_summary_states_markers(self):
+        root, config_path = self.prepare_run()
+        stored, summary_text = self.run_prepare_finish(root, config_path)
+        self.assertIn('Posting mode: markers (CI always posts markers).', summary_text)
+        bodies = [c['body'] for c in stored['comments']]
+        assessment = [b for b in bodies if 'cc-review:ci-result:v1 ' in b][0]
+        self.assertIn('<!-- cc-review:assessment -->\n\n<!-- cc-review:ci-result:v1 ', assessment)
+        self.assertNotIn('<!-- cc-review:assessment {', assessment)
+        self.assertEqual(2, len(bodies))
+
+    def test_a_posting_key_in_ci_config_is_noted_as_ignored(self):
+        value = json.loads((ROOT / 'review/config/ci.yml').read_text())
+        value['posting'] = {'mode': 'marker-free'}
+        root, config_path = self.prepare_run(value)
+        stored, summary_text = self.run_prepare_finish(root, config_path)
+        self.assertIn('posting settings are ignored in CI.', summary_text)
+        bodies = [c['body'] for c in stored['comments']]
+        self.assertTrue(any('<!-- cc-review:assessment -->' in b for b in bodies))
+
+
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -1086,6 +1277,10 @@ elif method == 'PATCH' and '/issues/comments/' in endpoint:
     out = {}
 elif method == 'POST' and endpoint.endswith('/labels'):
     state['labels'] = payload['labels']; out = {}
+elif method == 'POST' and endpoint == 'graphql':
+    if 'viewerPermission' not in (payload or {}).get('query', ''):
+        print('Unexpected graphql query: ' + (payload or {}).get('query', ''), file=sys.stderr); sys.exit(1)
+    out = {'data': {'repository': {'viewerPermission': os.environ.get('CI_TEST_PERMISSION', 'WRITE')}}}
 else:
     print('Unexpected test API endpoint: ' + endpoint, file=sys.stderr); sys.exit(1)
 path.write_text(json.dumps(state))

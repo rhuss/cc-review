@@ -31,6 +31,7 @@ import run_state  # noqa: E402
 import assess_issue  # noqa: E402
 import assessment  # noqa: E402
 import ci  # noqa: E402
+import local_record  # noqa: E402  (cc-review's own posts, assessments and attempts)
 
 
 KIND = "issue"
@@ -54,7 +55,7 @@ ISSUE_FIELDS = """__typename
     number title url state createdAt authorAssociation author { login __typename }
     comments(last: 100) {
       totalCount pageInfo { hasPreviousPage }
-      nodes { url body authorAssociation author { login __typename } }
+      nodes { url body authorAssociation author { login __typename } createdAt databaseId }
     }
     timelineItems(itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT], last: 50) {
       totalCount pageInfo { hasPreviousPage }
@@ -154,7 +155,7 @@ def _ignored_pr(pr, ignore):
             and (_login(pr.get("author")) or "").lower() == ignore["user"])
 
 
-def classify(node, repository, ignore=None):
+def classify(node, repository, ignore=None, record=None):
     """Apply the skip rules to one issue node.
 
     Returns {"reason": None or a SKIP_REASONS entry, "pr": number or None,
@@ -166,10 +167,12 @@ def classify(node, repository, ignore=None):
     comments = _connection(node.get("comments"))
     timeline = _connection(node.get("timelineItems"))
     comment_nodes = comments["nodes"] if comments else []
+    if record is not None and record.assessment(node.get("number")) is not None:
+        return {"reason": "already_assessed", "pr": None, "linked_prs": [], "via": "record"}
     # Only a maintainer's or a bot's marker counts: pasting the marker cannot suppress an assessment (FR-005).
     if any(ASSESSMENT_MARKER in (c.get("body") or "") and (is_maintainer(c) or is_bot(c.get("author")))
            for c in comment_nodes if isinstance(c, dict)):
-        return {"reason": "already_assessed", "pr": None, "linked_prs": []}
+        return {"reason": "already_assessed", "pr": None, "linked_prs": [], "via": "marker"}
     for c in comment_nodes:
         if is_maintainer(c) and (_login(c.get("author")) or "").lower() != issue_author:
             return {"reason": "maintainer_replied", "pr": None, "linked_prs": []}
@@ -265,7 +268,7 @@ def search_string(repository, search):
     return query + (" " + search if search else "")
 
 
-def select(repository, limit, scan, search=None):
+def select(repository, limit, scan, search=None, record=None):
     query = search_string(repository, search)
     selected, skipped, seen = [], [], set()
     scanned, cursor = 0, None
@@ -291,7 +294,7 @@ def select(repository, limit, scan, search=None):
         done = False
         for index, node in enumerate(nodes):
             scanned += 1
-            verdict = classify(node, repository)
+            verdict = classify(node, repository, record=record)
             entry = {"number": node["number"], "url": node.get("url"),
                      "title": clean_text(str(node.get("title") or ""))}
             if verdict["reason"]:
@@ -328,6 +331,33 @@ def select(repository, limit, scan, search=None):
             "selected": selected, "skipped": skipped}
 
 
+def open_run_record(state):
+    """The local record for this run's repository and login, or None when it cannot be opened."""
+    user = state.get("user")
+    if not user or not valid_repo(state.get("repository") or ""):
+        return None
+    try:
+        return local_record.open_record("github.com", state["repository"], user)
+    except local_record.RecordError:
+        return None
+
+
+def open_select_record(repository):
+    """The viewer's record for the repository, or None; costs a GitHub call only when records exist."""
+    if not local_record.has_records("github.com", repository):
+        return None
+    try:
+        user = _login(github().call(["api", "user"]))
+    except InboxError:
+        return None
+    if not user:
+        return None
+    try:
+        return local_record.open_record("github.com", repository, user)
+    except local_record.RecordError:
+        return None
+
+
 def cmd_select(args):
     if not valid_repo(args.repo):
         raise UsageError("--repo must be owner/name.")
@@ -335,7 +365,7 @@ def cmd_select(args):
         raise UsageError("--limit must be 1 to 100 and --scan 1 to 1000, not below --limit.")
     if args.search:
         check_search(args.search)
-    selection = select(args.repo, args.limit, args.scan, args.search)
+    selection = select(args.repo, args.limit, args.scan, args.search, record=open_select_record(args.repo))
     selection["options"] = {"search": args.search, "limit": args.limit, "scan": args.scan, "repo": args.repo}
     write_json(args.out, selection)
     return {"scanned": selection["scanned"], "selected": len(selection["selected"]),
@@ -406,7 +436,10 @@ def cmd_start(args):
     order = [c["number"] for c in selection["selected"]]
     items = {str(c["number"]): new_item(c) for c in selection["selected"]}
     extra = {"fixes_available": reason is None, "fixes_unavailable_reason": reason,
-             "default_branch": default, "checkout_root": checkout, "handoff_prs": [], "order": order}
+             "default_branch": default, "checkout_root": checkout, "handoff_prs": [], "order": order,
+             "viewer_permission": permission}
+    options = dict(options)
+    options["posting_mode"] = args.posting_mode
     run_dir = run_state.init(run_state.root(KIND, repository), KIND, repository, user, options, extra, items)
     write_json(os.path.join(run_dir, "selection.json"), selection)
     return {"run_id": os.path.basename(run_dir), "run_dir": run_dir, "selected": len(order),
@@ -555,7 +588,9 @@ def cmd_render_item(args):
         raise BulkError("The reply or assessment must name each open linked pull request with its link: "
                         + ", ".join(missing) + ".")
     body, fixed, _ = assessment.repair(data["body"], a)
-    rendered = assessment.render(body, fixed, labels, run_id=state["run_id"])
+    marker = (_posting_mode(state) == 'markers'
+              and (state.get("extra") or {}).get("viewer_permission") in ("TRIAGE", "WRITE", "MAINTAIN", "ADMIN"))
+    rendered = assessment.render(body, fixed, labels, _posting_mode(state), assessment_marker=marker)
     path = os.path.join(directory, "rendered.md")
     write_text(path, rendered)
     recommendation = a["recommendation"]
@@ -776,23 +811,57 @@ def recheck(state, key):
     return node
 
 
-def recheck_verdict(state, key, node):
-    """("posted", url) when this run's comment exists, ("withheld", reason), or (None, None) to post."""
-    marker = assessment.RUN_MARKER.format(state["run_id"])
-    user = str(state.get("user") or "").lower()
-    for comment in (_connection(node.get("comments")) or {}).get("nodes", []):
-        if (isinstance(comment, dict) and marker in (comment.get("body") or "")
-                and (_login(comment.get("author")) or "").lower() == user):
-            return "posted", comment.get("url")
+def _settle_comments(node):
+    """Recheck comments in the shape local_record.settle matches against."""
+    comments = (_connection(node.get("comments")) or {}).get("nodes", [])
+    return [{"id": (c.get("databaseId") if isinstance(c, dict) else None),
+             "url": (c.get("url") if isinstance(c, dict) else None),
+             "author": (_login(c.get("author")) if isinstance(c, dict) else None),
+             "createdAt": (c.get("createdAt") if isinstance(c, dict) else None),
+             "body": (c.get("body") if isinstance(c, dict) else None)}
+            for c in comments]
+
+
+def _posting_mode(state):
+    return str((state.get("options") or {}).get("posting_mode") or "markers")
+
+
+def recheck_verdict(state, key, node, record=None, body=None, attempt_action=None):
+    """("posted", info), ("withheld", reason), ("unsettled", info) or (None, None) to post.
+
+    The local record settles the question first: a recorded post of this body, or an open
+    attempt that a matching own comment confirms, counts as posted; an attempt that nothing
+    confirms is unsettled and the caller asks the maintainer (FR-010).
+    """
+    if record is not None and body is not None:
+        found = record.posted("issue/" + key, "issue-comment", body)
+        if found is not None:
+            return "posted", {"url": found.get("url"), "comment_id": found.get("post_id")}
+        attempts = sorted(record.open_attempts("issue/" + key, "issue-comment"),
+                          key=lambda attempt: str(attempt.get("started_at") or ""), reverse=True)
+        if attempts:
+            attempt = attempts[0]
+            settled = record.settle(attempt, _settle_comments(node))
+            if settled is not None:
+                return "posted", {"url": settled.get("url"), "comment_id": settled.get("post_id")}
+            if attempt_action == "posted":
+                confirmed = record.settle_by_user(attempt)
+                return "posted", {"url": confirmed.get("url"), "comment_id": confirmed.get("post_id")}
+            if attempt_action == "retry":
+                record.retry(attempt)
+                return None, None
+            return "unsettled", {"started_at": attempt.get("started_at")}
     if node.get("state") != "OPEN":
         return "withheld", "The issue was closed after selection."
-    verdict = classify(node, state["repository"], ignore=own_pr(state, key))
+    verdict = classify(node, state["repository"], ignore=own_pr(state, key), record=record)
     if verdict["reason"]:
         return "withheld", "The issue no longer qualifies: " + SKIP_DETAILS[verdict["reason"]](verdict) + "."
     return None, None
 
 
-SKIP_DETAILS = {"already_assessed": lambda v: "it now has a cc-review assessment from another run",
+SKIP_DETAILS = {"already_assessed": lambda v: ("it was assessed on this machine (found in the local record)"
+                                                if v.get("via") == "record"
+                                                else "it now has a cc-review assessment from another run"),
                 "maintainer_replied": lambda v: "a maintainer replied after selection",
                 "maintainer_pr": lambda v: "a maintainer PR now references it (#" + str(v["pr"]) + ")",
                 "history_too_long": lambda v: "its history is now too long to verify"}
@@ -807,15 +876,15 @@ def own_pr(state, key):
             "user": str(state.get("user") or "").lower()}
 
 
-def without_own_comment(state, node):
+def without_own_comment(state, key, node):
     """The node without this run's own posted comment, which never counts against the issue."""
-    marker = assessment.RUN_MARKER.format(state["run_id"])
-    user = str(state.get("user") or "").lower()
+    item = (state.get("items") or {}).get(key) or {}
+    comment_id = str(((item.get("post") or {}).get("comment_id")) or "")
     comments = _connection(node.get("comments"))
-    if comments is None:
+    if comments is None or not comment_id:
         return node
-    kept = [c for c in comments["nodes"] if not (isinstance(c, dict) and marker in (c.get("body") or "")
-                                                 and (_login(c.get("author")) or "").lower() == user)]
+    kept = [c for c in comments["nodes"]
+            if not (isinstance(c, dict) and str(c.get("databaseId") or "") == comment_id)]
     return dict(node, comments=dict(comments, nodes=kept))
 
 
@@ -833,6 +902,24 @@ def post_label(state, key, label, directory):
     if code:
         return "failed", "Adding the label failed: " + gh_failure(err, "GitHub request failed.")
     return "applied", None
+
+
+def _record_assessment(record, state, key, directory, item, url):
+    """Mirror the posted assessment into the local record (assessments.<number>)."""
+    if record is None:
+        return
+    try:
+        data = json.loads(Path(os.path.join(directory, "assessment.json")).read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or not isinstance(data.get("assessment"), dict):
+        return
+    try:
+        record.put_assessment(int(key), data["assessment"], label=item.get("label"), fingerprint=None,
+                              comment_url=url, command="issue-bulk", run_id=state["run_id"],
+                              mode=_posting_mode(state))
+    except local_record.RecordError:
+        pass
 
 
 def cmd_post(args):
@@ -864,13 +951,24 @@ def cmd_post(args):
             raise BulkError("rendered.md of #" + key + " is not the text that was approved; render, show and "
                             "decide again before posting.")
     fields = {}
+    record_warning = None
     if post.get("comment") in OPEN_POST:
+        record = open_run_record(state)
+        record_warning = record.warning if record is not None else None
+        approved_text = approved.decode("utf-8") if approved is not None else None
         try:
-            outcome, detail = recheck_verdict(state, key, recheck(state, key))
+            outcome, detail = recheck_verdict(state, key, recheck(state, key), record=record,
+                                              body=approved_text, attempt_action=args.earlier_attempt)
         except (BulkError, InboxError) as exc:
             outcome, detail = "failed", "Re-check before posting failed: " + str(exc)
         if outcome == "posted":
-            post.update(comment="posted", comment_url=detail, reason=None)
+            post.update(comment="posted", comment_url=detail["url"],
+                        comment_id=detail["comment_id"], reason=None)
+            _record_assessment(record, state, key, directory, item, detail["url"])
+        elif outcome == "unsettled":
+            # An earlier attempt may already have posted; nothing is sent and the phase stays.
+            return {"number": int(key), "comment": "unsettled", "label": post.get("label"), "reason": None,
+                    "comment_url": None, "started_at": detail["started_at"]}
         elif outcome in ("withheld", "failed"):
             post.update(comment=outcome, reason=detail)
             if outcome == "withheld":
@@ -881,30 +979,46 @@ def cmd_post(args):
                     # A pushed branch keeps its pending PR: the draft PR is the maintainer's checkpoint.
                     fields["fix"] = dict(current, abandoned="Reply withheld: " + detail, pr_url=None, pending=None)
         else:
+            # The attempt is written before the POST; retry refreshed an open one already.
+            if record is not None and approved_text is not None:
+                if not record.open_attempts("issue/" + key, "issue-comment"):
+                    record.begin("issue/" + key, "issue-comment", approved_text,
+                                 command="issue-bulk", run_id=state["run_id"], mode=_posting_mode(state))
             request = os.path.join(directory, "comment-request.json")
             write_json(request, {"body": approved.decode("utf-8")})
             code, out, err = gh_run(["api", "--hostname", "github.com",
                                      "repos/" + state["repository"] + "/issues/" + key + "/comments",
                                      "--method", "POST", "--input", request])
             url = None
+            comment_id = None
             if not code:
                 try:
-                    url = json.loads(out).get("html_url")
+                    parsed = json.loads(out)
+                    url = parsed.get("html_url")
+                    comment_id = str(parsed["id"]) if parsed.get("id") is not None else None
                 except (ValueError, AttributeError):
                     url = None
             if code:
                 post.update(comment="failed", reason="Posting the comment failed: "
                             + gh_failure(err, "GitHub request failed."))
             else:
-                post.update(comment="posted", comment_url=url, reason=None)
+                post.update(comment="posted", comment_url=url, comment_id=comment_id, reason=None)
+                if record is not None and approved_text is not None:
+                    opens = record.open_attempts("issue/" + key, "issue-comment")
+                    if opens:
+                        record.finish(opens[0], post_id=comment_id, url=url)
+                    _record_assessment(record, state, key, directory, item, url)
     if post.get("comment") == "posted" and post.get("label") in OPEN_POST:
         post["label"], post["reason"] = post_label(state, key, item["label"], directory)
     fields["post"] = post
     merged = dict(item, **fields)
     fields["phase"] = settled_phase(merged) if post_final(post) else "decided"
     run_state.set_item(run_dir, key, **fields)
-    return {"number": int(key), "comment": post["comment"], "label": post["label"], "reason": post.get("reason"),
-            "comment_url": post.get("comment_url")}
+    result = {"number": int(key), "comment": post["comment"], "label": post["label"], "reason": post.get("reason"),
+              "comment_url": post.get("comment_url"), "comment_id": post.get("comment_id")}
+    if record_warning:
+        result["record_warning"] = record_warning
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1302,7 @@ def fail_step(run_dir, key, step, exc):
 
 def fix_recheck(state, key):
     """Why a new fix must not start (closed, no longer qualifying, or a contributor PR appeared), or None."""
-    node = without_own_comment(state, recheck(state, key))
+    node = without_own_comment(state, key, recheck(state, key))
     if node.get("state") != "OPEN":
         return "The issue was closed after selection; the fix was not started."
     verdict = classify(node, state["repository"], ignore=own_pr(state, key))
@@ -1896,13 +2010,15 @@ TARGET = re.compile(r"[0-9]+|https?://\S+")
 def parse_raw(raw):
     """Tokenize the user's issue arguments without any service call."""
     found = {"bulk": False, "resume": False, "resume_id": None, "unattended": False,
-             "targets": [], "values": {}}
+             "markers": False, "no_markers": False, "targets": [], "values": {}}
     index = 0
     while index < len(raw):
         token = raw[index]
         name, eq, inline = token.partition("=") if token.startswith("--") else (token, "", "")
         if name in ("--bulk", "--unattended") and not eq:
             found[name[2:]] = True
+        elif name in ("--markers", "--no-markers") and not eq:
+            found[name[2:].replace("-", "_")] = True
         elif name == "--resume":
             found["resume"] = True
             if eq:
@@ -1926,7 +2042,7 @@ def parse_raw(raw):
             found["values"][name] = value
         elif token.startswith("-"):
             raise UsageError("unknown option " + token + " for issue --bulk; allowed: --bulk, --resume [<run-id>], "
-                             "--search Q, --limit N, --scan S, --repo owner/name.")
+                             "--search Q, --limit N, --scan S, --repo owner/name, --markers, --no-markers.")
         else:
             found["targets"].append(token)
         index += 1
@@ -1943,6 +2059,8 @@ def validate(raw):
     """Apply the FR-002 table to the raw arguments; return the normalized options."""
     found = parse_raw(raw)
     values = found["values"]
+    if found["markers"] and found["no_markers"]:
+        raise UsageError("use either --markers or --no-markers, not both.")
     if not found["bulk"] and not found["resume"]:
         for flag in ("--search", "--limit", "--scan"):
             if flag in values:
@@ -1954,6 +2072,9 @@ def validate(raw):
     if found["unattended"]:
         raise UsageError("bulk issue assessment is interactive only; --unattended works with a single issue.")
     if found["resume"]:
+        for flag in ("--markers", "--no-markers"):
+            if found[flag[2:].replace("-", "_")]:
+                raise UsageError("a resumed run keeps its recorded posting mode; remove " + flag + ".")
         for flag in VALUE_FLAGS:
             if flag in values:
                 raise UsageError("a resumed run keeps its recorded options; remove " + flag + ".")
@@ -1978,7 +2099,9 @@ def validate(raw):
         if not search:
             raise UsageError("--search needs a query, for example 'label:bug crash'.")
         check_search(search)
-    return {"mode": "new", "search": search, "limit": limit, "scan": scan, "repo": repo, "resume_id": None}
+    posting_flag = "markers" if found["markers"] else ("marker-free" if found["no_markers"] else None)
+    return {"mode": "new", "search": search, "limit": limit, "scan": scan, "repo": repo,
+            "resume_id": None, "posting_flag": posting_flag}
 
 
 # ---------------------------------------------------------------------------
@@ -1999,6 +2122,8 @@ def build_parser():
     p.add_argument("--repo")
     p = sub.add_parser("start", help="create the run from a non-empty selection")
     p.add_argument("--selection", required=True)
+    p.add_argument("--posting-mode", required=True, choices=("marker-free", "markers"),
+                   help="the mode posting_mode.py resolved for this run; a resumed run reuses it")
     for name, text in (("collect", "collect one selected issue into items/<n>/snapshot.json"),
                        ("render-item", "validate assessment.json and render items/<n>/rendered.md"),
                        ("item", "print one item's decision fields"),
@@ -2028,6 +2153,8 @@ def build_parser():
     p.add_argument("run")
     p.add_argument("number")
     p.add_argument("--session")
+    p.add_argument("--earlier-attempt", choices=("posted", "retry"),
+                   help="the maintainer's answer to the unsettled-attempt question (FR-010)")
     for name, text in (("fix-prepare", "create the fix worktree and branch from the default branch tip"),
                        ("fix-measure", "check containment and measure the fix against the small bound"),
                        ("fix-publish", "commit without hooks, push, and open the draft pull request"),

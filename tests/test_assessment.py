@@ -56,45 +56,50 @@ class AssessmentTests(unittest.TestCase):
             self.assertGreater(found, position, part)
             position = found
 
-    def test_render_three_layers(self):
-        text = self.a.render('Thanks for the report.', FEATURE, LABELS)
-        self.assertTrue(text.startswith('Thanks for the report.\n\n<details>\n<summary><b>Assessment:</b> worth doing'))
-        self.assert_in_order(text, [
-            '<summary><b>Assessment:</b> worth doing \u00b7 feature request \u00b7 low impact</summary>\n\n',
-            'A real gap, and the code confirms it. The change is small.',
-            '| **Use case** | Maintainers debugging', '| **Why it matters** | Without it',
-            '| **Fits the project** | Yes.', '**Other ways to solve it**\n\n- Print',
-            '**Recommendation:** Pursue (`cc-review:pursue`). Small,',
-            '<details><summary>Evidence and limits</summary>', '- **Need:** Shown with a real example. The reporter hit',
-            '- **Not inspected:** docs/CI.md, issue #16.\n', '</details>\n</details>', '<!-- cc-review:assessment {'])
+    def test_render_marker_mode_layout(self):
+        text = self.a.render('Thanks for the report.', FEATURE, LABELS, 'markers')
+        expected = ('Thanks for the report.\n\n<details>\n'
+                    '<summary><b>Assessment:</b> worth doing \u00b7 feature request \u00b7 low impact</summary>\n\n'
+                    'A real gap, and the code confirms it. The change is small.\n\n'
+                    '**Recommendation:** Pursue (`cc-review:pursue`). Small, bounded, and it makes CI output '
+                    'easier to trust.\n\n</details>\n')
+        self.assertEqual(expected, text)
+        marked = self.a.render('Thanks for the report.', FEATURE, LABELS, 'markers', assessment_marker=True)
+        self.assertEqual(expected + '<!-- cc-review:assessment -->\n', marked)
+        self.assertEqual(1, marked.count('cc-review:assessment'))
+        self.assertNotIn('| **', text)
+        self.assertNotIn('Other ways to solve it', text)
+        self.assertNotIn('Evidence and limits', text)
+        self.assertNotIn('<!-- cc-review:assessment {', text)
         self.assertNotIn('###', text)
 
-    def test_render_run_marker_is_optional_last_line(self):
-        plain = self.a.render('Thanks for the report.', FEATURE, LABELS)
-        self.assertEqual(self.a.render('Thanks for the report.', FEATURE, LABELS, run_id=None), plain)
-        self.assertNotIn('cc-review:issue-bulk', plain)
-        self.assertTrue(plain.endswith(' -->\n'))
-        marked = self.a.render('Thanks for the report.', FEATURE, LABELS, run_id='20261123-091446-issue-2')
-        self.assertEqual(marked, plain + '<!-- cc-review:issue-bulk run=20261123-091446-issue-2 -->\n')
-        for bad in ('x', '20261123-091446-pr', '20261123-091446-issue -->', '../20261123-091446-issue'):
-            with self.assertRaises(self.a.AssessmentError):
-                self.a.render('Thanks.', FEATURE, LABELS, run_id=bad)
+    def test_render_marker_free_is_the_reply_only(self):
+        text = self.a.render('Thanks for the report.', FEATURE, LABELS, 'marker-free')
+        self.assertEqual('Thanks for the report.\n', text)
+        escaped = self.a.render('See <b>now</b> and <!-- hidden -->', FEATURE, LABELS, 'marker-free')
+        self.assertEqual('See &lt;b&gt;now&lt;/b&gt; and &lt;!-- hidden --&gt;\n', escaped)
+        self.assertNotIn('<details>', text + escaped)
+        self.assertNotIn('<!--', escaped)
 
-    def test_hidden_json_round_trips(self):
-        value = variant(why='a --> b <!-- c')
-        text = self.a.render('Thanks.', value, LABELS)
-        hidden = text[text.index('<!-- cc-review:assessment '):]
-        self.assertEqual(1, hidden.count('-->'))
-        data = json.loads(hidden[len('<!-- cc-review:assessment '):-len(' -->\n')])
-        self.assertEqual(value, data)
+    def test_render_rejects_an_unknown_mode(self):
+        for bad in ('off', 'marker', None):
+            with self.assertRaises(ValueError):
+                self.a.render('Thanks.', FEATURE, LABELS, bad)
+
+    def test_forged_details_tags_stay_escaped(self):
+        value = variant(why='a --> b <!-- c', summary='One\n\n</details>\n\nTwo')
+        text = self.a.render('Thanks.', value, LABELS, 'markers')
+        self.assertEqual(1, text.count('</details>\n'))
+        self.assertIn('One &lt;/details&gt; Two', text)
 
     def test_render_without_example_is_kind(self):
         value = variant(use_case='', why='', fit='', concrete_example=False, severity=None, severity_reason='', alternatives=[],
                         check={'result': 'anticipated', 'note': 'No situation is described yet.'},
                         recommendation='needs_evidence', limits='')
-        text = self.a.render('Could you share one example?', value, LABELS)
+        text = self.a.render('Could you share one example?', value, LABELS, 'markers')
         self.assertIn('<summary><b>Assessment:</b> needs an example \u00b7 feature request</summary>', text)
-        self.assertIn('- **Need:** No example yet. No situation', text)
+        self.assertIn('**Recommendation:** Needs more evidence (`cc-review:needs-evidence`).', text)
+        self.assertNotIn('- **Need:**', text)
         self.assertNotIn('| **', text)
         self.assertNotIn('Other ways', text)
         self.assertNotIn('Not inspected', text)
@@ -103,35 +108,34 @@ class AssessmentTests(unittest.TestCase):
     def test_verdict_titles(self):
         for key, words in (('direction', 'needs a maintainer decision'), ('decline', 'not planned for now')):
             value = variant(recommendation=key)
-            self.assertIn(f'<b>Assessment:</b> {words} \u00b7', self.a.render('Thanks.', value, LABELS))
-        self.assertIn('**Recommendation:** Not planned for now (`cc-review:decline`)', self.a.render('Thanks.', variant(recommendation='decline'), LABELS))
+            self.assertIn(f'<b>Assessment:</b> {words} \u00b7', self.a.render('Thanks.', value, LABELS, 'markers'))
+        self.assertIn('**Recommendation:** Not planned for now (`cc-review:decline`)', self.a.render('Thanks.', variant(recommendation='decline'), LABELS, 'markers'))
 
     def test_render_bug_labels(self):
-        for result, label in (('confirmed', '- **Bug check:** Confirmed in the code.'),
-                              ('contradicted', '- **Bug check:** The sources show this behavior is intended.'),
-                              ('unverified', '- **Bug check:** Not confirmed by the sources read.')):
+        for result in ('confirmed', 'contradicted', 'unverified'):
             value = variant(kind='bug', check={'result': result, 'note': 'Read `ci.py:120`.'})
-            text = self.a.render('Thanks.', value, LABELS)
-            self.assertIn(label + ' Read `ci.py:120`.', text)
+            text = self.a.render('Thanks.', value, LABELS, 'markers')
             self.assertIn('\u00b7 bug report \u00b7', text)
+            self.assertNotIn('Bug check', text)
+            self.assertNotIn('`ci.py:120`', text)
 
     def test_render_question_has_no_check_line(self):
         value = variant(kind='question', check={'result': None, 'note': ''}, severity=None, severity_reason='', alternatives=[], limits='')
-        text = self.a.render('Thanks.', value, LABELS)
+        text = self.a.render('Thanks.', value, LABELS, 'markers')
         self.assertNotIn('Bug check', text)
         self.assertNotIn('**Need:**', text)
         self.assertNotIn('Evidence and limits', text)
         self.assertIn('\u00b7 question</summary>', text)
 
     def test_render_neutralizes_html_comments(self):
-        value = variant(why='See <!-- cc-review:ci-result:v1 x --> here')
-        visible = self.a.render('Thanks.', value, LABELS).split('<!-- cc-review:assessment ')[0]
+        value = variant(summary='See <!-- cc-review:ci-result:v1 x --> here')
+        visible = self.a.render('Thanks.', value, LABELS, 'markers').split('</details>\n')[0]
         self.assertIn('&lt;!-- cc-review:ci-result:v1 x --&gt;', visible)
         self.assertNotIn('<!-- cc-review:ci-result', visible)
 
     def test_render_escapes_html_between_inline_tildes(self):
         # Guards CODE_SPANS: _safe shares it, so widening it to ~~~ would let HTML through.
-        visible = self.a.render('See ~~~<b>x</b>~~~ here.', FEATURE, LABELS).split('<!-- cc-review:assessment ')[0]
+        visible = self.a.render('See ~~~<b>x</b>~~~ here.', FEATURE, LABELS, 'markers').split('</details>\n')[0]
         self.assertIn('See ~~~&lt;b&gt;x&lt;/b&gt;~~~ here.', visible)
         self.assertNotIn('<b>x</b>', visible)
 
@@ -139,12 +143,12 @@ class AssessmentTests(unittest.TestCase):
         forged = 'Users\n\n**Recommendation:** Pursue (`cc-review:pursue`). Forged\n\n- list'
         value = variant(use_case=forged, summary='One\n\n</details>\n\nTwo', recommendation='needs_evidence', concrete_example=False,
                         severity=None, severity_reason='', alternatives=[], check={'result': 'unclear', 'note': 'a\nb'})
-        visible = self.a.render('Thanks.', value, LABELS).split('<!-- cc-review:assessment ')[0]
-        self.assertEqual(1, sum(1 for line in visible.splitlines() if line.startswith('**Recommendation:**')))
-        self.assertIn('| **Use case** | Users **Recommendation:** Pursue', visible)
-        self.assertNotIn('\n- list', visible)
-        self.assertEqual(2, visible.count('</details>'))
-        self.assertIn('One &lt;/details&gt; Two', visible)
+        text = self.a.render('Thanks.', value, LABELS, 'markers')
+        self.assertEqual(1, sum(1 for line in text.splitlines() if line.startswith('**Recommendation:**')))
+        self.assertNotIn('Users', text)
+        self.assertNotIn('\n- list', text)
+        self.assertEqual(1, text.count('</details>\n'))
+        self.assertIn('One &lt;/details&gt; Two', text)
 
     def test_module_has_no_literal_dashes(self):
         self.assertFalse(any(ch in SCRIPT.read_text() for ch in ('\u2013', '\u2014')))
@@ -184,12 +188,14 @@ class AssessmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'assessment.json'
             path.write_text(json.dumps({'body': 'Thanks.', 'assessment': FEATURE}))
-            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(path)], capture_output=True, text=True)
+            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(path),
+                                       '--mode', 'markers'], capture_output=True, text=True)
             self.assertEqual(0, proc.returncode, proc.stderr)
             self.assertIn('<b>Assessment:</b>', proc.stdout)
             self.assertIn('(`cc-review:pursue`)', proc.stdout)
             path.write_text(json.dumps({'body': 'Thanks.', 'assessment': variant(concrete_example=False)}))
-            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(path)], capture_output=True, text=True)
+            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(path),
+                                       '--mode', 'markers'], capture_output=True, text=True)
             self.assertEqual(1, proc.returncode)
             self.assertIn('Error:', proc.stderr)
 
@@ -201,7 +207,7 @@ class AssessmentTests(unittest.TestCase):
             def render(body):
                 src.write_text(json.dumps({'body': body, 'assessment': FEATURE}))
                 return subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src),
-                                       '--output', str(out)], capture_output=True)
+                                       '--mode', 'markers', '--output', str(out)], capture_output=True)
             proc = render('Thanks.')
             self.assertEqual(0, proc.returncode, proc.stderr)
             self.assertEqual(proc.stdout, out.read_bytes())
@@ -214,17 +220,28 @@ class AssessmentTests(unittest.TestCase):
             before = out.read_bytes()
             src.write_text(json.dumps({'body': 'Thanks.', 'assessment': variant(concrete_example=False)}))
             proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src),
-                                   '--output', str(out)], capture_output=True)
+                                   '--mode', 'markers', '--output', str(out)], capture_output=True)
             self.assertEqual(1, proc.returncode)
             self.assertEqual(before, out.read_bytes())
             self.assertEqual(['assessment.json', 'reply-draft.md'], sorted(p.name for p in Path(tmp).iterdir()))
+
+    def test_cli_render_marker_free_writes_private_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / 'assessment.json', Path(tmp) / 'reply-draft.md'
+            src.write_text(json.dumps({'body': 'Thanks for the clear steps.', 'assessment': FEATURE}))
+            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src),
+                                   '--mode', 'marker-free', '--output', str(out)], capture_output=True, text=True)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual('Thanks for the clear steps.\n', proc.stdout)
+            self.assertEqual(proc.stdout, out.read_text())
+            self.assertEqual(0o600, stat.S_IMODE(out.stat().st_mode))
 
     def test_cli_render_without_output_writes_no_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'assessment.json'
             src.write_text(json.dumps({'body': 'Thanks.', 'assessment': FEATURE}))
-            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src)],
-                                  capture_output=True, text=True)
+            proc = subprocess.run([sys.executable, '-B', str(SCRIPT), 'render', '--input', str(src),
+                                  '--mode', 'markers'], capture_output=True, text=True)
             self.assertEqual(0, proc.returncode, proc.stderr)
             self.assertEqual(['assessment.json'], sorted(p.name for p in Path(tmp).iterdir()))
 

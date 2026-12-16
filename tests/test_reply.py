@@ -1,7 +1,9 @@
 """Behavior tests for the reply script; only GitHub I/O is replaced by a fake gh."""
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -166,6 +168,16 @@ class ReplyTestCase(unittest.TestCase):
         self.tmpdir = self.base / "tmp"
         self.tmpdir.mkdir()
         self.fixture = load_fixture()
+        # The local record never touches the real user state during tests.
+        self.saved_record_env = os.environ.get("CC_REVIEW_RECORD_FILE")
+        os.environ["CC_REVIEW_RECORD_FILE"] = str(self.base / "record.json")
+
+        def restore_record_env():
+            if self.saved_record_env is None:
+                os.environ.pop("CC_REVIEW_RECORD_FILE", None)
+            else:
+                os.environ["CC_REVIEW_RECORD_FILE"] = self.saved_record_env
+        self.addCleanup(restore_record_env)
 
     def run_cli(self, *args, fixture=None):
         self.fixture_path.write_text(json.dumps(self.fixture if fixture is None else fixture))
@@ -218,6 +230,26 @@ class ReplyTestCase(unittest.TestCase):
         path = Path(run_dir) / name
         path.write_text(text)
         return path
+
+    def prepared(self, target="issue#210", body="Thanks, fixed in the next release.\n"):
+        args = (target,) if "://" in target else (target, "--repo", "acme/widget")
+        run_dir = self.collect(*args)[2]
+        return run_dir, self.write_body(run_dir, body)
+
+    def post(self, run_dir, body_file, *extra, code=0):
+        summary, _ = self.run_json("post", "--run-dir", str(run_dir), "--body-file", str(body_file), *extra, code=code)
+        return summary
+
+    def mutations(self):
+        return [c for c in self.graphql_calls() if c["operation"] in ("ReplyComment", "ReplyDiscussion")]
+
+    def age_attempt(self, run_dir):
+        """Move the attempt record past the settle time, as if the user retried a while later."""
+        path = Path(run_dir) / "attempt.json"
+        if path.exists():
+            record = json.loads(path.read_text())
+            record["started_at"] = record["started_at"] - reply.SETTLE_SECONDS - 1
+            path.write_text(json.dumps(record))
 
 
 EM, EN = "\u2014", "\u2013"
@@ -293,6 +325,29 @@ class TargetParsing(unittest.TestCase):
                      "https://user@github.com/acme/widget/issues/1", "https://-b/acme/widget/issues/1",
                      "https://git_hub.com/acme/widget/issues/1"):
             self.assert_refused(text, "plain https item URL")
+
+
+class PostingFlags(unittest.TestCase):
+    """--markers/--no-markers are accepted and ignored; the command resolves the mode."""
+
+    def parse(self, *args):
+        return reply.parse_args(["collect", "issue#5", *args])
+
+    def test_flags_are_accepted_and_ignored(self):
+        self.assertTrue(self.parse("--markers").markers)
+        self.assertFalse(self.parse("--markers").no_markers)
+        self.assertTrue(self.parse("--no-markers").no_markers)
+        plain = self.parse()
+        self.assertFalse(plain.markers)
+        self.assertFalse(plain.no_markers)
+
+    def test_both_flags_together_are_rejected(self):
+        held = io.StringIO()
+        with contextlib.redirect_stderr(held):
+            with self.assertRaises(SystemExit) as raised:
+                self.parse("--markers", "--no-markers")
+        self.assertEqual(2, raised.exception.code)
+        self.assertIn("use either --markers or --no-markers, not both.", held.getvalue())
 
 
 class BodyPreparation(unittest.TestCase):
@@ -877,26 +932,6 @@ class ChangeDetection(ReplyTestCase):
 
 
 class Posting(ReplyTestCase):
-    def prepared(self, target="issue#210", body="Thanks, fixed in the next release.\n"):
-        args = (target,) if "://" in target else (target, "--repo", "acme/widget")
-        run_dir = self.collect(*args)[2]
-        return run_dir, self.write_body(run_dir, body)
-
-    def post(self, run_dir, body_file, *extra, code=0):
-        summary, _ = self.run_json("post", "--run-dir", str(run_dir), "--body-file", str(body_file), *extra, code=code)
-        return summary
-
-    def mutations(self):
-        return [c for c in self.graphql_calls() if c["operation"] in ("ReplyComment", "ReplyDiscussion")]
-
-    def age_attempt(self, run_dir):
-        """Move the attempt record past the settle time, as if the user retried a while later."""
-        path = Path(run_dir) / "attempt.json"
-        if path.exists():
-            record = json.loads(path.read_text())
-            record["started_at"] = record["started_at"] - reply.SETTLE_SECONDS - 1
-            path.write_text(json.dumps(record))
-
     def test_a_retry_right_after_an_attempt_waits_for_github(self):
         # FR-016, SC-008: GitHub may still be creating the comment, so nothing is searched or sent yet.
         run_dir, body = self.prepared()
@@ -1219,9 +1254,10 @@ class Posting(ReplyTestCase):
                                       "assessment": FEATURE}))
         rendered = self.base / "reply-draft.md"
         subprocess.run([sys.executable, "-B", str(ROOT / "review/core/scripts/assessment.py"), "render", "--input",
-                        str(source), "--output", str(rendered)], check=True, capture_output=True)
+                        str(source), "--mode", "markers", "--assessment-marker", "yes",
+                        "--output", str(rendered)], check=True, capture_output=True)
         text = rendered.read_text()
-        self.assertIn("<!-- cc-review:assessment ", text)
+        self.assertTrue(text.rstrip().endswith("<!-- cc-review:assessment -->"))
         run_dir = self.collect(ISSUE_URL, "--draft-file", str(rendered), "--since", "2026-11-28T09:00:00Z")[2]
         summary = self.post(run_dir, run_dir / "draft.md")
         self.assertEqual((0, False), (summary["dashes_replaced"], summary["whitespace_normalized"]))
@@ -1333,6 +1369,123 @@ class SinceHandoff(ReplyTestCase):
             self.assertEqual(2, result.returncode, value)
             self.assertEqual([], self.calls())
 
+class RecordPosting(ReplyTestCase):
+    """The local record carries cross-run duplicate protection (FR-008, FR-010, SC-003)."""
+
+    def setUp(self):
+        super().setUp()
+        self.record_file = self.base / "record.json"
+
+    def record(self):
+        return reply.local_record.open_record("github.com", "acme/widget", "maint")
+
+    def begun(self, run_id="gone-run"):
+        record = self.record()
+        return record, record.begin("issue/210", "issue-comment",
+                                    "Thanks, fixed in the next release.\n",
+                                    command="reply", run_id=run_id, mode="marker-free")
+
+    def test_the_attempt_is_written_before_the_mutation(self):
+        run_dir, body = self.prepared()
+        self.fixture["errors"] = {"ReplyComment": "network"}
+        self.post(run_dir, body, code=1)
+        opens = self.record().open_attempts("issue/210", "issue-comment")
+        self.assertEqual(1, len(opens))
+        self.assertEqual(hashlib.sha256(b"Thanks, fixed in the next release.").hexdigest(),
+                         opens[0]["body_sha256"])
+        self.assertEqual("reply", opens[0]["command"])
+
+    def test_a_successful_post_is_recorded(self):
+        run_dir, body = self.prepared()
+        summary = self.post(run_dir, body)
+        record = self.record()
+        self.assertEqual([], record.open_attempts("issue/210", "issue-comment"))
+        post = record.posted("issue/210", "issue-comment", "Thanks, fixed in the next release.\n")
+        self.assertEqual(("response", ISSUE_URL + "#issuecomment-999"), (post["settled_by"], post["url"]))
+
+    def test_the_surface_follows_the_target_type(self):
+        run_dir, body = self.prepared("pr#109")
+        self.post(run_dir, body)
+        self.assertIsNotNone(self.record().posted("pr/109", "pr-comment",
+                                                  "Thanks, fixed in the next release.\n"))
+
+    def test_collect_copies_the_assessment_and_post_records_it(self):
+        source = self.base / "assessment.json"
+        source.write_text(json.dumps({"body": "Thanks.", "assessment": {"recommendation": "pursue"}}))
+        _, _, run_dir = self.collect("issue#210", "--repo", "acme/widget",
+                                     "--assessment-file", str(source))
+        copied = Path(run_dir) / "assessment.json"
+        self.assertEqual(source.read_bytes(), copied.read_bytes())
+        self.assertEqual(0o600, stat.S_IMODE(copied.stat().st_mode))
+        body = self.write_body(run_dir, "Thanks, fixed in the next release.\n")
+        self.post(run_dir, body)
+        entry = self.record().assessment(210)
+        self.assertEqual(ISSUE_URL + "#issuecomment-999", entry["comment_url"])
+        self.assertEqual({"recommendation": "pursue"}, entry["assessment"])
+        self.assertEqual("reply", entry["command"])
+
+    def test_a_recorded_post_returns_already_posted_without_a_mutation(self):
+        record, attempt = self.begun()
+        record.finish(attempt, post_id="IC_500", url=ISSUE_URL + "#issuecomment-500")
+        run_dir, body = self.prepared()
+        summary = self.post(run_dir, body)
+        self.assertEqual(("already-posted", ISSUE_URL + "#issuecomment-500"),
+                         (summary["status"], summary["url"]))
+        self.assertEqual([], self.mutations())
+
+    def test_an_open_attempt_settles_by_text_match(self):
+        _, attempt = self.begun()
+        run_dir, body = self.prepared()
+        self.fixture["threads"]["issue"]["comments"]["nodes"].append(
+            gh_comment("IC_500", ISSUE_URL + "#issuecomment-500", "Thanks, fixed in the next release.",
+                       "maint", created=attempt["started_at"]))
+        summary = self.post(run_dir, body)
+        self.assertEqual(("already-posted", ISSUE_URL + "#issuecomment-500"),
+                         (summary["status"], summary["url"]))
+        self.assertEqual([], self.mutations())
+        self.assertEqual("text-match",
+                         self.record().posted("issue/210", "issue-comment",
+                                              "Thanks, fixed in the next release.\n")["settled_by"])
+
+    def test_an_unsettled_open_attempt_reports_and_takes_the_answer(self):
+        _, attempt = self.begun()
+        run_dir, body = self.prepared()
+        summary = self.post(run_dir, body, code=4)
+        self.assertEqual("unsettled", summary["status"])
+        self.assertEqual(attempt["started_at"], summary["started_at"])
+        self.assertEqual([], self.mutations())
+        self.assertEqual(1, len(self.record().open_attempts("issue/210", "issue-comment")))
+        # posted: the user says the earlier attempt is already there.
+        summary = self.post(run_dir, body, "--earlier-attempt", "posted")
+        self.assertEqual("already-posted", summary["status"])
+        self.assertEqual([], self.mutations())
+        self.assertEqual([], self.record().open_attempts("issue/210", "issue-comment"))
+
+    def test_earlier_attempt_retry_posts_once(self):
+        self.record().begin("issue/210", "issue-comment", "A different reply.\n",
+                            command="reply", run_id="gone-run", mode="marker-free")
+        run_dir, body = self.prepared(body="A different reply.\n")
+        summary = self.post(run_dir, body, code=4)
+        self.assertEqual("unsettled", summary["status"])
+        summary = self.post(run_dir, body, "--earlier-attempt", "retry")
+        self.assertEqual("posted", summary["status"])
+        self.assertEqual(1, len(self.mutations()))
+        self.assertEqual([], self.record().open_attempts("issue/210", "issue-comment"))
+
+    def test_an_unreadable_record_warns_and_the_post_continues(self):
+        self.record_file.write_text("{broken")
+        run_dir, body = self.prepared()
+        summary = self.post(run_dir, body)
+        self.assertEqual("posted", summary["status"])
+        self.assertIn("unreadable", summary.get("warning", ""))
+
+    def test_a_normal_post_searches_no_duplicates(self):
+        run_dir, body = self.prepared()
+        self.post(run_dir, body)
+        self.assertNotIn("ReplyDuplicateSearch", self.operations())
+        self.assertEqual(1, len(self.mutations()))
+
+
 class ReplyCommandContract(unittest.TestCase):
     """Phrases the reply command prompt must keep (contracts/reply-command.md)."""
 
@@ -1355,7 +1508,7 @@ class ReplyCommandContract(unittest.TestCase):
                             "a new target needs a fresh approval")
 
     def test_issue_handoff(self):
-        self.assert_phrases("hidden assessment block", "draft.md", "since_changes", "keep its maintainer voice")
+        self.assert_phrases("ends with one hidden line", "draft.md", "since_changes", "keep its maintainer voice")
 
     def test_change_and_failure_handling(self):
         self.assert_phrases("--accept", "refresh", "never retry", "already-posted", "Post anyway", "Revise",

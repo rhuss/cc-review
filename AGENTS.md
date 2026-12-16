@@ -28,6 +28,10 @@
 This block is managed from .specify/spex.json. Keep project guidance outside it.
 -->
 
+## Marker Changes
+
+A change that adds, alters or removes a marker updates `docs/markers.md` in the same change.
+
 ## Spex workflow in Codex
 
 Invoke Spex skills with `$`, for example `$speckit-specify`, `$speckit-plan`,

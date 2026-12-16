@@ -89,7 +89,15 @@ python3 -B "$B" resolve-repo --repo 'owner/name'   # omit --repo when validate p
 ```
 
 - **Mode `resume`**: go to [Resume](#resume).
-- **Mode `new`**: look for unfinished runs of this repository:
+- **Mode `new`**: resolve the posting mode before anything else, then look for unfinished runs of this repository:
+
+  Resolve the posting mode with the `posting_flag` from validate (append `--markers` when it is `markers`, `--no-markers` when it is `marker-free`, nothing when it is null):
+
+  ```bash
+  python3 -B "$CC_REVIEW_CORE_DIR/scripts/posting_mode.py" resolve --repo '{REPO}' --command issue-bulk
+  ```
+
+  It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `header`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop. Keep the resolved `mode`: step 5 passes it to `start --posting-mode`.
 
   ```bash
   python3 -B "$R" find-unfinished --kind issue --repo '{REPO}'
@@ -124,7 +132,7 @@ rm -f "$SEL_DIR/selection.json"; rmdir "$SEL_DIR"
 ## 5. Start the Run
 
 ```bash
-python3 -B "$B" start --selection "$SEL_DIR/selection.json"
+python3 -B "$B" start --selection "$SEL_DIR/selection.json" --posting-mode '{mode}'
 rm -f "$SEL_DIR/selection.json"; rmdir "$SEL_DIR"
 ```
 
@@ -221,7 +229,7 @@ The approval pass starts only after the assessment pass. For each issue that `ne
    python3 -B "$B" post "$RUN_DIR" '{n}' --session "$SESSION"
    ```
 
-   It refuses a rendered text that changed since approval, re-checks the issue (still open, no maintainer reply, no other cc-review assessment, no maintainer pull request) and withholds the post when it no longer qualifies, then posts the comment and adds the label when it exists (a missing label is never created). Show the result in one line: posted with its link, label applied or missing, withheld with the reason, or failed with the reason. A failure does not stop the run.
+   It refuses a rendered text that changed since approval, re-checks the issue (still open, no maintainer reply, no cc-review assessment from another run or from this machine's local record, no maintainer pull request) and withholds the post when it no longer qualifies, then posts the comment and adds the label when it exists (a missing label is never created). A comment found through the local record, or the user's own comment with the same text created since the attempt started, counts as posted, so a reply is never published twice. Show the result in one line: posted with its link, label applied or missing, withheld with the reason, or failed with the reason. When the result is `unsettled` (status `unsettled` with `started_at`), an earlier attempt may have posted it: ask the maintainer one single-select question naming the issue link and the attempt time, "An earlier attempt to post this reply on <link> at <time> may have gone through, but no matching comment was found. What should happen?", with the options **It is already there, do not post** (run `post` again with `--earlier-attempt posted`) and **Post it now** (run `post` again with `--earlier-attempt retry`); never answer it on the maintainer's behalf. When a result carries `record_warning`, show that warning line once: the local record could not be read, so cc-review continues without it and duplicate protection is weaker until it is fixed. A failure does not stop the run.
 
 ## 9. Post Pass
 
@@ -302,13 +310,19 @@ python3 -B "$R" find-unfinished --kind issue --repo '{REPO}' '{run-id}'
 python3 -B "$R" find-unfinished --kind issue --repo '{REPO}' --latest   # when no id was given
 ```
 
-On `Error: no unfinished issue run ...`, show the message (it lists the unfinished runs, or "none", and any unreadable run directories) and stop. When the first helper call of the resumed run refuses because another session holds it, show the message and stop. Otherwise keep `run_dir` as `RUN_DIR` and `run_id` as `RUN_ID`, and print `Resuming run <run-id>.` The run keeps its recorded options; never select again. When the run's `extra.fixes_available` is false, state its reason once.
+On `Error: no unfinished issue run ...`, show the message (it lists the unfinished runs, or "none", and any unreadable run directories) and stop. When the first helper call of the resumed run refuses because another session holds it, show the message and stop. Otherwise keep `run_dir` as `RUN_DIR` and `run_id` as `RUN_ID`. Before any other text of the resumed run, print the recorded posting mode header: read `options.posting_mode` from the run state, run
+
+```bash
+python3 -B "$CC_REVIEW_CORE_DIR/scripts/posting_mode.py" recorded --mode '{options.posting_mode}' --repo '{REPO}' --command issue-bulk
+```
+
+and print its `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted. Then print `Resuming run <run-id>.` The run keeps its recorded options (including its posting mode); never select again. When the run's `extra.fixes_available` is false, state its reason once.
 
 Continue with the `SESSION` id generated in step 1 for this invocation (a fresh one, so each failed post and each pending pull request is tried once more), and run the passes in order, each driven by `next`, exactly as in a new run:
 
 1. [Collect](#6-collect): issues still `selected`.
 2. [Assessment Pass](#7-assessment-pass): issues collected but not yet rendered. Stored assessments are reused; an issue with a rendered comment is never assessed again.
 3. [Approval Pass](#8-approval-pass): assessed issues without a decision. Recorded decisions are kept.
-4. [Post Pass](#9-post-pass): approved replies whose comment or label is not confirmed. A comment that carries this run's marker counts as posted, so a reply is never published twice.
+4. [Post Pass](#9-post-pass): approved replies whose comment or label is not confirmed. A comment found through the local record, or the user's own comment with the same text created since the attempt started, counts as posted, so a reply is never published twice.
 5. [Fix Pass](#10-fix-pass): chosen fixes without a pull request. A recorded worktree is reused, a finished worker is not dispatched again (`worker_needed` false), recorded commit and push steps are skipped (a commit made just before the interruption is adopted), a pushed branch only gets its pull request (an existing open one is adopted), and a fix with a pull request never runs again.
 6. [Review Handoff](#11-review-handoff) and [Report](#12-report).

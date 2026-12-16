@@ -2,7 +2,7 @@
 
 Used by the `issue` command (manual and unattended) and by CI issue assessments, together with `need-and-fit.md`. PR review does not read this file.
 
-The result has two parts: `body`, a friendly reply written for the reporter, and `assessment`, the structured judgments below. A shared renderer posts three layers: the reply, visible to everyone; a collapsed "Assessment" block for maintainers (a short prose `summary`, a small table, alternatives, the recommendation, and a nested "Evidence and limits" block); and the full assessment as hidden JSON for later agent runs. Never repeat headings, labels or verdict words in `body`, and never put judgments only in `body`.
+The result has two parts: `body`, a friendly reply written for the reporter, and `assessment`, the structured judgments below. A shared renderer posts per mode: in marker-free mode the reply only; in markers mode the reply, then a collapsed "Assessment" block for maintainers holding the short prose `summary` and the recommendation with its label, and (when the poster's comment would count for later `issue --bulk` runs) one bare hidden line `<!-- cc-review:assessment -->`. The use case table, alternatives, the "Evidence and limits" block and the JSON payload are never posted; they stay in the local record. Never repeat headings, labels or verdict words in `body`, and never put judgments only in `body`.
 
 ## Tone
 

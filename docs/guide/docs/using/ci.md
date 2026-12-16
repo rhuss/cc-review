@@ -148,7 +148,7 @@ Single-item core commands also accept `--unattended` outside CI: `review --pr 7 
 
 ## Issue assessments
 
-An assessment posts one comment in three layers. The first is a friendly reply to the reporter, visible to everyone. The second is a collapsed block for maintainers whose title carries the verdict, the kind, and the impact. The third is the full assessment as hidden JSON for later agent runs. The verdict is one of "worth doing", "needs an example", "needs a maintainer decision", or "not planned for now".
+An assessment posts one comment: a friendly reply to the reporter, visible to everyone, then a collapsed block for maintainers whose title carries the verdict, the kind, and the impact, holding a short prose summary and the recommendation. A final hidden line, `<!-- cc-review:assessment -->`, lets later `issue --bulk` runs skip the issue. The full assessment is never posted. The verdict is one of "worth doing", "needs an example", "needs a maintainer decision", or "not planned for now".
 
 Without a concrete, real-world example (for bugs: reproduction steps or a bug confirmed in the code), the reply asks for one, severity and alternatives are left out, and the recommendation cannot be Pursue. A bug counts as confirmed only when the code shows it, cited with file and line. The label follows the recommendation. The manual `issue` command renders the same format as its draft and never posts.
 

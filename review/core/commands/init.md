@@ -231,6 +231,26 @@ Remove the reviewer body files created by discovery (also on the Cancel path):
 [ -n "$REVIEWER_BODY_DIR" ] && [ -d "$REVIEWER_BODY_DIR" ] && rm -rf "$REVIEWER_BODY_DIR"
 ```
 
+## Posting Mode
+
+Ask how cc-review should post on GitHub from this machine, in every mode (with or without `--interactive`). Ask one single-select question with the current value of `posting.mode` in `~/.cc-review/config.yml` preselected (default `marker-free` when unset):
+
+```
+How should cc-review post on GitHub from your machine?
+- Marker-free (recommended): posts only what you approve, with no hidden lines; cc-review remembers its own work in a local record on this machine.
+- Markers: adds one-line hidden markers so cc-review recognizes its own work from any machine; CI always uses this mode.
+```
+
+The explanations are the option descriptions. Write the answer to `posting.mode` in the user config, creating `~/.cc-review` (mode 0700) and `~/.cc-review/config.yml` (mode 0600) when missing and keeping every other key:
+
+```bash
+mkdir -p ~/.cc-review && chmod 700 ~/.cc-review
+touch ~/.cc-review/config.yml && chmod 600 ~/.cc-review/config.yml
+yq -i '.posting.mode = "<value>"' ~/.cc-review/config.yml
+```
+
+Posting settings are read only from `~/.cc-review/config.yml`, so a checkout cannot decide what is posted under the user's name; never write a `posting` key into the project's `.cc-review/config.yml`.
+
 ## Interactive Mode
 
 When `--interactive` is passed, walk through each config section with questions instead of using smart defaults.
@@ -265,5 +285,9 @@ Ask for:
 Show the auto-detected test command and ask to confirm or override:
 - Test command (default: auto-detected)
 - Test timeout in seconds (default: 300)
+
+### Section 6: Posting Mode
+
+Ask the posting mode question as [Posting Mode](#posting-mode) describes, with the current value preselected, and write the answer to `~/.cc-review/config.yml` (not to the previewed project config).
 
 After all sections, preview the complete config and confirm.

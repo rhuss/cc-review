@@ -64,6 +64,16 @@ else:
 
 
 class AssessmentTests(unittest.TestCase):
+    def test_snapshot_carries_viewer_permission(self):
+        snapshot, _ = self.snapshot("42", value={"issue": issue(), "response": {
+            "data": {"repository": {"viewerPermission": "TRIAGE", "issueOrPullRequest": issue()}}}})
+        self.assertEqual("TRIAGE", snapshot["viewer_permission"])
+        snapshot, _ = self.snapshot("42", value={"issue": issue(), "response": {
+            "data": {"repository": {"viewerPermission": None, "issueOrPullRequest": issue()}}}})
+        self.assertIsNone(snapshot["viewer_permission"])
+        snapshot, _ = self.snapshot("42")
+        self.assertIsNone(snapshot["viewer_permission"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -105,6 +115,14 @@ class AssessmentTests(unittest.TestCase):
         path.unlink()
         path.parent.rmdir()
         return snapshot, calls
+
+    def test_marker_flags_are_accepted_and_ignored(self):
+        snapshot, _ = self.snapshot("42", "--markers")
+        self.assertEqual(42, snapshot["issue"]["number"])
+        self.snapshot("42", "--no-markers")
+        result, _ = self.run_cli("42", "--markers", "--no-markers")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("use either --markers or --no-markers, not both.", result.stderr)
 
     def test_snapshot_is_written_privately_and_stdout_is_a_summary(self):
         result, _ = self.run_cli("42")

@@ -8,9 +8,10 @@ Everything cc-review posts to GitHub (reviews, inline comments, thread replies, 
 request comments) is read by people, often on projects the user does not maintain. Text that exists
 for cc-review rather than for those readers is noise to them, and some projects forbid it.
 
-- New features MUST NOT add markers to posted content. A marker is any text that exists for
-  cc-review's own bookkeeping: hidden HTML comments (`<!-- cc-review... -->`), `_Source:` lines,
-  tool signatures, or similar.
+- New features MUST NOT add markers to posted content. A marker is hidden or machine-only text
+  that exists for cc-review's own state: hidden HTML comments (`<!-- cc-review... -->`), tool
+  signatures, or similar. `_Source:` lines and the attribution sentence are disclosure (visible
+  provenance written for the reader), not markers.
 - Markers that existed when this principle was ratified MAY stay until a spec removes, shrinks or
   replaces them.
 - The allowed set of markers is minimal: state markers that readers would not take for noise, each
@@ -39,4 +40,4 @@ cc-review leaves on GitHub and why. Decided by the maintainer on 2026-12-10.
 - Runtime development guidance lives in `CLAUDE.md` and `AGENTS.md`; where they conflict with this
   constitution, the constitution wins.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
+**Version**: 1.0.1 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-16

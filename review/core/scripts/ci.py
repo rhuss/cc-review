@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assessment  # noqa: E402  (shared assessment rendering, stdlib only)
+import local_record  # noqa: E402  (cc-review's own posts, assessments and attempts)
 from assessment import repair_dashes  # noqa: E402
 
 CORE = Path(__file__).resolve().parents[1]
@@ -71,6 +72,11 @@ def load_config(path):
         except ValueError: raise CIError('CI configuration must be a mapping.')
     if not isinstance(value, dict): raise CIError('CI configuration must be a mapping.')
     config = copy.deepcopy(DEFAULTS)
+    if isinstance(value, dict) and 'posting' in value:
+        # Posting settings live in the user config; CI states that it ignored them.
+        value = dict(value)
+        value.pop('posting')
+        config['posting_ignored'] = True
     if 'commands' in value:
         # Legacy boolean switches (v1.6/v1.7): true keeps the default mode, false turns the operation off.
         if 'operations' in value: raise CIError('Use operations only; commands is the older form of the same setting.')
@@ -518,14 +524,56 @@ def result_marker(request):
 
 
 class Coordinator:
-    def __init__(self, api, repo, config, run_id, run_url):
+    def __init__(self, api, repo, config, run_id, run_url, mode=None):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo): raise CIError('Invalid repository identity.')
         self.api, self.repo, self.config = api, repo, config
         self.run_id, self.run_url = str(run_id), run_url
         self.bot = config['identity']['bot_login']
         self.warnings = []  # partial publication failures, reported as needs attention
+        # CI always posts markers and ignores any --mode argument; a local run follows the resolved mode.
+        self.ci = os.environ.get('GITHUB_ACTIONS') == 'true'
+        self.mode = 'markers' if self.ci else (mode if mode in ('marker-free', 'markers') else 'markers')
+        self.record_warning = None
+        self._permission = None
+
+    def open_record(self):
+        """A fresh local record for this repository and login; None when it cannot be opened.
+
+        Opened per use, never cached: between two calls another process may have
+        written the record, and stale reads would miss its attempts and posts.
+        """
+        if self.ci:
+            return None
+        try:
+            record = local_record.open_record('github.com', self.repo, self.bot)
+            self.record_warning = record.warning
+            return record
+        except local_record.RecordError as error:
+            self.record_warning = str(error)
+            return None
+
+    def _viewer_permission(self):
+        """repository.viewerPermission for the acting login, read once per run (local marker mode only)."""
+        if self._permission is None:
+            owner, name = self.repo.split('/')
+            query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){viewerPermission}}'
+            data = self.api.call('POST', 'graphql', {'query': query,
+                                                     'variables': {'owner': owner, 'name': name}})
+            self._permission = (((data.get('data') or {}).get('repository') or {}).get('viewerPermission'))
+        return self._permission
+
+    def _already_assessed(self, request):
+        record = self.open_record()
+        if record is None:
+            return False
+        entry = record.assessment(request['number'])
+        return entry is not None and entry.get('fingerprint') == request['fingerprint']
 
     def status(self, snapshot, request, state, reason='', outcome='', summary=None):
+        if not self.ci:
+            # A local run posts no status comment; the local record is its state.
+            return {'state': state, 'reason': reason, 'outcome': outcome, 'updated_at': time.time(),
+                    'fingerprint': request['fingerprint'], 'run_id': self.run_id, 'run_url': self.run_url}
         cid, entries = read_status(snapshot['comments'], self.bot)
         if summary is None:
             # Keep the last review summary across later status updates.
@@ -613,8 +661,12 @@ class Coordinator:
             self.authorize(request, snapshot)
             if request['operation'] == 'help':
                 context['terminal'] = self.status(snapshot, request, 'completed', HELP, outcome='Command list shown below'); return context
-            _, entries = read_status(snapshot['comments'], self.bot)
-            if not eligible(entries.get(request['operation']), request, time.time(), self.config['limits']['timeout_minutes'] * 60):
+            if self.ci:
+                _, entries = read_status(snapshot['comments'], self.bot)
+                if not eligible(entries.get(request['operation']), request, time.time(),
+                                self.config['limits']['timeout_minutes'] * 60):
+                    return None
+            elif self._already_assessed(request):
                 return None
             if (request['operation'] == 'triage' and request['source'] in AUTOMATIC_SOURCES
                     and not any(bot_thread(t) and not t.get('isResolved') for t in snapshot['threads'])):
@@ -659,7 +711,12 @@ class Coordinator:
                                       f"{sanitize_summary(check_summary(latest))}</sub>")
                     # Save the text before the PR review links to it, so a later failure cannot lose it.
                     self.status(latest, request, 'running', 'Publishing review.', summary=review_summary)
-                outcome = self.publish(request, latest, proposal)
+                if request['operation'] == 'assess' and not self.ci:
+                    kind, outcome = self.local_assess(request, latest, proposal)
+                    if kind == 'unsettled':
+                        return dict(self.status(latest, request, 'skipped', outcome), reason=outcome)
+                else:
+                    outcome = self.publish(request, latest, proposal)
                 if self.warnings:
                     reason = (outcome + '; ' + '; '.join(self.warnings[:10]) +
                               '. GitHub refused these calls; the run log has its message. Act on them manually or retry.')
@@ -672,11 +729,62 @@ class Coordinator:
                         reason = (prior + 'Human threads left untouched (' + str(len(humans)) + '): ' + detail)[:1850] + '. Review these threads manually.'
                         state = 'needs_attention'
             entry = self.status(latest, request, state, reason, outcome=outcome if state == 'completed' else '', summary=review_summary)
-            return dict(entry, reason=reason)
+            result = dict(entry, reason=reason)
+            if not self.ci:
+                result['record_warning'] = self.record_warning
+            return result
         except (CIError, KeyError, TypeError, ValueError) as error:
             # Do not include model text or API secrets in exception details.
             reason = str(error) if isinstance(error, CIError) else 'Invalid result/evidence; inspect the run and retry.'
             return self.status(latest, request, 'needs_attention', reason)
+
+    def local_assess(self, request, snapshot, proposal):
+        """Post the assessment locally: reply and label only, state in the local record (FR-010).
+
+        Returns ('posted', outcome) or ('unsettled', reason) when an earlier attempt may have
+        posted and nothing confirms it; a local run never waits for an answer.
+        """
+        n = request['number']
+        root = f'repos/{self.repo}'
+        record = self.open_record()
+        marker = (self.mode == 'markers'
+                  and self._viewer_permission() in ('TRIAGE', 'WRITE', 'MAINTAIN', 'ADMIN'))
+        rendered = assessment.render(proposal['body'], proposal['assessment'], self.config['labels'],
+                                     self.mode, assessment_marker=marker)
+        labels = [self.config['labels'][proposal['assessment']['recommendation']]]
+        comments = [{'id': c.get('id'), 'url': c.get('html_url'),
+                     'author': ((c.get('user') or {}).get('login')),
+                     'createdAt': c.get('created_at'), 'body': c.get('body')}
+                    for c in snapshot.get('comments', [])]
+        if record is not None:
+            found = record.posted('issue/%d' % n, 'issue-comment', rendered)
+            if found is None:
+                opens = record.open_attempts('issue/%d' % n, 'issue-comment')
+                if opens:
+                    settled = record.settle(opens[0], comments)
+                    if settled is not None:
+                        found = settled
+                    else:
+                        return 'unsettled', 'an earlier attempt may already have posted; check the issue'
+        label_text = ', labeled ' + ', '.join(f'`{label}`' for label in labels) if labels else ''
+        if found is not None:
+            if labels:
+                self.api.call('POST', f'{root}/issues/{n}/labels', {'labels': labels})
+            return 'posted', 'Assessment already posted' + label_text
+        if record is not None:
+            record.begin('issue/%d' % n, 'issue-comment', rendered,
+                         command='unattended-issue', run_id=self.run_id, mode=self.mode)
+        posted = self.api.call('POST', f'{root}/issues/{n}/comments', {'body': rendered.rstrip() + '\n'})
+        if record is not None:
+            opens = record.open_attempts('issue/%d' % n, 'issue-comment')
+            if opens:
+                record.finish(opens[0], post_id=str(posted.get('id')), url=posted.get('html_url'))
+            record.put_assessment(n, proposal['assessment'], label=labels[0] if labels else None,
+                                  fingerprint=request['fingerprint'], comment_url=posted.get('html_url'),
+                                  command='unattended-issue', run_id=self.run_id, mode=self.mode)
+        if labels:
+            self.api.call('POST', f'{root}/issues/{n}/labels', {'labels': labels})
+        return 'posted', 'Assessment posted' + label_text
 
     def publish(self, request, snapshot, proposal):
         n, op = request['number'], request['operation']
@@ -695,7 +803,10 @@ class Coordinator:
             return 'Review posted'
         elif op == 'assess':
             if not any(marker in (c.get('body') or '') and (c.get('user') or {}).get('login', '').lower() == self.bot.lower() for c in snapshot['comments']):
-                rendered = assessment.render(proposal['body'], proposal['assessment'], self.config['labels'])
+                # CI is the bot, so its assessment marker always counts for later runs.
+                rendered = assessment.render(proposal['body'], proposal['assessment'], self.config['labels'],
+                                             'markers' if self.ci else self.mode,
+                                             assessment_marker=self.ci)
                 self.api.call('POST', f'{root}/issues/{n}/comments', {'body': rendered.rstrip() + '\n\n' + marker})
             labels = [self.config['labels'][proposal['assessment']['recommendation']]]
             if labels: self.api.call('POST', f'{root}/issues/{n}/labels', {'labels': labels})
@@ -766,6 +877,15 @@ class Coordinator:
         if fresh['head']['sha'] != head: raise CIError('PR head moved; no fix pushed. Retry on its current head.')
         self.api.call('PATCH', f"{root}/git/refs/heads/{item['head']['ref']}", {'sha': created['sha'], 'force': False})
         return created['sha']
+
+
+def summary_lines(text):
+    """Append raw lines to the step summary (or print them outside CI)."""
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if path:
+        with open(path, 'a') as stream: stream.write(text)
+    else:
+        print(text.strip())
 
 
 def summary(number, operation, state, reason, run_url=''):
@@ -1091,6 +1211,8 @@ def main(argv=None):
     parser.add_argument('--prose-dir', default='', help='pinned cc-prose checkout for writing guidance')
     parser.add_argument('--work-dir', default=os.environ.get('RUNNER_TEMP', '/tmp') + '/cc-review-ci')
     parser.add_argument('--result')
+    parser.add_argument('--mode', choices=('marker-free', 'markers'),
+                        help='the posting mode posting_mode.py resolved (ignored under GITHUB_ACTIONS)')
     parser.add_argument('--ref', help='immutable integration commit SHA')
     parser.add_argument('--root', default='.')
     parser.add_argument('--remove', action='store_true')
@@ -1099,9 +1221,14 @@ def main(argv=None):
     if args.command in {'setup', 'update', 'disable', 'status', 'doctor'}:
         return manage(args, api)
     config = load_config(args.config)
+    if args.command not in {'setup', 'update', 'disable', 'status', 'doctor'} and os.environ.get('GITHUB_ACTIONS') == 'true':
+        header = 'Posting mode: markers (CI always posts markers).\n'
+        if config.pop('posting_ignored', False):
+            header += 'posting settings are ignored in CI.\n'
+        summary_lines(header)
     run_id = os.environ.get('GITHUB_RUN_ID', 'local')
     run_url = f'https://github.com/{args.repo}/actions/runs/{run_id}'
-    coordinator = Coordinator(api, args.repo, config, run_id, run_url)
+    coordinator = Coordinator(api, args.repo, config, run_id, run_url, mode=args.mode)
     directory = Path(args.work_dir).resolve()
     if args.command == 'select':
         event = json.loads(Path(args.event_file).read_text())

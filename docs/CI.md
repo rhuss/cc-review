@@ -142,11 +142,10 @@ An assessment posts one comment in three layers, rendered by
 1. A friendly reply to the reporter, visible to everyone.
 2. A collapsed block for maintainers. Its title carries the verdict ("worth
    doing", "needs an example", "needs a maintainer decision", "not planned for
-   now"), the kind and the impact. Inside: a short prose summary, a small table
-   (use case, why it matters, fit), other ways to solve it, the recommendation
-   with its label, and a nested "Evidence and limits" block with the bug or need
-   check and file:line citations.
-3. The full assessment as hidden JSON for later agent runs.
+   now"), the kind and the impact. Inside: a short prose summary and the
+   recommendation with its label.
+3. One bare hidden line, `<!-- cc-review:assessment -->`, which lets later
+   `issue --bulk` runs skip the issue.
 
 ```markdown
 Thanks for writing this up so clearly! ...

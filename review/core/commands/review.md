@@ -1,7 +1,7 @@
 ---
 name: review
 description: Multi-agent code review with automatic personal incremental scope and explicit finding verification.
-argument-hint: "[--pr <number>] [--full] [--spec <path>] [--hints <path>] [--output <path>] [--config <path>] [--profile <name>] [--no-fix] [--max-rounds <n>] [--no-external] [--external] [--no-<reviewer>] [--only <reviewer,...>] [--no-meta-review] [--sequential] [--parallel] [--bulk] [--all-open] [--search <query>] [--limit <n>] [--unattended] [--resume [<run-id>]]"
+argument-hint: "[--pr <number>] [--full] [--spec <path>] [--hints <path>] [--output <path>] [--config <path>] [--profile <name>] [--no-fix] [--max-rounds <n>] [--no-external] [--external] [--no-<reviewer>] [--only <reviewer,...>] [--no-meta-review] [--sequential] [--parallel] [--markers|--no-markers] [--bulk] [--all-open] [--search <query>] [--limit <n>] [--unattended] [--resume [<run-id>]]"
 ---
 
 # Code Review
@@ -43,12 +43,26 @@ Check the arguments before anything else. Each check below stops with its error 
 - `--prs` together with `--all-open` or `--search`: `Error: --prs cannot be combined with --all-open or --search`
 - `--bulk` (or `--resume`) together with `--spec` or `--output`: `Error: --spec is not supported with --bulk` (or `--output`)
 - neither `--bulk` nor `--resume`, but one of `--all-open`, `--search`, `--prs`, `--limit`: `Error: --<flag> requires --bulk`, naming the first such flag (for example `Error: --unattended requires --bulk`)
+- `--markers` together with `--no-markers`: `Error: use either --markers or --no-markers, not both.`
 
 When the arguments contain `--bulk` or `--resume` (`--resume` alone means `--bulk --resume`), this is a bulk review: set `BULK_COMMAND=review`, read `commands/bulk.md` from the core directory (`$CC_REVIEW_CORE_DIR/commands/bulk.md`) and execute it with the same arguments **instead of** the rest of this file (Prerequisites through Step 8). `bulk.md` runs this file's per-PR pipeline itself, in worker mode (see [Worker Mode (bulk)](#worker-mode-bulk)). `--prs <n,...>` is the explicit-list selector: it names exactly the PRs to run (for example when `inbox` hands off a tour selection) and is forwarded to `bulk.md` unchanged, which resolves and filters that list through its own eligibility rules.
 
 Without `--bulk` and `--resume`, continue below; nothing in single-PR mode changes.
 
 Parse `--full` as `FULL_REVIEW=true` (default false). It is a scope override, not a reviewer name or posting permission, and applies to single-PR and bulk review. Local non-PR review retains its existing scope.
+
+### Posting Mode
+
+After the argument checks above, before any other step of the single-PR flow, resolve the posting mode. The target repository is the PR's repository, which this command already works from: the current checkout's GitHub repository (`gh repo view --json nameWithOwner -q .nameWithOwner`, read-only). Pass the user's `--markers` or `--no-markers` to the resolver, and `--config '<path>'` when the invocation gave one. Run the resolver as one simple command:
+
+~~~bash
+# Substitute the absolute core path; append --markers or --no-markers, and --config '<path>' when given.
+python3 -B '<core>/scripts/posting_mode.py' resolve --repo 'owner/name' --command review
+~~~
+
+It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `header`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop.
+
+In marker-free mode the header names the markers this command still posts; a later delivery phase removes them. Nothing else in this command changes with the mode.
 
 ### Core Directory
 

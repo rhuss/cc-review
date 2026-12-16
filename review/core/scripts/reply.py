@@ -41,6 +41,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from inbox import GitHub, InboxError, REPO_PATTERN, clean_text, snapshot_directory  # noqa: E402
 from assessment import DASH_RULES  # noqa: E402
+import local_record  # noqa: E402  (cc-review's own posts, assessments and attempts)
+import posting_mode  # noqa: E402  (the run's posting mode, for the record)
 
 
 class ReplyError(Exception):
@@ -48,6 +50,7 @@ class ReplyError(Exception):
 
 
 SECTIONS = {"issues": "issue", "pull": "pr", "discussions": "discussion"}
+SURFACES = {"issue": "issue-comment", "pr": "pr-comment", "discussion": "discussion-comment"}
 ANCHORS = {"issue": ("issuecomment",), "pr": ("issuecomment", "pullrequestreview"),
            "discussion": ("discussioncomment",)}
 TYPE_WORDS = {"issue": "an issue", "pr": "a pull request", "discussion": "a Discussion"}
@@ -914,9 +917,16 @@ def collect(args, github):
         live = read_thread(github, repository, kind, parsed["number"], since=args.since)
         snapshot = build_snapshot(github.host, repository, live, anchor=parsed.get("anchor"),
                                   since=args.since, ignored=args.ignore_author)
+        snapshot["posting_flag"] = "markers" if args.markers else ("marker-free" if args.no_markers else None)
         write_json(run_dir / SNAPSHOT_FILE, snapshot)
         if draft is not None:
             write_private(run_dir / "draft.md", draft, replace=False)
+        if args.assessment_file is not None:
+            try:
+                handed = Path(args.assessment_file).read_bytes()
+            except OSError as exc:
+                raise ReplyError("Cannot read the assessment file: " + clean_text(str(exc))) from exc
+            write_private(run_dir / "assessment.json", handed, replace=False)
     except BaseException:
         shutil.rmtree(str(run_dir), ignore_errors=True)
         raise
@@ -979,6 +989,23 @@ def resolve_parent(snapshot, url):
                      "choose a collected comment or post a new top-level comment.")
 
 
+def search_comments(github, snapshot, node_id, connection):
+    """The newest comments of an item (or the replies of a thread) for duplicate settling."""
+    nodes = " { nodes { id url createdAt body author { login } } }"
+    window = "(last: " + str(SEARCH_WINDOW) + ")"
+    query = ("query ReplyDuplicateSearch($id: ID!) { node(id: $id) { __typename"
+             " ... on Issue { comments" + window + nodes + " }"
+             " ... on PullRequest { comments" + window + nodes + " }"
+             " ... on Discussion { comments" + window + nodes + " }"
+             " ... on DiscussionComment { replies" + window + nodes + " } } }")
+    response = github.graphql(query, {"id": node_id})
+    node = response["data"].get("node")
+    found = (node.get(connection) or {}).get("nodes") if isinstance(node, dict) else None
+    if not isinstance(found, list):
+        raise ReplyError("GitHub returned no readable comments")
+    return found
+
+
 def find_duplicate(github, snapshot, attempt):
     """URL of the comment an earlier attempt created, or None when it created none.
 
@@ -994,18 +1021,7 @@ def find_duplicate(github, snapshot, attempt):
     before = attempt.get("item_updated_at_before")
     existing = set(attempt.get("existing_ids") or [])
     connection = "replies" if reply_to else "comments"
-    nodes = " { nodes { id url createdAt body author { login } } }"
-    window = "(last: " + str(SEARCH_WINDOW) + ")"
-    query = ("query ReplyDuplicateSearch($id: ID!) { node(id: $id) { __typename"
-             " ... on Issue { comments" + window + nodes + " }"
-             " ... on PullRequest { comments" + window + nodes + " }"
-             " ... on Discussion { comments" + window + nodes + " }"
-             " ... on DiscussionComment { replies" + window + nodes + " } } }")
-    response = github.graphql(query, {"id": node_id})
-    node = response["data"].get("node")
-    found = (node.get(connection) or {}).get("nodes") if isinstance(node, dict) else None
-    if not isinstance(found, list):
-        raise ReplyError("GitHub returned no readable comments")
+    found = search_comments(github, snapshot, node_id, connection)
     viewer = str(snapshot.get("viewer") or "").lower()
     for item in reversed(found):
         if not isinstance(item, dict) or not isinstance(item.get("body"), str):
@@ -1056,6 +1072,44 @@ def post(args, github):
         os.close(handle)
 
 
+def _record_of(snapshot):
+    """The local record for this thread's repository and the viewer, or None (warning rides along)."""
+    host = str(snapshot.get("host") or "github.com")
+    repository = str(snapshot.get("repository") or "")
+    viewer = str(snapshot.get("viewer") or "")
+    try:
+        return local_record.open_record(host, repository, viewer)
+    except local_record.RecordError:
+        return None
+
+
+def _record_target(snapshot):
+    target = snapshot["target"]
+    return "%s/%s" % (target["type"], target["number"]), SURFACES.get(target["type"])
+
+
+def _record_mode(snapshot):
+    """The run's posting mode, resolved exactly like the command's header step."""
+    try:
+        return posting_mode.resolve(str(snapshot.get("repository") or ""), "reply",
+                                    flag=snapshot.get("posting_flag"))["mode"]
+    except (posting_mode.PostingModeError, OSError, ValueError):
+        return "marker-free"
+
+
+def _settle_comments(nodes):
+    return [{"id": item.get("id"), "url": item.get("url"),
+             "author": _login(item.get("author")), "createdAt": item.get("createdAt"),
+             "body": item.get("body")}
+            for item in nodes if isinstance(item, dict)]
+
+
+def _with_record_warning(result, record):
+    if record is not None and record.warning:
+        result.setdefault("warning", record.warning)
+    return result
+
+
 def _post(args, github, run_dir, snapshot):
     target = snapshot["target"]
     posted_path, attempt_path = run_dir / "posted.json", run_dir / "attempt.json"
@@ -1093,6 +1147,48 @@ def _post(args, github, run_dir, snapshot):
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     reply_to = resolve_parent(snapshot, args.reply_to_url) if args.reply_to_url else None
     github.host = snapshot["host"]
+    record = _record_of(snapshot)
+    item_id, surface = _record_target(snapshot)
+    mode = _record_mode(snapshot)
+    record_hash = (hashlib.sha256(local_record.normalize(body).encode("utf-8")).hexdigest()
+                   if surface is not None else None)
+    if record is not None and surface is not None:
+        # A post of exactly this body on this item, recorded on this machine: never send again (FR-010).
+        found_post = record.posted(item_id, surface, body)
+        if found_post is not None:
+            return 0, _with_record_warning(
+                {"status": "already-posted", "url": found_post.get("url") or target["url"],
+                 "message": "This reply was already posted on this item by an earlier cc-review run "
+                            "on this machine; nothing was sent again."}, record)
+    open_attempt = None
+    if record is not None and surface is not None:
+        matches = [a for a in record.open_attempts(item_id, surface) if a.get("body_sha256") == record_hash]
+        if matches:
+            open_attempt = sorted(matches, key=lambda a: str(a.get("started_at") or ""), reverse=True)[0]
+    if open_attempt is not None and not attempt_path.exists():
+        # An earlier run left the attempt open (its run directory may be gone): settle it with the
+        # item's comments, and when nothing confirms it, the caller answers the question (FR-010).
+        nodes = search_comments(github, snapshot, reply_to or target["id"],
+                                "replies" if reply_to else "comments")
+        settled = record.settle(open_attempt, _settle_comments(nodes))
+        if settled is not None:
+            return 0, _with_record_warning(
+                {"status": "already-posted", "url": settled.get("url") or target["url"],
+                 "message": "An earlier attempt had posted the reply; nothing was sent again.",
+                 "dashes_replaced": dashes, "whitespace_normalized": normalized}, record)
+        if args.earlier_attempt == "posted":
+            record.settle_by_user(open_attempt)
+            return 0, _with_record_warning(
+                {"status": "already-posted", "url": target["url"],
+                 "message": "The earlier attempt was confirmed as posted; nothing was sent again."},
+                record)
+        if args.earlier_attempt != "retry":
+            return 4, _with_record_warning(
+                {"status": "unsettled", "item_url": target["url"], "started_at": open_attempt.get("started_at"),
+                 "message": "An earlier attempt to post this reply may have gone through, but no matching "
+                            "comment was found. Nothing was sent. Check the item, then answer the question "
+                            "this run asked."}, record)
+        record.retry(open_attempt)
     if attempt_path.exists():
         try:
             attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
@@ -1142,6 +1238,15 @@ def _post(args, github, run_dir, snapshot):
     write_json(attempt_path, {"body_sha256": digest, "target_id": target["id"], "reply_to_id": reply_to,
                               "item_updated_at_before": live["updated_at"], "existing_ids": existing,
                               "started_at": time.time()})
+    if record is not None and surface is not None and open_attempt is None:
+        # The attempt is written before the network call; retry refreshed an open one already.
+        try:
+            record.begin(item_id, surface, body, target=reply_to, command="reply",
+                         run_id=run_dir.name, mode=mode)
+        except local_record.RecordBusy as exc:
+            raise ReplyError("Another cc-review run is posting this reply: " + str(exc)) from exc
+        except local_record.RecordError:
+            pass
     try:
         url = send(github, target, body, reply_to)
     except InboxError as exc:
@@ -1153,6 +1258,13 @@ def _post(args, github, run_dir, snapshot):
                     path.unlink()
                 except OSError:
                     pass
+            if record is not None and surface is not None:
+                for stale in [a for a in record.open_attempts(item_id, surface)
+                              if a.get("body_sha256") == record_hash]:
+                    try:
+                        record.abandon(stale)
+                    except local_record.RecordError:
+                        pass
             reasons = "; ".join(clean_text(str(error.get("message") or error["type"])) for error in errors)
             raise ReplyError("GitHub refused the comment: " + reasons[:400] + " Nothing was posted.") from exc
         raise ReplyError("Posting failed: " + str(exc) + " Nothing was retried. If the request reached GitHub, "
@@ -1163,13 +1275,31 @@ def _post(args, github, run_dir, snapshot):
                          "was retried: the next attempt first checks whether the comment exists.")
     result = {"status": "posted", "url": url, "dashes_replaced": dashes,
               "whitespace_normalized": normalized, "posted_file": str(posted_file)}
+    if record is not None and surface is not None:
+        try:
+            opens = [a for a in record.open_attempts(item_id, surface)
+                     if a.get("body_sha256") == record_hash]
+            if opens:
+                record.finish(opens[0], post_id=url, url=url)
+            assessment_path = run_dir / "assessment.json"
+            if assessment_path.exists():
+                try:
+                    handed = json.loads(assessment_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    handed = None
+                if isinstance(handed, dict) and isinstance(handed.get("assessment"), dict):
+                    record.put_assessment(target["number"], handed["assessment"],
+                                          label=handed.get("label"), fingerprint=handed.get("fingerprint"),
+                                          comment_url=url, command="reply", run_id=run_dir.name, mode=mode)
+        except local_record.RecordError:
+            pass
     try:
         write_json(posted_path, {"url": url, "body_sha256": digest, "dashes_replaced": dashes,
                                  "whitespace_normalized": normalized})
     except ReplyError as exc:
         result["warning"] = ("The comment was posted, but the run directory could not record it ("
                              + str(exc) + "). Do not post again.")
-    return 0, result
+    return 0, _with_record_warning(result, record)
 
 
 COMMANDS = {"collect": collect, "refresh": refresh, "check": check, "post": post}
@@ -1190,6 +1320,12 @@ def parse_args(argv):
     sub.add_argument("--repo", help="repository for typed references (owner/name)")
     sub.add_argument("--draft-file", help="start from this draft; copied to draft.md byte for byte")
     sub.add_argument("--since", help="also report changes after this time (ISO 8601 with a time zone)")
+    sub.add_argument("--assessment-file",
+                     help="assessment handed over from the issue command; recorded in the local record after posting")
+    sub.add_argument("--markers", action="store_true",
+                     help="posting mode flag of the invocation; reply.py itself ignores it")
+    sub.add_argument("--no-markers", action="store_true",
+                     help="posting mode flag of the invocation; reply.py itself ignores it")
     ignore(sub)
     for name, text in (("refresh", "read the thread again and replace the baseline"),
                        ("check", "diagnostic: compare the live thread with the baseline; never writes")):
@@ -1202,8 +1338,12 @@ def parse_args(argv):
     sub.add_argument("--body-file", required=True)
     sub.add_argument("--reply-to-url", help="Discussion comment to thread under (nested replies use their parent)")
     sub.add_argument("--accept", metavar="FINGERPRINT", help="post despite exactly these shown changes")
+    sub.add_argument("--earlier-attempt", choices=("posted", "retry"),
+                     help="the user's answer to the unsettled-attempt question (FR-010)")
     ignore(sub)
     args = parser.parse_args(argv)
+    if getattr(args, "markers", False) and getattr(args, "no_markers", False):
+        parser.error("use either --markers or --no-markers, not both.")
     if getattr(args, "repo", None) is not None and (not re.fullmatch(REPO_PATTERN, args.repo)
                                                      or args.repo.split("/")[1] in (".", "..")):
         parser.error("--repo must be owner/name")

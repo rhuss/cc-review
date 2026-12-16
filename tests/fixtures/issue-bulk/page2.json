@@ -113,7 +113,9 @@
         },
         "authorAssociation": "MEMBER",
         "body": "Duplicate of #90?",
-        "url": "https://github.com/acme/widgets/issues/118#issuecomment-10181"
+        "url": "https://github.com/acme/widgets/issues/118#issuecomment-10181",
+        "createdAt": "2026-11-01T10:05:00Z",
+        "databaseId": 1001
        }
       ]
      },
@@ -177,7 +179,9 @@
         },
         "authorAssociation": "OWNER",
         "body": "Reply\n<!-- cc-review:assessment {\"kind\":\"bug\"} -->",
-        "url": "https://github.com/acme/widgets/issues/116#issuecomment-10161"
+        "url": "https://github.com/acme/widgets/issues/116#issuecomment-10161",
+        "createdAt": "2026-11-01T10:05:00Z",
+        "databaseId": 1002
        }
       ]
      },
