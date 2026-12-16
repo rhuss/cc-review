@@ -17,6 +17,7 @@ Last updated: 2026-12-15
 | 24 | 2026-12-09 | inbox-run-context-budget | idea | - | - |
 | 25 | 2026-12-10 | implementer-handoff | active | - | - |
 | 26 | 2026-12-15 | posted-marker-modes | active | - | [#48](https://github.com/rhuss/cc-review/issues/48) |
+| 27 | 2026-12-16 | inbox-auto-modes | active | - | - |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
 

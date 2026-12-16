@@ -263,3 +263,12 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: In the walkthrough session the model wrote no message text between dialogs: the per-item briefings (items 2 to 4, later all items), the reply draft, and the recorded-choices summary appeared only inside question text or previews, although the "Briefing first, then one tool call, then the question" rule asks for message text.
 
 > Structural fixes worked where they target the dialog (the "Your instructions" quote and the recorded-choices summary in the option preview). Briefings need their own design: single-select issue and Discussion questions could carry the briefing in the recommended option's preview, but pull request questions are multi-select and have no preview. Also consider flagging an OpenCode `` !` `` note already at the item's answer, not only at the confirmation, and avoiding the duplicate "Your instructions" quote when no fit question precedes the approval request.
+
+### maintainer-queue-inbox-scope
+
+- **Source**: brainstorm
+- **Date**: 2026-12-16
+- **Reference**: brainstorm/27-inbox-auto-modes.md
+- **Summary**: inbox discovery finds only personally related items (authored, assigned, mentioned, commented, reviewed, review_requested), so a maintainer's incoming queue (all open issues and PRs, optionally label-filtered) never reaches the inbox flow; an accept/decline sweep today only exists through `issue --bulk --search` and `bulk --search`.
+
+> Widen inbox with a maintainer-queue scope: discovery over all open items or a label filter, probably a seen-since-last-run state, and its own assessment semantics (everything is attention by definition, so section 3's "who acts next" changes meaning). It should be part of any potential CI workflow, so CI can run the same maintainer sweep rather than only local runs. The execution modes from brainstorm #27 (`--auto`, `--unattended`, the `Source:` disclosure line, the kill-switch) compose with it; sequence it after specs 018 and 019.
