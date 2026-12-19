@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-12-15
+Last updated: 2026-12-19
 
 ## Sessions
 
@@ -18,6 +18,7 @@ Last updated: 2026-12-15
 | 25 | 2026-12-10 | implementer-handoff | active | - | - |
 | 26 | 2026-12-15 | posted-marker-modes | active | - | [#48](https://github.com/rhuss/cc-review/issues/48) |
 | 27 | 2026-12-16 | inbox-auto-modes | active | - | - |
+| 28 | 2026-12-19 | ci-inline-reviews | active | - | [#51](https://github.com/rhuss/cc-review/issues/51) |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
 
@@ -46,11 +47,7 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Does a network-enabled Codex in trusted checkouts widen the attack surface in ways the trust model of #05 does not cover (for example, a PR that adds a URL the tool then fetches)? (from #19)
 - How do we detect "the tool tried and failed to verify" across tools whose logs differ (Codex, CodeRabbit, Copilot)? Per-reviewer parsing notes, or a shared pattern list? (from #19)
 - Does the cross-vendor value of external tools (#13 idea 5) need its own protection, for example the Skeptic may not mark an external finding weak on judgment alone? (from #19)
-- Where does the decisive window start when the viewer never commented: at the mention, at the review request, or at the last N comments? (from #21)
-- Is 4,000 characters enough for decisive comments, or should they be uncapped up to GitHub's 65,536 limit? (from #21)
-- For PR review threads, is the decisive set every thread the viewer commented on, or only threads the viewer owns according to `reviewer_activity.py`? (from #21)
-- Does "never recommend Skip on incomplete text" get too pushy on bot-heavy threads? (from #21)
-- Should `assess_issue.py` follow the same decisive-window rule for its own shortening? (from #21)
+- `assess_issue.py` already reads comments at 4,000 characters. Should the `issue` command also lift that cap for human comments, so `issue` does not cut a comment that the inbox showed whole? (from #21)
 - Is the repository label set paged in full or capped with a coverage warning, and are 10 label events enough where bots relabel often? (from #22)
 - Do stale attention items sort by close date within `Explicit`, or by the usual update order? (from #22)
 - How strong must "the thread shows the user intends to implement it" be before "Ask for acceptance" becomes a next step? (from #22)
@@ -78,6 +75,8 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Which payloads survive the "read by code" rule in marker mode: `cc-review-scope:v1`, `cc-review-activity:v1`, `cc-review:ci:v1`? (from #26)
 - Where does the per-repository override live for repositories the user cannot commit to: in user config keyed by repository? (from #26)
 - Names of the config key, its values and the per-run flag. (from #26)
+- What evidence should CI require to link a finding to an older thread when the surrounding code has moved or the available patch is incomplete? (from #28)
+- If GitHub rejects an anchor after local validation, how should CI preserve the remaining inline comments and keep the affected finding visible without duplicating a review on retry? (from #28)
 
 ## Parked Ideas
 
