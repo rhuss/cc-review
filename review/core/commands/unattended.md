@@ -10,7 +10,10 @@ context, unavailable tools or a consequential unresolved judgment becomes
 
 - Review: prepare and check the existing review draft; publish COMMENT only.
   Other checks do not withhold publication; the publisher states their status in
-  the review. Never approve or request changes.
+  the review. Never approve or request changes. In CI, actionable findings are
+  proposed separately so the publisher can validate diff anchors and render one
+  COMMENT review with inline comments, summary fallbacks, and verified
+  continuation links.
 - Triage: no code changes; reply to bot reviewer threads only. Resolve only exact
   threads proven addressed by current code and complete conversation evidence.
   Human comments are untouched and listed under needs attention.
@@ -72,6 +75,8 @@ bulk machinery, shell tools, external reviewers or project code. Inspect all
 supplied perspectives/evidence. Do not invent missing code or claim tests ran.
 
 Proposal: `status` (completed/skipped/needs_attention), `reason`, optional `body`,
+`findings` (review only: severity, body, and optional path, line, start_line,
+prior_thread_id and evidence),
 `assessment` (issue assessments, per `templates/issue-assessment.md`),
 `replies` ({thread_id,body,resolve,evidence}),
 `files` ({path,content}). Use only the fields applicable to the operation.
