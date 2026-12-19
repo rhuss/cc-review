@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 
+_platform_script_dir() {
+  local script_path
+  if [ -n "${ZSH_VERSION:-}" ]; then
+    script_path="${(%):-%x}"
+  else
+    script_path="${BASH_SOURCE[0]}"
+  fi
+  cd -- "$(dirname -- "$script_path")" && pwd
+}
+_PLATFORM_SCRIPT_DIR="$(_platform_script_dir)"
+
 # CC_REVIEW_PLATFORM (github or gitlab), when set, names the platform instead of
 # the origin remote of the current directory; scripts that address the
 # repository explicitly (post-review.sh) set it so the current directory does
@@ -456,38 +467,8 @@ _github_fetch_reviews() {
 
 _github_parse_diff_hunks() {
   local pr_number="$1"
-
-  gh pr diff "$pr_number" 2>/dev/null | awk '
-    /^diff --git/ {
-      file = ""
-    }
-    /^\+\+\+ b\// {
-      file = substr($0, 7)
-    }
-    /^@@ / {
-      if (file != "") {
-        hunk = $3
-        sub(/^\+/, "", hunk)
-        split(hunk, parts, ",")
-        start = parts[1] + 0
-        if (parts[2] != "") {
-          count = parts[2] + 0
-        } else {
-          count = 1
-        }
-        end = start + count - 1
-        printf "%s\t%d\t%d\n", file, start, end
-      }
-    }
-  ' | jq -R -s '
-    split("\n") | map(select(length > 0)) |
-    map(split("\t") | {file: .[0], start: (.[1] | tonumber), end: (.[2] | tonumber)}) |
-    group_by(.file) |
-    map({key: .[0].file, value: map({start: .start, end: .end})}) |
-    from_entries
-  '
-
-  return $?
+  [ -n "${_PLATFORM_SCRIPT_DIR:-}" ] || return 1
+  gh pr diff "$pr_number" 2>/dev/null | python3 -B "$_PLATFORM_SCRIPT_DIR/diff_hunks.py"
 }
 
 _github_check_ci() {

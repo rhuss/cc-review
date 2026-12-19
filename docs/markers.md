@@ -147,20 +147,20 @@ on 2026-12-16.
 
 - Format: `<!-- cc-review:summary:v1 -->` and `<!-- /cc-review:summary:v1 -->` around the sticky review summary inside the status comment.
 - Surface: PR comment (CI only).
-- Reader: `ci.py read_summary` keeps the summary across status updates.
+- Reader: `ci.py read_summary` keeps a legacy summary across status updates.
 - Purpose: delimit the part of the status comment that survives updates.
-- Effect of removal: the review summary would be lost on the next status update.
+- Effect of removal: an existing legacy review summary would be lost on the next status update. New CI reviews place substantive review content in the PR review and no longer write these delimiters.
 - Marker-free behavior: not applicable (CI only; delimiters carry no payload).
-- Decision: keep.
+- Decision: keep for compatibility with status comments that already contain it; do not write new delimiters.
 - Phase: not applicable (CI only).
 - Decision date: 2026-12-16.
 
 ## cc-review:ci-result:v1
 
-- Format: `<!-- cc-review:ci-result:v1 <sha> -->` at the end of an assess reply or triage reply; triage replies also carry a separate `<!-- <sha(thread id)> -->` line until phase 3 folds it in as `thread=<sha>`. Fix commit messages also carry it until phase 3 drops it (no reader).
-- Surface: issue comment and thread reply (CI only), and fix commit messages.
+- Format: `<!-- cc-review:ci-result:v1 <sha> -->` at the end of an assess reply, triage reply or CI review body; triage replies also carry a separate `<!-- <sha(thread id)> -->` line until phase 3 folds it in as `thread=<sha>`. Fix commit messages also carry it until phase 3 drops it (no reader).
+- Surface: issue comment, thread reply and PR review body (CI only), and fix commit messages.
 - Reader: `ci.py` retry deduplication (bot author only).
-- Purpose: recognize what a retry already published.
+- Purpose: recognize what a retry already published, including a CI review on the same analyzed head after an uncertain submission response.
 - Effect of removal: a retried CI operation could post twice.
 - Marker-free behavior: not applicable (CI only); local unattended runs post no result line in either mode.
 - Decision: keep; fold the unnamed thread line into it as `thread=<sha>` and stop writing it into fix commit messages (phase 3).
