@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-12-15
+Last updated: 2026-12-19
 
 ## Sessions
 
@@ -18,6 +18,7 @@ Last updated: 2026-12-15
 | 25 | 2026-12-10 | implementer-handoff | active | - | - |
 | 26 | 2026-12-15 | posted-marker-modes | active | - | [#48](https://github.com/rhuss/cc-review/issues/48) |
 | 27 | 2026-12-16 | inbox-auto-modes | active | - | - |
+| 28 | 2026-12-19 | ci-status-signal | active | - | - |
 
 Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015).
 
@@ -78,6 +79,10 @@ Archived in `attic/`: #01, #02, #04 to #12, #14, #16, #17, #20 (specs 001 to 015
 - Which payloads survive the "read by code" rule in marker mode: `cc-review-scope:v1`, `cc-review-activity:v1`, `cc-review:ci:v1`? (from #26)
 - Where does the per-repository override live for repositories the user cannot commit to: in user config keyed by repository? (from #26)
 - Names of the config key, its values and the per-run flag. (from #26)
+- Exact check name format, and whether the green no-op paths show a check summary line (`Skipped: already reviewed at abc1234`) or nothing beyond green? (from #28)
+- Does `finish` exiting 1 stay the mechanism for red, or should the annotation step set it explicitly? (from #28)
+- Should the re-post also happen for `skipped` when it follows a needs-attention row (state recovered), so the earlier alarm gets a visible all-clear? (from #28)
+- How are older status comments found for cleanup when a repository changed `identity.bot_login`? (from #28)
 
 ## Parked Ideas
 
