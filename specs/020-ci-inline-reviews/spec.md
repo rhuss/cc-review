@@ -12,7 +12,7 @@
 
 ### Session 2026-12-19
 
-- Q: What qualifies a finding as a recurrence? → A: The reviewer identifies the same underlying behavior in current diff evidence and names the exact earlier thread. The publisher checks that the root is the same open CI-authored discussion on an earlier review. A location match or an unverified identifier is insufficient.
+- Q: What qualifies a finding as a recurrence? → A: The reviewer identifies the same underlying behavior in current diff evidence and names the exact earlier thread. The publisher checks that the root is the same open discussion on an earlier cc-review CI result, by review identity and author. A location match or an unverified identifier is insufficient.
 - Q: Which submissions may fall back after GitHub rejects an inline location? → A: Only an explicit anchor rejection permits a bounded fallback. Preserve unaffected inline findings if the rejection identifies the affected ones. Recheck the PR and existing review before resubmitting. For an indeterminate response, reconcile first and leave a retryable outcome if publication is unconfirmed.
 - Q: Which diff locations qualify for inline comments? → A: Use a new-side anchor on a changed line. A range can include surrounding context within the same hunk. If only one line remains a valid changed anchor, use that line. A deletion-only finding stays in the review body.
 
@@ -58,7 +58,7 @@ A maintainer can retry after an interruption without duplicate reviews or thread
 
 1. **Given** the review was already submitted for the analyzed head, **when** publication is retried, **then** only one review and one copy of each inline thread exist.
 2. **Given** the PR closes or changes head before publication, **when** the publisher checks the current state, **then** it withholds the stale review.
-3. **Given** GitHub definitively rejects a comment location, **when** publication recovers, **then** any unaffected comments it can still post remain inline and rejected findings remain visible in the review body.
+3. **Given** GitHub definitively rejects a comment location, **when** publication recovers, **then** identified rejected findings move to the review body and unaffected comments stay inline. When GitHub does not identify a location, the publisher can move the affected batch to the review body.
 
 ### Edge Cases
 
