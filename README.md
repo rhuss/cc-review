@@ -101,12 +101,21 @@ Once you confirm the batch, the replies run first, one at a time, through the `r
 
 You can add a one-line note in your own words to any item choice, through the free-text answer (Other in Claude Code), for example `skip, open the README PR after the run`. The tour never drafts a reply itself. A note on Reply becomes your instructions for `reply`: the tour hands it off as `reply <item url> --intent '<note>'`, and `reply` drafts from your words. A note on any other choice is a follow-up that no command receives. The confirmation shows every note, and the run's final message closes with a **Follow-ups** checklist (the item link and the note, plus any reply with a note that did not post, whose outcome is unknown, or that was only printed for you to run) right before the advice to clear the conversation, so copy it first. Notes live only in the conversation and are never written to a file.
 
+Two flags replace the per-item tour with an automatically decided plan:
+
+- `inbox --auto` builds the plan from the report's own assessments: a current review request becomes review, unresolved feedback on your own PR becomes triage, a next step of answering someone becomes a reply, a stale item becomes skip with the decision as its reason, a needs-triage or not-accepted issue becomes an assessment, and anything uncertain, manual-only, or without an applicable action becomes skip with its reason. Exactly one confirmation follows: run the plan, change a choice, or cancel. On confirmation the hand-offs run exactly like the tour's, all attention items at once: replies first, one at a time and each with its own approval, then the bulk review and triage runs, then the issues. The run ends with the **Follow-ups** checklist covering every skip and unposted reply.
+- `inbox --unattended` runs the whole sweep with no human: the same plan executes through the unattended variants of the delegated commands, in the same order. Only items whose certainty is explicit get a posted reply, drafted from the thread alone; inferred and uncertain items stay needs attention. Every comment an unattended run posts under your login carries the fixed final line `_Source: cc-review unattended run_` so readers can see it was automated; the line is never configurable and is present in both posting modes. The run ends with an outcomes report listing every attention item exactly once as posted, needs attention, or skipped, with a one-line reason each.
+
+Giving both flags behaves as `--unattended`. Every unattended entry point (the inbox, a directly invoked `reply --unattended`, and the unattended modes of review, triage, and issue) checks a per-repository kill-switch at startup, before any collection: `automation.repositories.<owner/name>.unattended: never` in `~/.cc-review/config.yml` stops the run for that repository with a one-line error. The entry is user-level, only ever disables, and exists for repositories whose rules forbid AI disclosure.
+
 | Option | Behavior |
 |--------|----------|
 | `--repo owner/name` | Select a repository explicitly, including outside a checkout. Default follows the invoking `gh` repository context. |
 | `--type pr,issue,discussion` | Select any combination; repeat to combine selections. Default: all three types. |
 | `--limit N` | Select the most recently updated items per type, from 1 to 100. Default: 10 per type. |
 | `--since YYYY-MM-DD` | Filter every selected type by its last update. |
+| `--auto` | Let cc-review record the action per attention item and ask exactly one confirmation for the whole plan. |
+| `--unattended` | Execute the plan with no human through the unattended variants of the delegated commands; ends with the outcomes report. Both flags together behave as `--unattended`. |
 | `--help` | Show collector options without contacting GitHub. |
 
 By default, PRs and issues are open, including draft PRs, with no recency cutoff. Discussions cover the last 90 days of activity, including answered and closed conversations. An explicit `--since` replaces that window and applies to all selected types.
