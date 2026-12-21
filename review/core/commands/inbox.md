@@ -436,7 +436,7 @@ An `--unattended` run executes the plan with no question, after the kill-switch 
 2. **Pull requests recorded Review** go to `review --bulk --prs <list> --unattended`, one explicit list, even for a single PR. Map the bulk run's per-PR outcomes into the outcomes report one to one. Triage items are not handed off: they are needs attention with the fixed reason of 7a.
 3. **Issues**: no issue ever records Assess in `--unattended`: an issue whose triage state is needs-triage or not accepted is needs attention with its reason, and the `issue N --unattended` hand-off never runs from an unattended inbox. Issue reply items were answered in the replies step.
 
-Without a local checkout of the target repository, the Review, Triage and Assess rows of the mapping are needs attention with that reason, while replies still run. Where the harness cannot chain a hand-off, the item is needs attention with the exact command in its reason, printed for the morning reader.
+Without a local checkout of the target repository, the Review, Triage and Assess rows of the mapping are needs attention with that reason, while replies still run. Where the harness cannot chain a hand-off, the item is needs attention with the exact command in its reason, printed for the morning reader. A delegated command that stops early (a rate-limit pause, an unfinished bulk run) ends only that command: the run continues with the remaining hand-offs, and the outcomes report records the items it did not finish as needs attention with that reason.
 
 After the last hand-off, go to [Clean Up](#8-clean-up-and-follow-ups); the run's final message is the [outcomes report](#7g-the-outcomes-report---unattended-only).
 
