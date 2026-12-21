@@ -1,0 +1,518 @@
+{
+  "schema_version": 1,
+  "repository": "acme/widget",
+  "repository_url": "https://github.com/acme/widget",
+  "host": "github.com",
+  "user": "me",
+  "collected_at": "2026-12-19T09:30:00Z",
+  "scope": {
+    "auto": true,
+    "unattended": false,
+    "types": ["pr", "issue", "discussion"],
+    "limit_per_type": 10,
+    "since": null,
+    "discussion_since": "2026-09-20",
+    "pr_issue_state": "open",
+    "discovery_limit_per_reason": 100,
+    "pr_actions": {
+      "review_mode": "default",
+      "include_review_drafts": false,
+      "include_triage_drafts": true,
+      "bulk_default_limit": 10,
+      "selection": "eligibility within collected candidates; bulk orders oldest updates first"
+    },
+    "detail_collection_timeout_seconds": 120,
+    "known_limits": [
+      "Discussion search cannot match mentions; mentioned Discussions are not discovered."
+    ],
+    "detail_bounds": {
+      "activity": 20,
+      "replies": 10,
+      "body_characters": 2000,
+      "activity_body_characters": 1000,
+      "people": 100,
+      "labels": 20,
+      "label_events": 20,
+      "linked_issues": 10,
+      "repository_labels": 500
+    }
+  },
+  "repository_context": {
+    "viewer_permission": "READ",
+    "labels": [
+      {"name": "accepted", "description": "Approved for a community PR"},
+      {"name": "inactive", "description": "No activity; closes automatically"},
+      {"name": "needs-triage", "description": "Maintainers have not triaged this yet"}
+    ],
+    "labels_total": 3,
+    "labels_complete": true
+  },
+  "sources": [
+    {
+      "type": "pr",
+      "status": "ok",
+      "discovered": 5,
+      "selected": 5,
+      "queries": [
+        {"reason": "authored", "total": 3, "incomplete": false},
+        {"reason": "review_requested", "total": 2, "incomplete": false},
+        {"reason": "reviewed", "total": 1, "incomplete": false}
+      ],
+      "warnings": []
+    },
+    {
+      "type": "issue",
+      "status": "ok",
+      "discovered": 5,
+      "selected": 5,
+      "queries": [
+        {"reason": "authored", "total": 4, "incomplete": false},
+        {"reason": "assigned", "total": 1, "incomplete": false}
+      ],
+      "warnings": []
+    },
+    {
+      "type": "discussion",
+      "status": "ok",
+      "discovered": 1,
+      "selected": 1,
+      "queries": [
+        {"reason": "commented", "total": 1, "incomplete": false}
+      ],
+      "warnings": []
+    }
+  ],
+  "items": [
+    {
+      "id": "PR_201",
+      "type": "pr",
+      "number": 201,
+      "title": "Add a per-host retry budget",
+      "url": "https://github.com/acme/widget/pull/201",
+      "author": "lee",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-18T18:02:00Z",
+      "reasons": ["review_requested"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
+      "detail": {
+        "body": "Hosts with different limits need their own retry budget.",
+        "headRefOid": "b1c2d3e4f5",
+        "comments": {"nodes": []}
+      },
+      "assessment": {
+        "host": "github.com",
+        "repository": "acme/widget",
+        "number": 201,
+        "user": "me",
+        "review": {
+          "eligible": true,
+          "role": "reviewer",
+          "reason": "Outstanding personal or team review request",
+          "evidence": [{"kind": "review-request", "reasons": ["review_requested"]}],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": null
+        },
+        "triage": {
+          "eligible": false,
+          "role": "reviewer",
+          "reason": "No fresh owned unresolved cc-review activity",
+          "evidence": [],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": "no-reviewer-activity"
+        }
+      }
+    },
+    {
+      "id": "PR_202",
+      "type": "pr",
+      "number": 202,
+      "title": "Fix the flaky widget test",
+      "url": "https://github.com/acme/widget/pull/202",
+      "author": "me",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-18T16:45:00Z",
+      "reasons": ["authored"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
+      "detail": {
+        "body": "The widget test flakes under load.",
+        "headRefOid": "9f8e7d6c5b",
+        "comments": {
+          "nodes": [
+            {
+              "author": {"login": "review-bot", "__typename": "Bot"},
+              "url": "https://github.com/acme/widget/pull/202#issuecomment-301",
+              "body": "The retry loop should release the lock before sleeping.",
+              "createdAt": "2026-12-18T16:40:00Z",
+              "updatedAt": "2026-12-18T16:40:00Z"
+            }
+          ]
+        }
+      },
+      "assessment": {
+        "host": "github.com",
+        "repository": "acme/widget",
+        "number": 202,
+        "user": "me",
+        "review": {
+          "eligible": false,
+          "role": "author",
+          "reason": "Author's own pull request",
+          "evidence": [],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": "own-pr"
+        },
+        "triage": {
+          "eligible": true,
+          "role": "author",
+          "reason": "Unresolved actionable feedback on your own pull request",
+          "evidence": [{"kind": "reviewer-comment", "reasons": ["authored"]}],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": null
+        }
+      }
+    },
+    {
+      "id": "PR_203",
+      "type": "pr",
+      "number": 203,
+      "title": "Refactor the retry loop",
+      "url": "https://github.com/acme/widget/pull/203",
+      "author": "lee",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-18T15:20:00Z",
+      "reasons": ["review_requested", "reviewed"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
+      "detail": {
+        "body": "Splits the retry loop into host-specific budgets.",
+        "headRefOid": "1a2b3c4d5e",
+        "comments": {"nodes": []}
+      },
+      "assessment": {
+        "host": "github.com",
+        "repository": "acme/widget",
+        "number": 203,
+        "user": "me",
+        "review": {
+          "eligible": true,
+          "role": "reviewer",
+          "reason": "Outstanding personal or team review request",
+          "evidence": [{"kind": "review-request", "reasons": ["review_requested"]}],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": null
+        },
+        "triage": {
+          "eligible": true,
+          "role": "reviewer",
+          "reason": "Owned unresolved cc-review findings on another author's pull request",
+          "evidence": [{"kind": "reviewer-comment", "reasons": ["reviewed"]}],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": null
+        }
+      }
+    },
+    {
+      "id": "PR_204",
+      "type": "pr",
+      "number": 204,
+      "title": "Migrate to widgets v2",
+      "url": "https://github.com/acme/widget/pull/204",
+      "author": "lee",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-17T11:00:00Z",
+      "reasons": ["review_requested"],
+      "context_complete": false,
+      "warnings": ["review: could not read the full thread before the deadline"],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [],
+      "linked_issues_complete": true,
+      "detail": {
+        "body": "Migration notes are in the wiki.",
+        "headRefOid": "0f9e8d7c6b",
+        "comments": {"nodes": []}
+      },
+      "assessment": {
+        "host": "github.com",
+        "repository": "acme/widget",
+        "number": 204,
+        "user": "me",
+        "review": {
+          "eligible": true,
+          "role": "reviewer",
+          "reason": "Outstanding personal or team review request",
+          "evidence": [{"kind": "review-request", "reasons": ["review_requested"]}],
+          "uncertain": true,
+          "complete": false,
+          "exclusion": null
+        },
+        "triage": {
+          "eligible": false,
+          "role": "reviewer",
+          "reason": "No fresh owned unresolved cc-review activity",
+          "evidence": [],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": "no-reviewer-activity"
+        }
+      }
+    },
+    {
+      "id": "PR_205",
+      "type": "pr",
+      "number": 205,
+      "title": "Document the retry budget",
+      "url": "https://github.com/acme/widget/pull/205",
+      "author": "me",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-16T09:10:00Z",
+      "reasons": ["authored"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "linked_issues": [
+        {
+          "number": 220,
+          "url": "https://github.com/acme/widget/issues/220",
+          "state": "OPEN",
+          "repository": "acme/widget",
+          "same_repository": true,
+          "labels": [],
+          "labels_complete": true
+        }
+      ],
+      "linked_issues_complete": true,
+      "detail": {
+        "body": "Documents the retry budget knobs. Closes #220.",
+        "headRefOid": "7a8b9c0d1e",
+        "comments": {"nodes": []}
+      },
+      "assessment": {
+        "host": "github.com",
+        "repository": "acme/widget",
+        "number": 205,
+        "user": "me",
+        "review": {
+          "eligible": false,
+          "role": "author",
+          "reason": "Author's own pull request",
+          "evidence": [],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": "own-pr"
+        },
+        "triage": {
+          "eligible": false,
+          "role": "author",
+          "reason": "No unresolved actionable feedback",
+          "evidence": [],
+          "uncertain": false,
+          "complete": true,
+          "exclusion": "no-reviewer-activity"
+        }
+      }
+    },
+    {
+      "id": "I_210",
+      "type": "issue",
+      "number": 210,
+      "title": "Widget crashes on import",
+      "url": "https://github.com/acme/widget/issues/210",
+      "author": "sam",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-18T17:30:00Z",
+      "reasons": ["mentioned", "commented"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": {
+        "body": "Importing widget fails with a missing symbol.",
+        "comments": {
+          "nodes": [
+            {
+              "author": {"login": "sam", "__typename": "User"},
+              "url": "https://github.com/acme/widget/issues/210#issuecomment-401",
+              "body": "@me you touched this in the last release, is the helper still exported?",
+              "createdAt": "2026-12-18T17:25:00Z",
+              "updatedAt": "2026-12-18T17:25:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "I_211",
+      "type": "issue",
+      "number": 211,
+      "title": "Make the timeout configurable",
+      "url": "https://github.com/acme/widget/issues/211",
+      "author": "me",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-01T08:17:03Z",
+      "reasons": ["authored"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [
+        {
+          "name": "inactive",
+          "description": "No activity; closes automatically",
+          "added_at": "2026-12-01T08:17:03Z",
+          "added_by": "stale-bot",
+          "added_by_type": "Bot"
+        }
+      ],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": {
+        "body": "The fixed timeout is too short for CI runs.",
+        "comments": {
+          "nodes": [
+            {
+              "author": {"login": "stale-bot", "__typename": "Bot"},
+              "url": "https://github.com/acme/widget/issues/211#issuecomment-411",
+              "body": "This issue has had no recent activity. It may be closed in 14 days if no further activity occurs.",
+              "createdAt": "2026-12-01T08:17:02Z",
+              "updatedAt": "2026-12-01T08:17:02Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "I_212",
+      "type": "issue",
+      "number": 212,
+      "title": "Support custom widget themes",
+      "url": "https://github.com/acme/widget/issues/212",
+      "author": "kim",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-15T10:00:00Z",
+      "reasons": ["assigned"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [
+        {
+          "name": "needs-triage",
+          "description": "Maintainers have not triaged this yet",
+          "added_at": "2026-12-15T09:55:00Z",
+          "added_by": "maintainer",
+          "added_by_type": "User"
+        }
+      ],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": {
+        "body": "Users want to theme widgets per tenant.",
+        "comments": {"nodes": []}
+      }
+    },
+    {
+      "id": "I_213",
+      "type": "issue",
+      "number": 213,
+      "title": "Add a health endpoint",
+      "url": "https://github.com/acme/widget/issues/213",
+      "author": "me",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-14T14:00:00Z",
+      "reasons": ["authored"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": {
+        "body": "I plan to implement this after the retry work lands.",
+        "comments": {"nodes": []}
+      }
+    },
+    {
+      "id": "I_214",
+      "type": "issue",
+      "number": 214,
+      "title": "Widget leaks handles on reload",
+      "url": "https://github.com/acme/widget/issues/214",
+      "author": "sam",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-13T12:00:00Z",
+      "reasons": ["mentioned"],
+      "context_complete": false,
+      "warnings": ["issue #214: Could not read conversation: detail collection deadline reached."],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": null
+    },
+    {
+      "id": "D_230",
+      "type": "discussion",
+      "number": 230,
+      "title": "Retry budget defaults",
+      "url": "https://github.com/acme/widget/discussions/230",
+      "author": "lee",
+      "state": "OPEN",
+      "is_draft": false,
+      "updated_at": "2026-12-18T14:00:00Z",
+      "reasons": ["commented"],
+      "context_complete": true,
+      "warnings": [],
+      "labels": [],
+      "labels_complete": true,
+      "label_events_complete": true,
+      "detail": {
+        "body": "What should the default retry budget be?",
+        "isAnswered": false,
+        "comments": {
+          "nodes": [
+            {
+              "author": {"login": "lee", "__typename": "User"},
+              "url": "https://github.com/acme/widget/discussions/230#discussioncomment-77",
+              "body": "@me you set the last default, what do you think about 30 seconds?",
+              "createdAt": "2026-12-18T13:55:00Z",
+              "updatedAt": "2026-12-18T13:55:00Z"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "warnings": []
+}

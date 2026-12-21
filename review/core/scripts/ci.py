@@ -43,6 +43,12 @@ OWN_CHECK_PREFIX = 'cc-review / '  # check runs of the managed caller job `cc-re
 STATUS_PREFIX = '<!-- cc-review:ci:v1 '
 SUMMARY_START = '<!-- cc-review:summary:v1 -->'
 SUMMARY_END = '<!-- /cc-review:summary:v1 -->'
+# Disclosure appended to the reply of a local unattended issue assessment (the
+# `issue N --unattended` path passes --run-kind local-unattended). Fixed wording,
+# never configurable; CI dispatch requests never carry the run kind, so CI
+# output is byte-for-byte unchanged.
+DISCLOSURE_LINE = '_Source: cc-review unattended run_'
+RUN_KINDS = ('local-unattended',)
 REVIEW_HINT = 'Available on demand: comment `/cc-review review` to start a review.'
 FIXED_PREFIX = '<!-- cc-review:fixed:v1 '
 # Caller triggers added after v1.8; `update` inserts missing ones after issue_comment.
@@ -627,7 +633,7 @@ def result_marker(request):
 
 
 class Coordinator:
-    def __init__(self, api, repo, config, run_id, run_url, mode=None):
+    def __init__(self, api, repo, config, run_id, run_url, mode=None, run_kind=''):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo): raise CIError('Invalid repository identity.')
         self.api, self.repo, self.config = api, repo, config
         self.run_id, self.run_url = str(run_id), run_url
@@ -636,6 +642,9 @@ class Coordinator:
         # CI always posts markers and ignores any --mode argument; a local run follows the resolved mode.
         self.ci = os.environ.get('GITHUB_ACTIONS') == 'true'
         self.mode = 'markers' if self.ci else (mode if mode in ('marker-free', 'markers') else 'markers')
+        # 'local-unattended' marks a local run posting under the user's login without approval;
+        # never set under GITHUB_ACTIONS, so the disclosure line can never reach CI output.
+        self.run_kind = '' if self.ci else (run_kind or '')
         self.record_warning = None
         self._permission = None
 
@@ -893,6 +902,11 @@ class Coordinator:
                   and self._viewer_permission() in ('TRIAGE', 'WRITE', 'MAINTAIN', 'ADMIN'))
         rendered = assessment.render(proposal['body'], proposal['assessment'], self.config['labels'],
                                      self.mode, assessment_marker=marker)
+        if self.run_kind == 'local-unattended':
+            # Disclosure for a comment posted without a human approving the text: appended as the
+            # final line, separated by a blank line, after the assessment rendering (and its
+            # optional hidden marker). Present in both posting modes; CI output never carries it.
+            rendered = rendered.rstrip() + '\n\n' + DISCLOSURE_LINE
         labels = [self.config['labels'][proposal['assessment']['recommendation']]]
         comments = [{'id': c.get('id'), 'url': c.get('html_url'),
                      'author': ((c.get('user') or {}).get('login')),
@@ -1423,6 +1437,9 @@ def main(argv=None):
     parser.add_argument('--result')
     parser.add_argument('--mode', choices=('marker-free', 'markers'),
                         help='the posting mode posting_mode.py resolved (ignored under GITHUB_ACTIONS)')
+    parser.add_argument('--run-kind', choices=RUN_KINDS,
+                        help="marks a local unattended run: 'local-unattended' appends the unattended "
+                             'disclosure line to the posted reply (never used by CI dispatch)')
     parser.add_argument('--ref', help='immutable integration commit SHA')
     parser.add_argument('--root', default='.')
     parser.add_argument('--remove', action='store_true')
@@ -1438,7 +1455,8 @@ def main(argv=None):
         summary_lines(header)
     run_id = os.environ.get('GITHUB_RUN_ID', 'local')
     run_url = f'https://github.com/{args.repo}/actions/runs/{run_id}'
-    coordinator = Coordinator(api, args.repo, config, run_id, run_url, mode=args.mode)
+    coordinator = Coordinator(api, args.repo, config, run_id, run_url, mode=args.mode,
+                               run_kind=args.run_kind or '')
     directory = Path(args.work_dir).resolve()
     if args.command == 'select':
         event = json.loads(Path(args.event_file).read_text())

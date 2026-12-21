@@ -23,6 +23,8 @@ After the bulk dispatch above and before any interactive steps, if `--unattended
 is present without `--bulk`/`--resume` (and without the bulk-only flags, which
 the bulk dispatch already handled), read and execute
 `commands/unattended.md` from the resolved core directory and return.
+Its startup kill-switch check runs before any collection or read: on refusal
+the run stops with the resolver's one `Error:` line.
 Its fixed policy overrides preview, confirmation and no-publishing boundaries
 for this explicit unattended invocation. An explicit item target is required.
 

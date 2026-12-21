@@ -4,7 +4,8 @@
 Deterministic half of the reply command (commands/reply.md); the assistant
 drafts and the user approves, this script does everything else:
 
-  reply.py collect TARGET [--repo owner/name] [--draft-file PATH] [--since TIME] [--ignore-author LOGIN]...
+  reply.py collect TARGET [--repo owner/name] [--draft-file PATH] [--since TIME] [--unattended]
+                       [--ignore-author LOGIN]...
   reply.py refresh --run-dir DIR
   reply.py post    --run-dir DIR --body-file DIR/reply.md|DIR/draft.md [--reply-to-url URL]
                    [--accept FINGERPRINT] [--ignore-author LOGIN]...
@@ -15,6 +16,13 @@ comment anchor). collect writes snapshot.json to a new private directory under
 $TMPDIR (else /tmp), outside the invoking checkout. Every subcommand prints one
 JSON line on standard output (usage errors print to standard error instead).
 Thread bodies are never printed; titles and change excerpts are untrusted text.
+
+--unattended runs the fixed unattended policy of commands/reply.md: collect
+refuses it together with --draft-file, runs the unattended kill-switch gate
+(posting_mode.py unattended-gate) before any thread read, and records it in the
+snapshot; post then appends the disclosure line "_Source: cc-review unattended
+run_" as the final line of the posted comment, after the mechanical body fixes
+and only in unattended runs.
 
 Exit codes: 0 success (collected, fresh, posted, already-posted), 1 error,
 2 usage error, 3 changed since the baseline read (nothing posted), 4 the
@@ -58,6 +66,9 @@ URL_SECTIONS = {"issue": "issues", "pr": "pull", "discussion": "discussions"}
 MAX_NUMBER = 2 ** 31 - 1
 ACCEPTED = ("Use issue#N, pr#N, discussion#N, or the item URL "
             "(.../issues/N, .../pull/N or .../discussions/N).")
+# Disclosure appended to comments this run posts without a human approving the
+# text (unattended runs only). Fixed wording, never configurable (FR-012).
+DISCLOSURE_LINE = "_Source: cc-review unattended run_"
 TRIAGE = ("Inline review comments and review threads are answered with triage, not reply. "
           "To answer the pull request conversation, use pr#N or the .../pull/N URL.")
 
@@ -414,6 +425,26 @@ def resolve_repository(github, parsed, repo_arg):
                              + repository + " on " + host + " (renamed or moved?). Use the item's current URL.")
     github.host = host
     return repository
+
+
+def _unattended_gate(parsed, repo_arg, resolved):
+    """Stop an unattended run when the target repository's kill-switch is set.
+
+    With resolved=None the gate runs on the repository the arguments already
+    name (the item URL, else the --repo value), before any network call; a
+    typed target without --repo returns here and is gated on the resolved
+    repository by the caller, still before any thread read. Refusals carry
+    the resolver's one Error: line verbatim.
+    """
+    repository = resolved
+    if repository is None:
+        repository = (parsed["owner"] + "/" + parsed["repo"]) if parsed["kind"] == "url" else repo_arg
+        if not repository:
+            return
+    try:
+        posting_mode.unattended_gate(repository)
+    except posting_mode.PostingModeError as exc:
+        raise ReplyError("Error: " + str(exc)) from exc
 
 
 def resolve_type(github, repository, parsed):
@@ -907,17 +938,24 @@ def collect(args, github):
         except OSError as exc:
             raise ReplyError("Cannot read the draft file: " + clean_text(str(exc))) from exc
     check_repo_agreement(parsed, args.repo)
+    if args.unattended:
+        # Before any network call, whenever the arguments already name the repository.
+        _unattended_gate(parsed, args.repo, None)
     try:
         run_dir = Path(snapshot_directory(SNAPSHOT_PREFIX))
     except InboxError as exc:
         raise ReplyError(str(exc)) from exc
     try:
         repository = resolve_repository(github, parsed, args.repo)
+        if args.unattended:
+            # Typed target without --repo: gate on the resolved repository, before any thread read.
+            _unattended_gate(parsed, args.repo, repository)
         kind = resolve_type(github, repository, parsed)
         live = read_thread(github, repository, kind, parsed["number"], since=args.since)
         snapshot = build_snapshot(github.host, repository, live, anchor=parsed.get("anchor"),
                                   since=args.since, ignored=args.ignore_author)
         snapshot["posting_flag"] = "markers" if args.markers else ("marker-free" if args.no_markers else None)
+        snapshot["unattended"] = bool(args.unattended)
         write_json(run_dir / SNAPSHOT_FILE, snapshot)
         if draft is not None:
             write_private(run_dir / "draft.md", draft, replace=False)
@@ -941,6 +979,7 @@ def refresh(args, github):
     if live["id"] != target["id"]:
         raise ReplyError("The item is not the one read before; start reply again.")
     fresh = build_snapshot(snapshot["host"], snapshot["repository"], live, anchor=target.get("anchor"))
+    fresh["unattended"] = bool(snapshot.get("unattended"))
     write_json(run_dir / SNAPSHOT_FILE, fresh)
     return 0, summary(run_dir, fresh)
 
@@ -1141,6 +1180,11 @@ def _post(args, github, run_dir, snapshot):
     except (OSError, UnicodeError) as exc:
         raise ReplyError("Cannot read the body file: " + clean_text(str(exc))) from exc
     body, dashes, normalized = prepare_body(text)
+    if snapshot.get("unattended"):
+        # Disclosure for a comment posted without a human approving the text: appended
+        # here, after the mechanical fixes and never in the draft, as the final line,
+        # separated by a blank line. Interactive posts never carry it.
+        body = body + "\n\n" + DISCLOSURE_LINE
     if len(body) > GITHUB_BODY_LIMIT:
         raise ReplyError("The reply has " + format(len(body), ",") + " characters; GitHub accepts at most "
                          + format(GITHUB_BODY_LIMIT, ",") + ". Shorten it.")
@@ -1326,6 +1370,9 @@ def parse_args(argv):
                      help="posting mode flag of the invocation; reply.py itself ignores it")
     sub.add_argument("--no-markers", action="store_true",
                      help="posting mode flag of the invocation; reply.py itself ignores it")
+    sub.add_argument("--unattended", action="store_true",
+                     help="run the fixed unattended policy: kill-switch gate before any read,"
+                          " disclosure line on the posted comment; excludes --draft-file")
     ignore(sub)
     for name, text in (("refresh", "read the thread again and replace the baseline"),
                        ("check", "diagnostic: compare the live thread with the baseline; never writes")):
@@ -1344,6 +1391,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if getattr(args, "markers", False) and getattr(args, "no_markers", False):
         parser.error("use either --markers or --no-markers, not both.")
+    if getattr(args, "unattended", False) and getattr(args, "draft_file", None) is not None:
+        parser.error("--unattended and --draft-file exclude each other: the draft comes from the thread alone.")
     if getattr(args, "repo", None) is not None and (not re.fullmatch(REPO_PATTERN, args.repo)
                                                      or args.repo.split("/")[1] in (".", "..")):
         parser.error("--repo must be owner/name")
