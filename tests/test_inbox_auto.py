@@ -195,6 +195,27 @@ class DisclosureSafe(unittest.TestCase):
         # A literal <!-- inside a closed code fence is code, not a comment.
         self.assertTrue(self.pm.disclosure_safe("Example:\n\n```\n<!-- not a comment\n```\n"))
 
+    def test_inline_code_hides_a_comment_marker_from_the_balance_check(self):
+        # A literal <!-- inside an inline code span is code, not a comment; the
+        # reply explaining comment syntax must not be refused.
+        self.assertTrue(self.pm.disclosure_safe("Use `<!--` to start a comment and `-->` to end one."))
+
+    def test_a_lookalike_line_does_not_close_a_fence(self):
+        # A single backtick line is content, not a closing fence; the fence stays
+        # open and would swallow the appended line.
+        self.assertFalse(self.pm.disclosure_safe("```\ncode\n`inline`\nstill code"))
+
+    def test_a_closer_with_trailing_text_is_content(self):
+        self.assertFalse(self.pm.disclosure_safe("```\ncode\n``` end\nstill code"))
+
+    def test_a_longer_opener_needs_a_longer_closer(self):
+        self.assertFalse(self.pm.disclosure_safe("````\ncode\n```\nstill code"))
+        self.assertTrue(self.pm.disclosure_safe("````\ncode\n````\ndone"))
+
+    def test_tilde_fences(self):
+        self.assertTrue(self.pm.disclosure_safe("~~~\ncode\n~~~\ndone"))
+        self.assertFalse(self.pm.disclosure_safe("~~~\ncode"))
+
     def test_non_text_is_not_safe(self):
         self.assertFalse(self.pm.disclosure_safe(None))
 

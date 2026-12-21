@@ -54,15 +54,19 @@ def disclosure_safe(body):
     """
     if not isinstance(body, str):
         return False
-    fence_char, masked = None, []
+    fence_char, fence_len, masked = None, 0, []
+    closer_pattern = None
     for line in body.split('\n'):
         if fence_char is None:
             match = _FENCE_OPEN.match(line)
             if match:
-                fence_char = match.group(2)[0]
+                fence_char, fence_len = match.group(2)[0], len(match.group(2))
+                closer_pattern = re.compile(r'^ {0,3}' + re.escape(fence_char) + '{%d,}[ \t]*$' % fence_len)
                 masked.append('')
                 continue
-        elif line.strip().startswith(fence_char):
+        elif closer_pattern.match(line):
+            # A closing fence: only the same character, at least the opener's
+            # length, at most trailing whitespace. Anything else stays inside.
             fence_char = None
             masked.append('')
             continue
@@ -70,6 +74,10 @@ def disclosure_safe(body):
     if fence_char is not None:
         return False  # an unclosed fence would keep the appended line inside code
     text = '\n'.join(masked)
+    # Inline code spans are code too: a literal <!-- inside backticks is text, not a
+    # comment. Indented code blocks remain counted (fail-closed: a spurious refusal
+    # is safe, a hidden disclosure is not).
+    text = re.sub(r'`[^`\n]*`', lambda match: ' ' * len(match.group(0)), text)
     return text.count('<!--') <= text.count('-->')
 
 # Markers a command that is not converted yet still posts in marker-free mode

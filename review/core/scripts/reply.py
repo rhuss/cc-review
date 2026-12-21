@@ -1201,12 +1201,15 @@ def _post(args, github, run_dir, snapshot):
         raise ReplyError("The reply has " + format(len(body), ",") + " characters; GitHub accepts at most "
                          + format(GITHUB_BODY_LIMIT, ",") + ". Shorten it.")
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    # Duplicate and attempt matching uses the body with the disclosure line removed
-    # as well, so an unattended post recognizes the same text an interactive run
-    # posted or attempted, and the other way around.
-    dedup_body = body
+    # Duplicate and attempt matching spans posting modes: an unattended post carries
+    # the disclosure line, an interactive post of the same text does not, so each
+    # mode also matches the other mode's recorded form of the same body.
     if snapshot.get("unattended") and body.endswith("\n\n" + DISCLOSURE_LINE):
-        dedup_body = body[:-(len(DISCLOSURE_LINE) + 2)]
+        dedup_variants = (body, body[:-(len(DISCLOSURE_LINE) + 2)])
+    elif not snapshot.get("unattended"):
+        dedup_variants = (body, body + "\n\n" + DISCLOSURE_LINE)
+    else:
+        dedup_variants = (body,)
     reply_to = resolve_parent(snapshot, args.reply_to_url) if args.reply_to_url else None
     github.host = snapshot["host"]
     record = _record_of(snapshot)
@@ -1214,15 +1217,18 @@ def _post(args, github, run_dir, snapshot):
     mode = _record_mode(snapshot)
     body_hashes = set()
     if surface is not None:
-        for candidate in (body, dedup_body):
+        for candidate in dedup_variants:
             body_hashes.add(hashlib.sha256(local_record.normalize(candidate).encode("utf-8")).hexdigest())
-        record_hash = sorted(body_hashes)[0]
+        # record_hash stays the hash of the body this run sends (what record.begin
+        # stores, and what the finish and abandon filters below match); body_hashes
+        # widens attempt matching across posting modes.
+        record_hash = hashlib.sha256(local_record.normalize(body).encode("utf-8")).hexdigest()
     else:
         record_hash = None
     if record is not None and surface is not None:
         # A post of exactly this body on this item, recorded on this machine: never send again (FR-010).
         found_post = None
-        for candidate in (body, dedup_body):
+        for candidate in dedup_variants:
             found_post = record.posted(item_id, surface, candidate)
             if found_post is not None:
                 break

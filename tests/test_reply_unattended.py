@@ -445,6 +445,33 @@ class DisclosureLine(UnattendedReplyTestCase):
         self.assertEqual("already-posted", summary["status"])
         self.assertEqual([], self.calls())
 
+    def test_a_body_posted_unattended_is_not_reposted_interactively(self):
+        # The other direction: the interactive post recognizes the disclosed form.
+        _, run_dir = self.collect_unattended()
+        self.post(run_dir, "Identical answer text.\n")
+        interactive = self.run_json("collect", "https://github.com/acme/widget/issues/210")
+        summary = self.run_json("post", "--run-dir", str(interactive["run_dir"]),
+                                "--body-file", str(self.write_body(interactive["run_dir"],
+                                                                   "Identical answer text.\n")))
+        self.assertEqual("already-posted", summary["status"])
+        self.assertEqual([], self.calls())
+
+    def test_a_successful_unattended_post_closes_its_record_attempt(self):
+        # The record's own attempt must finish and a posts entry must exist, so a
+        # later differently-worded unattended reply is judged on its own merits
+        # instead of tripping the overlap protection.
+        _, run_dir = self.collect_unattended()
+        self.post(run_dir)
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import local_record
+        finally:
+            sys.path.pop(0)
+        record = local_record.open_record("github.com", "acme/widget", "maint")
+        self.assertEqual([], record.open_attempts("issue/210", "issue-comment"))
+        self.assertIsNotNone(record.posted("issue/210", "issue-comment",
+                                           "Thanks, the fix is in the next release.\n\n" + DISCLOSURE))
+
 
 class LocalAssessRunKind(unittest.TestCase):
     """The ci.py run-kind gate: only local-unattended appends the disclosure line."""
