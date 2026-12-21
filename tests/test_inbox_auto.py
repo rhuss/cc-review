@@ -161,6 +161,43 @@ class KillSwitchTests(TempHome):
         self.assertEqual(2, result.returncode)
         self.assertEqual("Error: repository must be owner/name.\n", result.stderr)
 
+    def test_an_unreadable_user_config_is_a_config_error(self):
+        # The gate never returns an exit code its callers leave unspecified: an
+        # unreadable config (here: invalid YAML) is a config error, exit 2.
+        self.write_user_config("automation: [broken\n")
+        result = self.gate("--repo", "acme/widget")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("cannot read ~/.cc-review/config.yml", result.stderr)
+
+
+class DisclosureSafe(unittest.TestCase):
+    """posting_mode.disclosure_safe: the unattended line must render visibly."""
+
+    def setUp(self):
+        self.pm = load_script(POSTING_MODE, "posting_mode_test_module")
+
+    def test_a_plain_body_is_safe(self):
+        self.assertTrue(self.pm.disclosure_safe("Thanks, fixed in the next release."))
+
+    def test_a_closed_code_fence_is_safe(self):
+        self.assertTrue(self.pm.disclosure_safe("Config:\n\n```\nkey: value\n```\n"))
+
+    def test_an_unclosed_code_fence_is_not_safe(self):
+        self.assertFalse(self.pm.disclosure_safe("Config:\n\n```\nkey: value\n"))
+
+    def test_an_unbalanced_html_comment_is_not_safe(self):
+        self.assertFalse(self.pm.disclosure_safe("See below\n<!-- an aside that never ends\n"))
+
+    def test_a_balanced_html_comment_is_safe(self):
+        self.assertTrue(self.pm.disclosure_safe("See below\n<!-- an aside -->\nDone."))
+
+    def test_a_fence_hides_a_comment_from_the_balance_check(self):
+        # A literal <!-- inside a closed code fence is code, not a comment.
+        self.assertTrue(self.pm.disclosure_safe("Example:\n\n```\n<!-- not a comment\n```\n"))
+
+    def test_non_text_is_not_safe(self):
+        self.assertFalse(self.pm.disclosure_safe(None))
+
 
 class MappingFixture(unittest.TestCase):
     """The fixture carries every mapping row's inputs (research R-007, T010)."""
@@ -290,6 +327,23 @@ class CommandContract(unittest.TestCase):
     def test_outcomes_vocabulary(self):
         self.assertIn("`posted`, `needs attention`, `skipped`", self.body)
         self.assertIn("**Outcomes**", self.body)
+        self.assertIn("A plan line recorded as Skip therefore becomes an outcome of needs attention", self.body)
+
+    def test_empty_attention_group_ends_as_today(self):
+        self.assertIn("An empty attention group builds no plan", self.body)
+
+    def test_acceptance_request_splits_by_mode(self):
+        self.assertIn("Reply in `--auto`; needs attention in `--unattended`", self.body)
+
+    def test_triage_row_covers_both_roles(self):
+        self.assertIn("The shared assessment says the PR is triage-eligible", self.body)
+
+    def test_the_confirmation_honors_the_opencode_note_guard(self):
+        self.assertIn("while any Reply note contains that form, offer only **Change a choice** and **Cancel**",
+                      self.body)
+
+    def test_the_collector_runs_the_gate_itself(self):
+        self.assertIn("The collector runs the same gate itself", self.body)
 
     def test_certainty_gates_the_auto_posted_reply(self):
         self.assertIn("Only `Explicit` items may receive an auto-posted reply", self.body)

@@ -5609,12 +5609,18 @@ test_inbox_mode_contract() {
     'both flags behaves as `--unattended`'
   assert_contains "inbox.md gates unattended runs before collection" "$body" \
     'unattended-gate --repo'
+  assert_contains "inbox.md stops on any non-zero gate exit" "$body" \
+    'Any other exit stops the run before any collection or read'
   assert_contains "inbox.md documents the mapping rules" "$body" \
     '### 7a. Mapping rules'
+  assert_contains "inbox.md maps both triage roles" "$body" \
+    'The shared assessment says the PR is triage-eligible'
   assert_contains "inbox.md documents the confirmation options" "$body" \
     '**Run these**, **Change a choice** and **Cancel**'
   assert_contains "inbox.md documents the outcomes vocabulary" "$body" \
     '`posted`, `needs attention`, `skipped`'
+  assert_contains "inbox.md documents the empty-group rule" "$body" \
+    'An empty attention group builds no plan'
   assert_contains "inbox.md documents the disclosure hand-off to reply" "$body" \
     'reply <item url> --unattended'
   body="$(cat "$ROOT/review/core/commands/unattended.md")"

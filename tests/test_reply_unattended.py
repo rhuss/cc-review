@@ -101,6 +101,9 @@ if operation.startswith("ReplyThread_"):
     if kind == "discussion":
         node.pop("state", None)
     emit({"data": {"viewer": {"login": viewer}, "repository": {"isArchived": False, found.group(1): node}}})
+if operation == "ReplyDuplicateSearch":
+    nodes = threads.get("issue", {}).get("comments", {}).get("nodes", [])
+    emit({"data": {"node": {"__typename": "Item", "comments": {"nodes": nodes}}}})
 if operation == "ReplyComment":
     emit({"data": {"addComment": {"commentEdge": {"node": {
         "url": "https://github.com/acme/widget/issues/210#issuecomment-999"}}}}})
@@ -242,10 +245,25 @@ class UnattendedReplyTestCase(unittest.TestCase):
         run_dir = Path(summary["run_dir"])
         return summary, run_dir
 
-    def post(self, run_dir, body="Thanks, the fix is in the next release.\n"):
+    def write_body(self, run_dir, body):
         body_file = Path(run_dir) / "reply.md"
         body_file.write_text(body)
-        return self.run_json("post", "--run-dir", str(run_dir), "--body-file", str(body_file))
+        return body_file
+
+    def post(self, run_dir, body="Thanks, the fix is in the next release.\n"):
+        return self.run_json("post", "--run-dir", str(run_dir),
+                             "--body-file", str(self.write_body(run_dir, body)))
+
+    def seed_foreign_attempt(self, body="Another run's differently worded answer."):
+        """An overlapping run's open attempt on the same item, with a different body."""
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import local_record
+        finally:
+            sys.path.pop(0)
+        record = local_record.open_record("github.com", "acme/widget", "maint")
+        record.begin("issue/210", "issue-comment", body,
+                     command="reply", run_id="other-run", mode="marker-free")
 
 
 class ArgumentExclusions(UnattendedReplyTestCase):
@@ -303,6 +321,17 @@ class KillSwitch(UnattendedReplyTestCase):
         self.assertEqual([], self.calls())
         self.assertIn("unattended must be never", result.stdout)
 
+    def test_refuses_a_typed_target_without_repo_before_any_thread_read(self):
+        # The ordinary direct invocation from inside a checkout: the gate runs on the
+        # repository the gh context resolves, before any thread read.
+        self.write_user_config("automation:\n  repositories:\n    acme/widget:\n      unattended: never\n")
+        result = self.run_cli("collect", "issue#210", "--unattended")
+        self.assertEqual(1, result.returncode)
+        calls = self.calls()
+        self.assertEqual(1, len(calls))
+        self.assertEqual(["repo", "view"], calls[0][:2])
+        self.assertIn("unattended posting is disabled", result.stdout)
+
     def test_an_allowed_repository_collects(self):
         self.write_user_config("automation:\n  repositories:\n    other/repo:\n      unattended: never\n")
         summary, _ = self.collect_unattended()
@@ -358,6 +387,64 @@ class DisclosureLine(UnattendedReplyTestCase):
         posted_file = Path(posted["posted_file"])
         self.assertTrue(posted_file.read_text().endswith("\n\n" + DISCLOSURE))
 
+    def test_refresh_keeps_the_disclosure(self):
+        # A Revise-equivalent refresh carries the run mode into the new snapshot,
+        # so a refreshed unattended post still discloses.
+        _, run_dir = self.collect_unattended()
+        refreshed = self.run_json("refresh", "--run-dir", str(run_dir))
+        snapshot = json.loads(Path(refreshed["snapshot"]).read_text())
+        self.assertTrue(snapshot["unattended"])
+        self.post(run_dir)
+        posted_bodies = [call["vars"]["body"] for call in self.mutations()]
+        self.assertEqual(1, len(posted_bodies))
+        self.assertTrue(posted_bodies[0].endswith("\n\n" + DISCLOSURE))
+
+    def test_an_unclosed_code_fence_fails_closed(self):
+        # The appended line would render inside the fence: no post at all.
+        _, run_dir = self.collect_unattended()
+        result = self.run_cli("post", "--run-dir", str(run_dir),
+                              "--body-file", str(self.write_body(run_dir, "The config goes here:\n\n```\nkey: value\n")))
+        self.assertEqual(1, result.returncode)
+        summary = json.loads(result.stdout)
+        self.assertEqual("error", summary["status"])
+        self.assertIn("disclosure line", summary["message"])
+        self.assertEqual([], self.calls())
+
+    def test_an_unbalanced_html_comment_fails_closed(self):
+        # The appended line would vanish inside the comment: no post at all.
+        _, run_dir = self.collect_unattended()
+        result = self.run_cli("post", "--run-dir", str(run_dir),
+                              "--body-file", str(self.write_body(run_dir, "See below\n<!-- an aside that never ends\n")))
+        self.assertEqual(1, result.returncode)
+        summary = json.loads(result.stdout)
+        self.assertEqual("error", summary["status"])
+        self.assertIn("disclosure line", summary["message"])
+        self.assertEqual([], self.calls())
+
+    def test_an_overlapping_run_never_posts_a_second_reply(self):
+        # A foreign open attempt on the same item (any body text) makes this run
+        # settle-or-refuse: needs attention, never a second answer.
+        self.seed_foreign_attempt()
+        _, run_dir = self.collect_unattended()
+        summary = self.run_json("post", "--run-dir", str(run_dir),
+                                "--body-file", str(self.write_body(run_dir, "Thanks, fixed.\n")), code=4)
+        self.assertEqual("unsettled", summary["status"])
+        self.assertIn("Another cc-review run", summary["message"])
+        self.assertEqual([], self.mutations())
+
+    def test_a_body_posted_interactively_is_not_reposted_unattended(self):
+        # Cross-mode dedup: the interactive record has no disclosure line, and the
+        # unattended post of the same text must recognize it instead of posting twice.
+        interactive = self.run_json("collect", "https://github.com/acme/widget/issues/210")
+        self.post(Path(interactive["run_dir"]), "Identical answer text.\n")
+        first_post_mutations = len(self.mutations())
+        self.assertEqual(1, first_post_mutations)
+        _, run_dir = self.collect_unattended()
+        summary = self.run_json("post", "--run-dir", str(run_dir),
+                                "--body-file", str(self.write_body(run_dir, "Identical answer text.\n")))
+        self.assertEqual("already-posted", summary["status"])
+        self.assertEqual([], self.calls())
+
 
 class LocalAssessRunKind(unittest.TestCase):
     """The ci.py run-kind gate: only local-unattended appends the disclosure line."""
@@ -376,10 +463,13 @@ class LocalAssessRunKind(unittest.TestCase):
         gh.write_text(FAKE_GH_CI)
         gh.chmod(0o755)
         self.state_home = self.base / "state-home"
+        self.home = self.base / "home"
+        self.home.mkdir()
         self.saved = {key: os.environ.get(key) for key in
-                      ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "XDG_STATE_HOME", "PATH", "CI_TEST_STATE")}
+                      ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "XDG_STATE_HOME", "PATH", "CI_TEST_STATE", "HOME")}
         os.environ.update(PATH=str(self.base) + os.pathsep + os.environ["PATH"],
-                          CI_TEST_STATE=str(self.state), XDG_STATE_HOME=str(self.state_home))
+                          CI_TEST_STATE=str(self.state), XDG_STATE_HOME=str(self.state_home),
+                          HOME=str(self.home))
         os.environ.pop("GITHUB_ACTIONS", None)
         os.environ.pop("GITHUB_STEP_SUMMARY", None)
 
@@ -414,12 +504,26 @@ class LocalAssessRunKind(unittest.TestCase):
         self.assertTrue(self.stored_body().rstrip().endswith("\n\n" + DISCLOSURE),
                         repr(self.stored_body()[-80:]))
 
-    def test_without_the_run_kind_no_disclosure_line(self):
+    def test_without_the_run_kind_local_assess_refuses(self):
+        # FR-012: the disclosure can never depend on the model remembering the flag;
+        # a local finish without the run kind posts nothing.
         worker = self.worker()
         context = worker.prepare(self.request())
         result = worker.finish(context, assess_proposal(body="Thank you. This need fits."))
-        self.assertEqual("completed", result["state"])
-        self.assertNotIn("_Source:", self.stored_body())
+        self.assertEqual("needs_attention", result["state"])
+        self.assertIn("--run-kind local-unattended", result["reason"])
+        self.assertEqual([], self.stored()["comments"])
+
+    def test_the_kill_switch_refuses_local_assess(self):
+        (self.home / ".cc-review").mkdir()
+        (self.home / ".cc-review" / "config.yml").write_text(
+            "automation:\n  repositories:\n    acme/widget:\n      unattended: never\n")
+        worker = self.worker(run_kind="local-unattended")
+        context = worker.prepare(self.request())
+        result = worker.finish(context, assess_proposal(body="Thank you. This need fits."))
+        self.assertEqual("needs_attention", result["state"])
+        self.assertIn("unattended posting is disabled for acme/widget", result["reason"])
+        self.assertEqual([], self.stored()["comments"])
 
     def test_ci_never_carries_the_run_kind(self):
         # Even a wrongly passed --run-kind cannot reach CI output (FR-013): the

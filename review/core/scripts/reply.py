@@ -67,8 +67,9 @@ MAX_NUMBER = 2 ** 31 - 1
 ACCEPTED = ("Use issue#N, pr#N, discussion#N, or the item URL "
             "(.../issues/N, .../pull/N or .../discussions/N).")
 # Disclosure appended to comments this run posts without a human approving the
-# text (unattended runs only). Fixed wording, never configurable (FR-012).
-DISCLOSURE_LINE = "_Source: cc-review unattended run_"
+# text (unattended runs only). Fixed wording, never configurable (spec 019 FR-012);
+# defined once in posting_mode and appended by every local unattended posting path.
+DISCLOSURE_LINE = posting_mode.DISCLOSURE_LINE
 TRIAGE = ("Inline review comments and review threads are answered with triage, not reply. "
           "To answer the pull request conversation, use pr#N or the .../pull/N URL.")
 
@@ -427,24 +428,26 @@ def resolve_repository(github, parsed, repo_arg):
     return repository
 
 
-def _unattended_gate(parsed, repo_arg, resolved):
-    """Stop an unattended run when the target repository's kill-switch is set.
+def _unattended_gate(repository):
+    """Stop an unattended run when the repository's kill-switch is set.
 
-    With resolved=None the gate runs on the repository the arguments already
-    name (the item URL, else the --repo value), before any network call; a
-    typed target without --repo returns here and is gated on the resolved
-    repository by the caller, still before any thread read. Refusals carry
-    the resolver's one Error: line verbatim.
+    Refusals carry the resolver's one Error: line verbatim. Fail closed: the
+    gate runs before any thread read, on the repository the arguments name
+    when they name one, and again on the resolved repository when it differs.
     """
-    repository = resolved
-    if repository is None:
-        repository = (parsed["owner"] + "/" + parsed["repo"]) if parsed["kind"] == "url" else repo_arg
-        if not repository:
-            return
+    if not repository:
+        return
     try:
         posting_mode.unattended_gate(repository)
     except posting_mode.PostingModeError as exc:
         raise ReplyError("Error: " + str(exc)) from exc
+
+
+def _gate_repository(parsed, repo_arg):
+    """The repository the arguments already name, or None when they do not."""
+    if parsed["kind"] == "url":
+        return parsed["owner"] + "/" + parsed["repo"]
+    return repo_arg or None
 
 
 def resolve_type(github, repository, parsed):
@@ -938,18 +941,20 @@ def collect(args, github):
         except OSError as exc:
             raise ReplyError("Cannot read the draft file: " + clean_text(str(exc))) from exc
     check_repo_agreement(parsed, args.repo)
+    named_repo = _gate_repository(parsed, args.repo)
     if args.unattended:
         # Before any network call, whenever the arguments already name the repository.
-        _unattended_gate(parsed, args.repo, None)
+        _unattended_gate(named_repo)
     try:
         run_dir = Path(snapshot_directory(SNAPSHOT_PREFIX))
     except InboxError as exc:
         raise ReplyError(str(exc)) from exc
     try:
         repository = resolve_repository(github, parsed, args.repo)
-        if args.unattended:
-            # Typed target without --repo: gate on the resolved repository, before any thread read.
-            _unattended_gate(parsed, args.repo, repository)
+        if args.unattended and (not named_repo or repository.lower() != named_repo.lower()):
+            # Typed target without --repo, or a renamed repository: gate on the
+            # canonical repository, still before any thread read.
+            _unattended_gate(repository)
         kind = resolve_type(github, repository, parsed)
         live = read_thread(github, repository, kind, parsed["number"], since=args.since)
         snapshot = build_snapshot(github.host, repository, live, anchor=parsed.get("anchor"),
@@ -979,6 +984,8 @@ def refresh(args, github):
     if live["id"] != target["id"]:
         raise ReplyError("The item is not the one read before; start reply again.")
     fresh = build_snapshot(snapshot["host"], snapshot["repository"], live, anchor=target.get("anchor"))
+    # Run-scoped fields survive the rebuild; keep the list in one place with collect's.
+    fresh["posting_flag"] = snapshot.get("posting_flag")
     fresh["unattended"] = bool(snapshot.get("unattended"))
     write_json(run_dir / SNAPSHOT_FILE, fresh)
     return 0, summary(run_dir, fresh)
@@ -1181,6 +1188,11 @@ def _post(args, github, run_dir, snapshot):
         raise ReplyError("Cannot read the body file: " + clean_text(str(exc))) from exc
     body, dashes, normalized = prepare_body(text)
     if snapshot.get("unattended"):
+        if not posting_mode.disclosure_safe(body):
+            # Fail closed: the appended line would not render (an unclosed code fence
+            # or an unbalanced HTML comment); an unattended post must not go out hidden.
+            raise ReplyError("The draft would hide the disclosure line (an unclosed code fence or an "
+                             "unbalanced HTML comment); nothing was posted. Close it and post again.")
         # Disclosure for a comment posted without a human approving the text: appended
         # here, after the mechanical fixes and never in the draft, as the final line,
         # separated by a blank line. Interactive posts never carry it.
@@ -1189,16 +1201,31 @@ def _post(args, github, run_dir, snapshot):
         raise ReplyError("The reply has " + format(len(body), ",") + " characters; GitHub accepts at most "
                          + format(GITHUB_BODY_LIMIT, ",") + ". Shorten it.")
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    # Duplicate and attempt matching uses the body with the disclosure line removed
+    # as well, so an unattended post recognizes the same text an interactive run
+    # posted or attempted, and the other way around.
+    dedup_body = body
+    if snapshot.get("unattended") and body.endswith("\n\n" + DISCLOSURE_LINE):
+        dedup_body = body[:-(len(DISCLOSURE_LINE) + 2)]
     reply_to = resolve_parent(snapshot, args.reply_to_url) if args.reply_to_url else None
     github.host = snapshot["host"]
     record = _record_of(snapshot)
     item_id, surface = _record_target(snapshot)
     mode = _record_mode(snapshot)
-    record_hash = (hashlib.sha256(local_record.normalize(body).encode("utf-8")).hexdigest()
-                   if surface is not None else None)
+    body_hashes = set()
+    if surface is not None:
+        for candidate in (body, dedup_body):
+            body_hashes.add(hashlib.sha256(local_record.normalize(candidate).encode("utf-8")).hexdigest())
+        record_hash = sorted(body_hashes)[0]
+    else:
+        record_hash = None
     if record is not None and surface is not None:
         # A post of exactly this body on this item, recorded on this machine: never send again (FR-010).
-        found_post = record.posted(item_id, surface, body)
+        found_post = None
+        for candidate in (body, dedup_body):
+            found_post = record.posted(item_id, surface, candidate)
+            if found_post is not None:
+                break
         if found_post is not None:
             return 0, _with_record_warning(
                 {"status": "already-posted", "url": found_post.get("url") or target["url"],
@@ -1206,7 +1233,28 @@ def _post(args, github, run_dir, snapshot):
                             "on this machine; nothing was sent again."}, record)
     open_attempt = None
     if record is not None and surface is not None:
-        matches = [a for a in record.open_attempts(item_id, surface) if a.get("body_sha256") == record_hash]
+        attempts = record.open_attempts(item_id, surface)
+        if snapshot.get("unattended"):
+            # An overlapping run's in-flight attempt on this item (any body text) must
+            # never let this run post a second answer: settle it, and fail closed when
+            # nothing confirms it.
+            foreign = [a for a in attempts if a.get("body_sha256") not in body_hashes]
+            if foreign:
+                newest = sorted(foreign, key=lambda a: str(a.get("started_at") or ""), reverse=True)[0]
+                nodes = search_comments(github, snapshot, reply_to or target["id"],
+                                        "replies" if reply_to else "comments")
+                settled = record.settle(newest, _settle_comments(nodes))
+                if settled is not None:
+                    return 0, _with_record_warning(
+                        {"status": "already-posted", "url": settled.get("url") or target["url"],
+                         "message": "Another cc-review run already posted a reply on this item; "
+                                    "nothing was sent again."}, record)
+                return 4, _with_record_warning(
+                    {"status": "unsettled", "item_url": target["url"], "started_at": newest.get("started_at"),
+                     "message": "Another cc-review run has an open attempt to reply on this item, and it "
+                                "cannot be confirmed. Nothing was sent. Check the item before posting."},
+                    record)
+        matches = [a for a in attempts if a.get("body_sha256") in body_hashes]
         if matches:
             open_attempt = sorted(matches, key=lambda a: str(a.get("started_at") or ""), reverse=True)[0]
     if open_attempt is not None and not attempt_path.exists():

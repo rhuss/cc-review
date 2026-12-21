@@ -254,6 +254,43 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(("acme/widgets", "alice", 1), (summary["repository"], summary["user"], summary["items"]))
         self.assertEqual("Work item 7", json.loads(path.read_text())["items"][0]["title"])
 
+    def test_unattended_run_echoes_the_mode_end_to_end(self):
+        # Spec 019: the summary line carries the effective mode; the collector's own
+        # kill-switch gate runs first (HOME is a clean directory here).
+        fixture = {"search": {"issue": {"authored": {"nodes": [item("issue", 7)]}}},
+                   "details": {"issue-7": detail("issue", 7)}}
+        with mock.patch.dict(os.environ, {"HOME": str(self.base)}):
+            result = self.run_cli("--type", "issue", "--unattended", fixture=fixture)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertIs(False, summary["auto"])
+        self.assertIs(True, summary["unattended"])
+        snapshot = json.loads(Path(summary["snapshot"]).read_text())
+        self.assertIs(False, snapshot["scope"]["auto"])
+        self.assertIs(True, snapshot["scope"]["unattended"])
+
+    def test_both_flags_resolve_to_unattended_end_to_end(self):
+        fixture = {"search": {"issue": {"authored": {"nodes": [item("issue", 7)]}}},
+                   "details": {"issue-7": detail("issue", 7)}}
+        with mock.patch.dict(os.environ, {"HOME": str(self.base)}):
+            result = self.run_cli("--type", "issue", "--auto", "--unattended", fixture=fixture)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertIs(False, summary["auto"])
+        self.assertIs(True, summary["unattended"])
+
+    def test_the_collector_refuses_a_kill_switched_repository(self):
+        # The gate the command file names is also enforced by the collector itself.
+        home = self.base / "home"
+        (home / ".cc-review").mkdir(parents=True)
+        (home / ".cc-review" / "config.yml").write_text(
+            "automation:\n  repositories:\n    acme/widgets:\n      unattended: never\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            result = self.run_cli("--repo", "acme/widgets", "--type", "issue", "--unattended", fixture={})
+        self.assertEqual(1, result.returncode)
+        self.assertIn("Error: unattended posting is disabled for acme/widgets", result.stderr)
+        self.assertEqual([], self.calls())
+
     def test_stale_snapshot_directories_are_reclaimed(self):
         stale, fresh, other = (self.tmpdir / "cc-review-inbox.old", self.tmpdir / "cc-review-inbox.new",
                                self.tmpdir / "unrelated.old")

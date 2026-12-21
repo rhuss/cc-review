@@ -22,10 +22,9 @@ command:
 python3 -B '<core>/scripts/posting_mode.py' unattended-gate --repo 'owner/name'
 ~~~
 
-Exit 0 prints nothing: continue with the command's own steps. Exit 3 stops the
-run before anything is read, posted or changed: show its one `Error:` line and
-stop. Exit 2 is a usage or config error: show the `Error:` line and stop the
-same way. The kill-switch is read only from the user config
+Exit 0 prints nothing: continue with the command's own steps. Any other exit
+stops the run before anything is read, posted or changed: show its one
+`Error:` line and stop. The kill-switch is read only from the user config
 (~/.cc-review/config.yml, key `automation.repositories.<owner/name>.unattended`)
 and only ever disables.
 

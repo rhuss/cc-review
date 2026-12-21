@@ -36,6 +36,42 @@ COMMANDS = ('review', 'triage', 'bulk', 'issue', 'issue-bulk', 'unattended-issue
 USER_CONFIG = '~/.cc-review/config.yml'
 REPO_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]+')
 
+# Disclosure appended to comments a local run posts without a human approving the
+# text (unattended runs only). Fixed wording, never configurable (spec 019 FR-012);
+# the single definition both posting paths (reply.py, ci.py) append.
+DISCLOSURE_LINE = '_Source: cc-review unattended run_'
+
+_FENCE_OPEN = re.compile(r'^( {0,3})(`{3,}|~{3,})')
+
+
+def disclosure_safe(body):
+    """True when appending DISCLOSURE_LINE to body renders it as a visible line.
+
+    False when the body ends inside an unclosed code fence, or carries an
+    unbalanced HTML comment outside code fences: either would swallow the
+    appended line (GitHub drops comment interiors) and hide the disclosure an
+    unattended post depends on. Unattended posting fails closed on False.
+    """
+    if not isinstance(body, str):
+        return False
+    fence_char, masked = None, []
+    for line in body.split('\n'):
+        if fence_char is None:
+            match = _FENCE_OPEN.match(line)
+            if match:
+                fence_char = match.group(2)[0]
+                masked.append('')
+                continue
+        elif line.strip().startswith(fence_char):
+            fence_char = None
+            masked.append('')
+            continue
+        masked.append('' if fence_char is not None else line)
+    if fence_char is not None:
+        return False  # an unclosed fence would keep the appended line inside code
+    text = '\n'.join(masked)
+    return text.count('<!--') <= text.count('-->')
+
 # Markers a command that is not converted yet still posts in marker-free mode
 # (FR-025). Phase 2 removes the review entries, phase 3 empties the table.
 STILL_POSTS = {
@@ -245,13 +281,21 @@ def unattended_gate(repository):
     `never` is the only accepted value, and the entry can only ever disable unattended
     posting. Allowed: returns without output. Kill-switch: raises with exit code 3 and
     the one-line error naming the repository and the config key. Any invalid repository
-    key or value anywhere under automation.repositories is a config error, exit code 2.
+    key or value anywhere under automation.repositories is a config error, exit code 2;
+    an unreadable user config is also a config error (exit code 2) here, not the
+    unreadable-config exit 1 the resolve subcommand uses, so the gate never returns
+    a code its callers leave unspecified. Fail closed: every failure stops the run.
     """
     _check_repo(repository)
     path = Path.home() / '.cc-review' / 'config.yml'
     if not path.is_file():
         return
-    config = _read_user_config(path)
+    try:
+        config = _read_user_config(path)
+    except PostingModeError as error:
+        if error.exit_code == 1:
+            raise PostingModeError(str(error), 2) from error
+        raise
     automation = config.get('automation') if isinstance(config, dict) else None
     if automation in (None, {}):
         return

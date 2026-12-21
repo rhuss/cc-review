@@ -39,7 +39,7 @@ export HOME="$(mktemp -d)"
 # seed the throwaway config with gh auth as needed
 ```
 
-Run `/cc-review:inbox --repo <you>/<sandbox> --unattended` from any directory (no checkout needed for this step).
+Run `/cc-review:inbox --repo <you>/<sandbox> --unattended` from a checkout of the sandbox (bulk review needs the checkout; step 8 covers the no-checkout degradation).
 
 Expected: no question is asked. The direct question is answered with a posted comment ending in `_Source: cc-review unattended run_`; the needs-triage issue and the stale issue appear as needs attention with reasons; the PR goes to bulk unattended review. The outcomes report lists every attention item exactly once with posted / needs attention / skipped.
 

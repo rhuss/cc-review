@@ -215,7 +215,9 @@ Before any collection, an unattended bulk run checks the per-repository kill-swi
 python3 -B '<core>/scripts/posting_mode.py' unattended-gate --repo "$OWNER/$REPO"
 ~~~
 
-Exit 0 prints nothing: continue with the posting-mode resolution below, whose header stays this command's first output. Exit 3 stops the run before anything is read, posted or changed: show its one `Error:` line and stop (a scheduled run's log then shows the refusal immediately). Exit 2 is a usage or config error: show the `Error:` line and stop the same way. A deferred (interactive) run never runs the gate.
+Exit 0 prints nothing: continue with the posting-mode resolution below, whose header stays this command's first output. Any other exit stops the run before anything is read, posted or changed: show its one `Error:` line and stop (a scheduled run's log then shows the refusal immediately).
+
+A resumed run gates too, whatever flags this invocation gave: when the unfinished-run check below finds the run to continue and that run's recorded mode is unattended, run this same gate on its repository before resuming, so a kill-switch written after the run paused still stops it before anything posts.
 
 ## Posting Mode
 

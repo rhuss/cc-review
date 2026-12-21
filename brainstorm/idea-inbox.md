@@ -272,3 +272,64 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: inbox discovery finds only personally related items (authored, assigned, mentioned, commented, reviewed, review_requested), so a maintainer's incoming queue (all open issues and PRs, optionally label-filtered) never reaches the inbox flow; an accept/decline sweep today only exists through `issue --bulk --search` and `bulk --search`.
 
 > Widen inbox with a maintainer-queue scope: discovery over all open items or a label filter, probably a seen-since-last-run state, and its own assessment semantics (everything is attention by definition, so section 3's "who acts next" changes meaning). It should be part of any potential CI workflow, so CI can run the same maintainer sweep rather than only local runs. The execution modes from brainstorm #27 (`--auto`, `--unattended`, the `Source:` disclosure line, the kill-switch) compose with it; sequence it after specs 018 and 019.
+
+### unattended-sweep-durable-accounting
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: An interrupted `inbox --unattended` sweep leaves no durable accounting: the plan and outcomes report live only in the conversation, so a crashed cron run gives the morning reader nothing per-item.
+
+> Write the plan (item link, action, reason) to the snapshot directory before execution and name the file in the outcome message; optionally let the unattended reply mode settle or abandon record attempts older than a threshold when the thread provably has no matching comment.
+
+### unattended-sweep-run-lock
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: Overlapping unattended sweeps against one repository are now fail-closed at reply posting (any open attempt on the item refuses), but the sweep itself has no cross-run lock; a per-repository flock checked at `inbox --unattended` startup would refuse the second sweep outright, mirroring bulk's unfinished-run refusal.
+
+### bulk-shell-kill-switch-mechanics
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: The bulk machinery's kill-switch check lives only in the command prompt; inbox.py, reply.py and ci.py local_assess now enforce the gate in code, but bulk-state.sh/bulk-apply.sh never call the resolver.
+
+> Add a mechanical `posting_mode.py unattended-gate` call to the bulk scripts that perform the posts, so a skipped prompt step can never post there either.
+
+### interactive-false-config-vs-plan-handoffs
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: `--auto` and the tour hand PRs to bulk promising interactive approvals, but a user config `interactive: false` makes the launched bulk run unattended (bulk.md resolves the mode from config when no `--unattended` flag is given), so the delegated run can post without the per-PR approvals the plan promised.
+
+> Either add an explicit interactive override flag to bulk, or state in the inbox hand-off that the launched command follows the repository's configured mode.
+
+### unattended-review-side-comments-disclosure
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: An unattended bulk REVIEW can also post continuation replies, resolution replies and PR conversation comments; only the review body carries the visible attribution, so those side comments reach the thread under the user's login without a disclosure line (the disclosure contract treats reviews as satisfied by their attribution sentence).
+
+> Fold visible disclosure into the unattended review side-comment paths, or withhold them in unattended mode, when the triage hand-off unlock (spec 018 phase 3) revisits unattended thread replies anyway.
+
+### failed-outcome-contract-wording
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: contracts/unattended-reply.md says the inbox outcomes report maps reply outcomes one to one, but the outcomes vocabulary (posted/needs_attention/skipped) has no failed; inbox.md 7f reconciles this by mapping failed to needs attention with the operational error as the reason.
+
+> Align the unattended-reply contract's outcome wording with the closed inbox vocabulary so the two artifacts stop disagreeing.
+
+### inbox-fixture-coupling-canary
+
+- **Source**: deep-review
+- **Date**: 2026-12-21
+- **Reference**: 019-inbox-auto-modes
+- **Summary**: tests/fixtures/inbox-auto-snapshot.json is a hand-built prompt-input fixture, not a faithful inbox.py output (comment nodes lack ids, PR details lack review connections); the end-to-end flag tests now pin the scope fields a real snapshot carries, but the mapping-consumed assessment and label field names are still only pinned by the fixture itself.
+
+> Extend the end-to-end inbox tests to assert a collected snapshot contains every field name the mapping rules reference (assessment.review.uncertain/complete/eligible, linked_issues[].same_repository, labels[].added_by), so a producer rename fails a test.

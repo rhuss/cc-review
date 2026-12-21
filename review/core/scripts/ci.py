@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_review  # noqa: E402  (structured review findings)
 import assessment  # noqa: E402  (shared assessment rendering, stdlib only)
 import local_record  # noqa: E402  (cc-review's own posts, assessments and attempts)
+import posting_mode  # noqa: E402  (kill-switch gate and the disclosure line)
 from assessment import repair_dashes  # noqa: E402
 
 CORE = Path(__file__).resolve().parents[1]
@@ -46,8 +47,8 @@ SUMMARY_END = '<!-- /cc-review:summary:v1 -->'
 # Disclosure appended to the reply of a local unattended issue assessment (the
 # `issue N --unattended` path passes --run-kind local-unattended). Fixed wording,
 # never configurable; CI dispatch requests never carry the run kind, so CI
-# output is byte-for-byte unchanged.
-DISCLOSURE_LINE = '_Source: cc-review unattended run_'
+# output is byte-for-byte unchanged. Defined once in posting_mode.
+DISCLOSURE_LINE = posting_mode.DISCLOSURE_LINE
 RUN_KINDS = ('local-unattended',)
 REVIEW_HINT = 'Available on demand: comment `/cc-review review` to start a review.'
 FIXED_PREFIX = '<!-- cc-review:fixed:v1 '
@@ -892,21 +893,37 @@ class Coordinator:
     def local_assess(self, request, snapshot, proposal):
         """Post the assessment locally: reply and label only, state in the local record (FR-010).
 
-        Returns ('posted', outcome) or ('unsettled', reason) when an earlier attempt may have
-        posted and nothing confirms it; a local run never waits for an answer.
+        The local assess path is exclusively the `issue N --unattended` flow, so it
+        requires --run-kind local-unattended (a local finish without it refuses) and
+        runs the unattended kill-switch gate itself, so a skipped prompt step can
+        never post. Returns ('posted', outcome) or ('unsettled', reason) when an
+        earlier attempt may have posted and nothing confirms it; a local run never
+        waits for an answer.
         """
         n = request['number']
         root = f'repos/{self.repo}'
+        if self.run_kind != 'local-unattended':
+            raise CIError('local issue assessment requires --run-kind local-unattended; '
+                          'nothing was posted. Rerun finish with the flag the unattended '
+                          'issue flow passes.')
+        try:
+            posting_mode.unattended_gate(self.repo)
+        except posting_mode.PostingModeError as error:
+            raise CIError(str(error)) from error
         record = self.open_record()
         marker = (self.mode == 'markers'
                   and self._viewer_permission() in ('TRIAGE', 'WRITE', 'MAINTAIN', 'ADMIN'))
         rendered = assessment.render(proposal['body'], proposal['assessment'], self.config['labels'],
                                      self.mode, assessment_marker=marker)
-        if self.run_kind == 'local-unattended':
-            # Disclosure for a comment posted without a human approving the text: appended as the
-            # final line, separated by a blank line, after the assessment rendering (and its
-            # optional hidden marker). Present in both posting modes; CI output never carries it.
-            rendered = rendered.rstrip() + '\n\n' + DISCLOSURE_LINE
+        if not posting_mode.disclosure_safe(rendered):
+            # Fail closed: the appended line would not render (an unclosed code fence
+            # or an unbalanced HTML comment); an unattended post must not go out hidden.
+            raise CIError('the reply would hide the disclosure line (an unclosed code fence or an '
+                          'unbalanced HTML comment); nothing was posted')
+        # Disclosure for a comment posted without a human approving the text: appended as the
+        # final line, separated by a blank line, after the assessment rendering (and its
+        # optional hidden marker). Present in both posting modes; CI output never carries it.
+        rendered = rendered.rstrip() + '\n\n' + DISCLOSURE_LINE
         labels = [self.config['labels'][proposal['assessment']['recommendation']]]
         comments = [{'id': c.get('id'), 'url': c.get('html_url'),
                      'author': ((c.get('user') or {}).get('login')),
@@ -928,8 +945,13 @@ class Coordinator:
                 self.api.call('POST', f'{root}/issues/{n}/labels', {'labels': labels})
             return 'posted', 'Assessment already posted' + label_text
         if record is not None:
-            record.begin('issue/%d' % n, 'issue-comment', rendered,
-                         command='unattended-issue', run_id=self.run_id, mode=self.mode)
+            try:
+                record.begin('issue/%d' % n, 'issue-comment', rendered,
+                             command='unattended-issue', run_id=self.run_id, mode=self.mode)
+            except local_record.RecordBusy as error:
+                raise CIError('Another cc-review run is posting this assessment: ' + str(error)) from error
+            except local_record.RecordError:
+                pass
         posted = self.api.call('POST', f'{root}/issues/{n}/comments', {'body': rendered.rstrip() + '\n'})
         if record is not None:
             opens = record.open_attempts('issue/%d' % n, 'issue-comment')

@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 from pr_actions import normalize_pr, assess_pr
 from reviewer_activity import load_activity
+import posting_mode
 
 
 TYPES = ("pr", "issue", "discussion")
@@ -685,6 +686,13 @@ def collect_repository_context(github, repository):
 
 def collect(args, github, now=None):
     now = now or datetime.now(timezone.utc)
+    if args.unattended and args.repo:
+        # The kill-switch gate, run by the collector itself so a refusal can never be
+        # talked around: before any network call when --repo already names the target.
+        try:
+            posting_mode.unattended_gate(args.repo)
+        except posting_mode.PostingModeError as exc:
+            raise InboxError("Error: " + str(exc)) from exc
     repo_args = ["repo", "view"]
     if args.repo:
         repo_args.append(args.repo)
@@ -704,6 +712,13 @@ def collect(args, github, now=None):
     except ValueError as exc:
         raise InboxError("Repository URL is invalid; check repository access.") from exc
     github.host = parsed.hostname
+    if args.unattended and (not args.repo or repository.lower() != args.repo.lower()):
+        # No --repo (the context resolved the target), or a renamed repository: gate
+        # on the canonical repository, before any collection or thread read.
+        try:
+            posting_mode.unattended_gate(repository)
+        except posting_mode.PostingModeError as exc:
+            raise InboxError("Error: " + str(exc)) from exc
     try:
         identity = github.graphql("query InboxIdentity { viewer { login } }")
         viewer = identity["data"].get("viewer")
