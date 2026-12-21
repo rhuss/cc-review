@@ -82,10 +82,11 @@ regardless of other checks and state their status at review time. Fixes are
 refused, before any model run, while checks are failed or pending. cc-review's
 own jobs never count as checks. A reply or resolve that GitHub refuses on one
 thread does not stop the others; the status names the failed threads, and the
-run log has GitHub's message. Triage touches third-party bot reviewer threads
-only; automatic triage leaves threads opened by the configured CI identity
-untouched, and human threads appear under needs attention. Assessment never
-closes or assigns issues.
+run log has GitHub's message. Automatic triage touches third-party bot reviewer
+threads only and leaves threads opened by the configured CI identity untouched;
+a writer-requested `/cc-review triage` also covers the configured identity's
+open threads. Human threads always appear under needs attention. Assessment
+never closes or assigns issues.
 
 The model proposes each actionable finding separately. The publisher validates
 new-side diff anchors and puts up to 50 eligible findings inline in one review,
@@ -113,7 +114,8 @@ replies in each fixed thread with a link to the new commit, a one or two
 sentence summary of the change and a hidden marker, and leaves the thread open: triage runs on the new head and resolves third-party bot threads it can
 verify, while configured-CI threads stay untouched and human threads stay with the maintainer. A PR-wide `/cc-review fix`
 skips resolved threads and threads that carry such a marker, works on the files
-those remaining threads point to (all changed files when there are none), and
+those remaining threads point to plus files named only by findings in the
+latest review's summary (all changed files when there are none), and
 marks the threads its change addresses. File contents are bounded by
 `limits.fix_bytes` (default 200000), separately from `limits.diff_bytes`.
 

@@ -1,5 +1,6 @@
 """Validate and render the findings in a CI review proposal."""
 import json
+import re
 
 from diff_hunks import changed_range, patch_hunks
 
@@ -100,6 +101,40 @@ def fallback_place(finding):
     if path and location:
         return f" (`{path}`, {location})"
     return f" (`{path}`)" if path else (f" ({location})" if location else '')
+
+
+FALLBACK_HEADING = '### Findings in the review summary'
+# Every fallback reason partition() and the publisher's anchor-rejection retry
+# render, so path extraction never misses a fallback finding's file.
+FALLBACK_LINE = re.compile(
+    r'^_(?:Outside the current diff|Inline comment limit reached|GitHub rejected the inline anchor)'
+    r' \(`([^`]*)`')
+
+
+def summary_finding_paths(bodies):
+    """File paths named by body-only fallback findings in rendered review bodies.
+
+    The inverse of fallback_place: a fix run reads its own published review
+    bodies to learn which changed files carry findings no open thread points at.
+    """
+    paths = []
+    for body in bodies or []:
+        in_section = False
+        for line in (body or '').splitlines():
+            stripped = line.strip()
+            if stripped.startswith('### '):
+                in_section = stripped == FALLBACK_HEADING
+                continue
+            if not in_section:
+                continue
+            match = FALLBACK_LINE.match(stripped)
+            if match and match.group(1):
+                # fallback_place HTML-escapes < and >; undo it so the path
+                # matches the raw filenames in the PR's file list.
+                path = match.group(1).replace('&lt;', '<').replace('&gt;', '>')
+                if path not in paths:
+                    paths.append(path)
+    return paths
 
 
 def review_payload(head, body, footer, marker, inline, fallback, continued):

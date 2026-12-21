@@ -40,7 +40,7 @@ No fixtures are required. The tests use repository fixtures and fake GitHub clie
 python3 -B tests/test_ci.py
 ```
 
-**What you should see:** The test runner reports 103 tests, no failures, and no errors, ending with `OK`.
+**What you should see:** The test runner reports 110 tests, no failures, and no errors, ending with `OK`.
 
 **If you see something else:** A failure or error names the publisher behavior that regressed; start with that test and the corresponding code path in `review/core/scripts/ci.py`.
 

@@ -389,7 +389,9 @@ def anchor_rejection(error, inline):
             field = entry
             code = ''
             entry_message = entry.lower()
-            if not ('line' in entry_message and any(phrase in entry_message for phrase in (
+            # GitHub names the rejected anchor subject: the line, or the path
+            # when the file left the diff (for example after a base advance).
+            if not (('line' in entry_message or 'path' in entry_message) and any(phrase in entry_message for phrase in (
                     'could not be resolved', 'must be part of the diff', 'part of the diff',
                     'same hunk', 'invalid'))):
                 continue
@@ -401,10 +403,10 @@ def anchor_rejection(error, inline):
             field = field.lower()
             if not (field.startswith('comments') or field.startswith('pull_request_review_thread')):
                 continue
-            if not ('line' in field or 'line' in entry_message):
+            if not ('line' in field or 'path' in field or 'line' in entry_message or 'path' in entry_message):
                 continue
             if (code not in {'invalid', 'invalid_field', 'custom'} and 'invalid' not in entry_message
-                    and not ('line' in entry_message and any(phrase in entry_message for phrase in (
+                    and not (('line' in entry_message or 'path' in entry_message) and any(phrase in entry_message for phrase in (
                         'could not be resolved', 'must be part of the diff', 'part of the diff',
                         'same hunk')))):
                 continue
@@ -735,7 +737,14 @@ class Coordinator:
         else:
             # Resolved threads and threads an earlier fix addressed are out of scope.
             threads = [t for t in snapshot['threads'] if not t.get('isResolved') and not thread_fixed(t, self.bot)]
-            paths = [t['path'] for t in threads if t.get('path')] or [
+            paths = [t['path'] for t in threads if t.get('path')]
+            if paths:
+                # Body-only fallback findings can name files no open thread
+                # points at; deleted files cannot be fix evidence.
+                changed = {f['filename'] for f in snapshot.get('files', []) if f.get('status') != 'removed'}
+                paths += [p for p in ci_review.summary_finding_paths(snapshot.get('review_bodies'))
+                          if p in changed]
+            paths = list(dict.fromkeys(paths)) or [
                 f['filename'] for f in snapshot.get('files', []) if f.get('status') != 'removed']
         snapshot['threads'] = threads[:1] if target else threads
         contents, complete = self.api.file_contents(self.repo, snapshot['item']['head']['sha'], list(dict.fromkeys(paths)),
@@ -744,21 +753,26 @@ class Coordinator:
         if not complete: raise CIError('Fix files exceed limits; reduce the scope (reply `/cc-review fix` in one thread) or raise limits.fix_bytes.')
 
     def own_review_bodies(self, number, limit):
-        """Body-only findings from this bot remain fix evidence without threads."""
-        bodies = []
-        total = 0
-        complete = True
+        """Body-only findings from this bot remain fix evidence without threads.
+
+        Only the latest marked review body is evidence: reviews are listed
+        oldest first, and superseded bodies describe earlier code, so keeping
+        them all would let accumulated history exhaust the evidence budget and
+        block PR-wide fixes on long-lived PRs.
+        """
+        latest, latest_at = None, ''
         for review in self.api.pages(f'repos/{self.repo}/pulls/{number}/reviews'):
             body = review.get('body') or ''
             if ('<!-- cc-review:ci-result:v1 ' in body
                     and exact_login((review.get('user') or {}).get('login'), self.bot)):
-                size = len(body.encode())
-                if total + size > limit:
-                    complete = False
-                    break
-                bodies.append(body)
-                total += size
-        return bodies, complete
+                submitted = str(review.get('submitted_at') or '')
+                if latest is None or submitted >= latest_at:
+                    latest, latest_at = body, submitted
+        if latest is None:
+            return [], True
+        if len(latest.encode()) > limit:
+            return [], False
+        return [latest], True
 
     def prepare(self, request):
         request = copy.deepcopy(request)
