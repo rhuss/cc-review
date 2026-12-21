@@ -133,7 +133,7 @@ Inherited by every task:
 
 - [X] T023 [P] Document the two modes in `README.md` and the user guide: what `--auto` and `--unattended` do, the one confirmation, the outcomes report, the disclosure line, and the kill-switch.
 - [ ] T024 Run the quickstart.md validation end to end (SC-001 to SC-005): one question in `--auto`, zero interactions in `--unattended`, 100% disclosure coverage across both posting modes, zero posts on a kill-switched repository.
-- [ ] T025 [P] Confirm the no-flag tour regression (SC-005): the existing tour suites pass unchanged, including the batches and the Follow-ups checklist.
+- [X] T025 [P] Confirm the no-flag tour regression (SC-005): the existing tour suites pass unchanged, including the batches and the Follow-ups checklist.
 
 ---
 
