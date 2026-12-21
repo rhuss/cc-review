@@ -48,7 +48,7 @@ Supported whole-comment commands:
 
 | Command | Target | Effect |
 |---|---|---|
-| `/cc-review review` | PR | Review summary in the sticky status, anchored by a COMMENT review at the observed head |
+| `/cc-review review` | PR | One COMMENT review at the observed head with the assessment, inline findings, and fallback findings |
 | `/cc-review triage` | PR | Reply to bot threads and resolve verified addressed concerns |
 | `/cc-review assess` | Issue | Assessment reply and mapped triage labels |
 | `/cc-review fix` | Same-repository PR | Propose file changes and push a child commit after policy checks. Replied inside a review thread, it fixes only that thread's concern |
@@ -82,8 +82,21 @@ regardless of other checks and state their status at review time. Fixes are
 refused, before any model run, while checks are failed or pending. cc-review's
 own jobs never count as checks. A reply or resolve that GitHub refuses on one
 thread does not stop the others; the status names the failed threads, and the
-run log has GitHub's message. Triage touches bot reviewer threads only; human
-threads appear under needs attention. Assessment never closes or assigns issues.
+run log has GitHub's message. Automatic triage touches third-party bot reviewer
+threads only and leaves threads opened by the configured CI identity untouched;
+a writer-requested `/cc-review triage` also covers the configured identity's
+open threads. Human threads always appear under needs attention. Assessment
+never closes or assigns issues.
+
+The model proposes each actionable finding separately. The publisher validates
+new-side diff anchors and puts up to 50 eligible findings inline in one review,
+ordered by severity. Findings without a valid anchor, findings beyond that
+limit, and findings with a fallback reason stay in the review body. A verified
+open thread from an earlier cc-review review can be linked only when the thread
+identity is unchanged, still open, authored by the configured identity, and
+supported by literal current diff evidence; otherwise the finding remains
+visible as a new inline or summary finding.
+
 Fixes require a writer's explicit comment, an unchanged same-repository head and
 successful existing checks. Changes are committed through the GitHub data API,
 without executing project code; a non-force ref update rejects competing pushes.
@@ -98,10 +111,11 @@ pushed.
 
 A thread fix sees only its thread and that thread's file. After pushing, the bot
 replies in each fixed thread with a link to the new commit, a one or two
-sentence summary of the change and a hidden marker, and leaves the thread open: triage runs on the new head and resolves bot threads it can
-verify, while human threads stay with the maintainer. A PR-wide `/cc-review fix`
+sentence summary of the change and a hidden marker, and leaves the thread open: triage runs on the new head and resolves third-party bot threads it can
+verify, while configured-CI threads stay untouched and human threads stay with the maintainer. A PR-wide `/cc-review fix`
 skips resolved threads and threads that carry such a marker, works on the files
-those remaining threads point to (all changed files when there are none), and
+those remaining threads point to plus files named only by findings in the
+latest review's summary (all changed files when there are none), and
 marks the threads its change addresses. File contents are bounded by
 `limits.fix_bytes` (default 200000), separately from `limits.diff_bytes`.
 
@@ -194,13 +208,8 @@ run's step summary only. A hidden marker in the same comment records
 per-operation state.
 
 The comment is posted as soon as an operation starts (a "Running" row) and is
-edited in place afterwards. A completed review replaces the placeholder: the
-review text sits at the top of the same comment, stamped with the reviewed
-commit, and the status table moves into a collapsed "Status" section. Later
-updates keep that text until the next review completes, with a "Running" line
-above it while an operation is in progress. The COMMENT review on the PR only
-links to this comment, so the Reviews tab still records which commit was
-reviewed.
+edited in place afterwards. The status comment shows each action's result;
+substantive review content lives in the PR review.
 Only markers authored by the configured identity are trusted. Completion is
 keyed to the review head, triage head/thread activity, or issue body/conversation.
 Self-authored status/result updates do not invalidate their own evidence.
@@ -209,6 +218,15 @@ All entry points use the same per-item concurrency group. Active/current complet
 operations are skipped by sweeps; abandoned running markers expire after the
 configured timeout plus five minutes. GitHub Actions may coalesce pending jobs
 in a concurrency group; later sweeps recover unfinished operations.
+
+Before submitting and before any fallback submission, the publisher rechecks
+that the PR is open and still has the analyzed head. If a review submission
+response is uncertain, it reconciles against existing reviews before
+considering another write; a matching review makes the retry a success. Only a
+GitHub response that explicitly identifies an invalid inline comment anchor
+permits one new submission. Identified findings move to the review body while
+unaffected inline findings stay inline. A generic rejection or an unconfirmed
+response remains retryable rather than posting twice.
 
 ## Public repositories: allow `pull_request_target`
 

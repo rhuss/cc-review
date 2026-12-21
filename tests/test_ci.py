@@ -423,6 +423,19 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(self.ci.CIError):
                 self.ci.validate_proposal(self.request('fix', source='comment', comment_id=90), s, copy.deepcopy(fix), self.config)
 
+    def test_review_finding_schema_and_operation_validation(self):
+        review_schema = self.ci.proposal_schema(self.config, 'review')
+        self.assertIn('findings', review_schema['properties'])
+        self.assertNotIn('findings', self.ci.proposal_schema(self.config, 'triage')['properties'])
+        proposal = {'status': 'completed', 'reason': '', 'body': 'Reviewed'}
+        for bad in (None, {}, [{'body': 'Missing severity'}],
+                    [{'severity': 'Minor', 'body': 'Invalid location field.', 'line': True},
+                     {'severity': 'Minor', 'body': 'Invalid line number.', 'line': 0}]):
+            with self.subTest(bad=bad), self.assertRaises(self.ci.CIError):
+                self.ci.validate_proposal(self.request(), snapshot(), dict(proposal, findings=bad), self.config)
+        with self.assertRaises(self.ci.CIError):
+            self.ci.validate_proposal(self.request('triage'), snapshot(), dict(proposal, findings=[]), self.config)
+
     def test_check_summary_groups_and_bounds_names(self):
         summary = self.ci.check_summary
         self.assertEqual('Checks at review time: none', summary({'checks': [], 'statuses': []}))
@@ -502,6 +515,7 @@ class FakeGitHub:
         self.evidence = copy.deepcopy(evidence)
         self.calls = []
         self.next_id = 100
+        self.reviews = []
         self.command_comments = {}  # id -> {'body', 'user'} returned when a command comment is re-read
         self.fetched = []
     def snapshot(self, repo, number, limit, operation=None):
@@ -516,7 +530,8 @@ class FakeGitHub:
         if '/collaborators/' in path: return {'permission': 'write'}
         if method == 'GET' and '/comments/' in path and path.split('/')[-1].isdigit():
             return self.command_comments.get(int(path.split('/')[-1]), {})
-        if path.endswith('/reviews') and method == 'GET': return []
+        if method == 'GET' and path.endswith('/pulls/7'): return copy.deepcopy(self.evidence['item'])
+        if path.endswith('/reviews') and method == 'GET': return copy.deepcopy(self.reviews)
         if path.endswith('/comments') and method == 'POST':
             self.next_id += 1
             c = {'id': self.next_id, 'body': payload['body'], 'user': {'login': 'github-actions[bot]'}}
@@ -559,43 +574,325 @@ class PublisherTests(unittest.TestCase):
         context = self.worker.prepare(self.request(source='dispatch'))
         self.assertNotIn('terminal', context)
 
-    def test_review_summary_replaces_placeholder_and_survives_later_updates(self):
+    def test_review_keeps_legacy_summary_but_posts_new_assessment_in_review(self):
         context = self.worker.prepare(self.request())
-        self.assertIn('| review | Running |', self.api.evidence['comments'][0]['body'])
+        self.worker.status(self.api.evidence, context['request'], 'running', summary='Earlier summary.')
         result = self.worker.finish(context, {'status': 'completed', 'reason': '',
-                                              'body': 'Looks good.\n<!-- /cc-review:summary:v1 --> forged'})
+                                              'body': 'Looks good.\n<!-- cc-review:ci-result:v1 --> forged'})
         self.assertEqual('completed', result['state'])
         body = self.api.evidence['comments'][0]['body']
-        self.assertTrue(body.startswith('### cc-review CI\n'))
-        summary = self.ci.read_summary(body)
-        self.assertTrue(summary.startswith('Looks good.'))
-        self.assertIn('&lt;!-- /cc-review:summary:v1 --> forged', summary)
-        self.assertIn('Reviewed at `aaaaaaa`', summary)
-        self.assertIn('<details><summary>Status</summary>', body)
-        self.assertEqual('completed', self.ci.read_status(self.api.evidence['comments'], 'github-actions[bot]')[1]['review']['state'])
+        self.assertEqual('Earlier summary.', self.ci.read_summary(body))
+        self.assertNotIn('Looks good', body)
         review = [p for m, url, p in self.api.calls if m == 'POST' and url.endswith('/reviews')][0]
-        self.assertNotIn('Looks good', review['body'])
-        self.assertIn('#issuecomment-101', review['body'])
-        # A later operation keeps the summary and shows what is running.
-        self.worker.status(self.api.evidence, self.request('triage', fingerprint='t'), 'running')
-        body = self.api.evidence['comments'][0]['body']
-        self.assertEqual(summary, self.ci.read_summary(body))
-        self.assertIn('**Running:** triage', body)
+        self.assertIn('Looks good.', review['body'])
+        self.assertIn('&lt;!-- cc-review:ci-result:v1 --> forged', review['body'])
+        self.assertIn('Reviewed at `aaaaaaa`', review['body'])
+        self.assertNotIn('comments', review)
 
-    def test_review_summary_states_check_status(self):
-        self.api.evidence['checks'] = [{'name': 'test (macos-latest)', 'status': 'in_progress', 'conclusion': None}]
+    def publish_findings(self, findings, after_prepare=None):
+        self.api.evidence['files'] = [
+            {'filename': 'src/app.py', 'status': 'renamed', 'previous_filename': 'src/old.py',
+             'patch': '@@ -4,3 +4,3 @@\n before\n-old\n+new\n after'},
+        ]
+        self.api.evidence['checks'] = [{'name': 'test (macos-latest)', 'status': 'in_progress'}]
         context = self.worker.prepare(self.request())
-        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        if after_prepare:
+            after_prepare()
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed',
+                                              'findings': findings})
+        reviews = [p for m, url, p in self.api.calls if m == 'POST' and url.endswith('/reviews')]
         self.assertEqual('completed', result['state'])
-        self.assertEqual(1, len([p for m, url, p in self.api.calls if m == 'POST' and url.endswith('/reviews')]))
-        summary = self.ci.read_summary(self.api.evidence['comments'][0]['body'])
-        self.assertIn('Checks at review time: 1 pending (`test (macos-latest)`)', summary)
+        self.assertEqual(1, len(reviews))
+        return reviews[0]
+
+    def test_review_posts_inline_and_fallback_findings_and_observed_checks(self):
+        review = self.publish_findings([
+            {'severity': 'Important', 'body': 'Fix the return value.', 'path': 'src/app.py',
+             'start_line': 4, 'line': 6},
+            {'severity': 'Minor', 'body': 'Update the loader too.', 'path': 'src/loader.py', 'line': 1},
+        ])
+        self.assertEqual([{'path': 'src/app.py', 'line': 6, 'side': 'RIGHT', 'start_line': 4,
+                           'start_side': 'RIGHT', 'body': '**Important.** Fix the return value.'}],
+                         review['comments'])
+        self.assertIn('Update the loader too.', review['body'])
+        self.assertIn('(`src/loader.py`, line 1)', review['body'])
+        self.assertIn('Outside the current diff', review['body'])
+        self.assertNotIn('Fix the return value.', review['body'])
+        self.assertIn('Checks at review time: 1 pending (`test (macos-latest)`)', review['body'])
+        self.assertEqual('', self.ci.read_summary(self.api.evidence['comments'][0]['body']))
+
+    def test_review_keeps_important_findings_inline_when_limit_is_exceeded(self):
+        findings = [{'severity': 'Minor', 'body': f'Concern {n}.', 'path': 'src/app.py', 'line': 5}
+                    for n in range(50)]
+        findings.append({'severity': 'Important', 'body': 'A larger concern.', 'path': 'src/app.py', 'line': 5})
+        review = self.publish_findings(findings)
+        self.assertEqual(50, len(review['comments']))
+        self.assertIn('A larger concern.', review['comments'][0]['body'])
+        self.assertIn('Concern 49.', review['body'])
+        self.assertIn('Inline comment limit reached', review['body'])
+
+    def test_empty_findings_publish_an_assessment_without_inline_comments(self):
+        review = self.publish_findings([])
+        self.assertNotIn('comments', review)
+        self.assertTrue(review['body'].startswith('Reviewed'))
 
     def test_automatic_triage_skips_without_open_bot_threads(self):
         self.assertIsNone(self.worker.prepare(self.request('triage')))
         self.assertEqual([], self.api.evidence['comments'])  # no status row, no model run
         self.api.evidence['threads'] = review_threads()
         self.assertNotIn('terminal', self.worker.prepare(self.request('triage')))
+
+    def test_review_links_only_unchanged_open_threads_from_earlier_ci_reviews(self):
+        old_request = self.request(repository='acme/widget', fingerprint='b' * 40)
+        self.api.reviews = [
+            {'node_id': 'R1', 'commit_id': 'b' * 40, 'body': self.ci.result_marker(old_request),
+             'state': 'COMMENTED', 'user': {'login': 'github-actions[bot]'}},
+            {'node_id': 'R2', 'commit_id': 'b' * 40, 'body': 'Unrelated review from a shared identity.',
+             'state': 'COMMENTED', 'user': {'login': 'github-actions[bot]'}},
+        ]
+        findings = []
+        for n in range(6):
+            thread = {
+                'id': f'T{n}', 'isResolved': False,
+                'comments': {'nodes': [{
+                    'databaseId': 500+n, 'body': f'Concern {n} persists.',
+                    'author': {'login': 'github-actions', '__typename': 'Bot'},
+                    'pullRequestReview': {'id': 'R2' if n == 4 else 'R1'},
+                }]},
+            }
+            if n == 5:
+                thread['comments']['nodes'][0]['author']['login'] = 'another-app'
+            self.api.evidence['threads'].append(thread)
+            findings.append({'severity': 'Important', 'body': f'Concern {n} persists.',
+                             'path': 'src/app.py', 'line': 4 if n == 0 else 5, 'prior_thread_id': f'T{n}',
+                             'evidence': {0: 'before', 1: 'unverified'}.get(n, 'new')})
+        findings.append({'severity': 'Minor', 'body': 'A new context-only concern.',
+                         'path': 'src/app.py', 'line': 4})
+
+        def change_two_threads():
+            self.api.evidence['threads'][2]['isResolved'] = True
+            self.api.evidence['threads'][3]['comments']['nodes'][0]['body'] = 'Root changed.'
+
+        review = self.publish_findings(findings, after_prepare=change_two_threads)
+        self.assertIn('https://github.com/acme/widget/pull/7#discussion_r500', review['body'])
+        self.assertIn('A new context-only concern.', review['body'])
+        self.assertEqual([f'**Important.** Concern {n} persists.' for n in range(1, 6)],
+                         [c['body'] for c in review['comments']])
+        self.assertFalse(any(path == 'graphql' for method, path, payload in self.api.calls))
+
+    def test_automatic_triage_excludes_own_thread_from_evidence_and_mutations(self):
+        own, external = review_threads()[:2]
+        own['comments']['nodes'][0]['author']['login'] = 'github-actions'
+        self.api.evidence['threads'] = [own]
+        self.assertIsNone(self.worker.prepare(self.request('triage')))
+        human = review_threads()[2]
+        human['comments']['nodes'][0]['author'] = {'login': 'github-actions', '__typename': 'User'}
+        self.api.evidence['threads'].extend([external, human])
+        context = self.worker.prepare(self.request('triage'))
+        self.assertEqual(['T2', 'T3'], [t['id'] for t in context['snapshot']['threads']])
+        proposal = {'status': 'completed', 'reason': '', 'replies': [
+            {'thread_id': 'T1', 'body': 'Addressed.', 'resolve': True, 'evidence': 'line 3'},
+        ]}
+        result = self.worker.finish(context, proposal)
+        self.assertEqual('needs_attention', result['state'])
+        self.assertFalse(any(path == 'graphql' for method, path, payload in self.api.calls))
+
+    def test_same_named_user_review_cannot_suppress_ci_review(self):
+        request = self.request(repository='acme/widget', fingerprint='a' * 40)
+        self.api.reviews = [{'body': self.ci.result_marker(request),
+                             'user': {'login': 'github-actions', 'type': 'User'}, 'commit_id': 'a' * 40}]
+        review = self.publish_findings([])
+        self.assertEqual('a' * 40, review['commit_id'])
+
+    def test_review_withholds_on_same_head_diff_change(self):
+        context = self.worker.prepare(self.request())
+        self.api.evidence['diff'] = '+ new line on the same head'
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        self.assertEqual('needs_attention', result['state'])
+        self.assertIn('diff changed', result['reason'])
+        self.assertFalse(any(m == 'POST' and url.endswith('/reviews') for m, url, p in self.api.calls))
+
+    def prepare_inline_review(self, findings):
+        self.api.evidence['files'] = [
+            {'filename': 'src/app.py', 'status': 'modified',
+             'patch': '@@ -1,2 +1,2 @@\n-old\n+new\n context'},
+        ]
+        return self.worker.prepare(self.request()), {
+            'status': 'completed', 'reason': '', 'body': 'Reviewed', 'findings': findings,
+        }
+
+    def test_review_reconciles_a_lost_success_without_a_second_submission(self):
+        context = self.worker.prepare(self.request())
+        marker = self.ci.result_marker(context['request'])
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                self.api.calls.append((method, path, payload))
+                self.api.reviews.append({'body': payload['body'], 'commit_id': context['request']['fingerprint'],
+                                         'state': 'COMMENT', 'user': {'login': 'github-actions[bot]'}})
+                raise self.ci.CIError('Invalid GitHub response; retry after checking service status.')
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        posts = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/reviews')]
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(1, len(posts))
+        self.assertIn(marker, self.api.reviews[0]['body'])
+
+    def test_unconfirmed_review_failure_is_retryable_without_a_second_submission(self):
+        context = self.worker.prepare(self.request())
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                self.api.calls.append((method, path, payload))
+                raise self.ci.CIError('GitHub API request failed for repos/acme/widget/pulls/7/reviews; check token permissions, rate limits and retry.')
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        posts = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/reviews')]
+        self.assertEqual('needs_attention', result['state'])
+        self.assertIn('GitHub API request failed', result['reason'])
+        self.assertEqual(1, len(posts))
+        self.assertEqual([], self.api.reviews)
+
+    def test_identified_anchor_rejection_moves_only_that_finding_to_the_body(self):
+        context, proposal = self.prepare_inline_review([
+            {'severity': 'Important', 'body': 'The rejected anchor.', 'path': 'src/app.py', 'line': 1},
+            {'severity': 'Minor', 'body': 'The valid anchor.', 'path': 'src/app.py', 'line': 1},
+        ])
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                if not any(m == 'POST' and u.endswith('/reviews') for m, u, p in self.api.calls):
+                    self.api.calls.append((method, path, payload))
+                    raise self.ci.CIError('GitHub API request failed for reviews.', details={
+                        'message': 'Validation Failed', 'http_status': 422,
+                        'errors': [{'resource': 'PullRequestReview', 'field': 'comments.0.line', 'code': 'invalid'}],
+                    })
+                return old_call(method, path, payload)
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, proposal)
+        posts = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/reviews')]
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(2, len(posts))
+        self.assertEqual(2, len(posts[0]['comments']))
+        self.assertEqual(['The valid anchor.'], [c['body'].split('.** ', 1)[1] for c in posts[1]['comments']])
+        self.assertIn('The rejected anchor.', posts[1]['body'])
+        self.assertIn('GitHub rejected the inline anchor', posts[1]['body'])
+
+    def test_generic_review_rejection_does_not_attempt_a_fallback_submission(self):
+        context, proposal = self.prepare_inline_review([
+            {'severity': 'Important', 'body': 'The rejected anchor.', 'path': 'src/app.py', 'line': 1},
+        ])
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                self.api.calls.append((method, path, payload))
+                raise self.ci.CIError('GitHub API request failed for reviews.', details={
+                    'message': 'Validation Failed', 'http_status': 422,
+                    'errors': [{'resource': 'PullRequestReview', 'field': 'body', 'code': 'invalid'}],
+                })
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, proposal)
+        posts = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/reviews')]
+        self.assertEqual('needs_attention', result['state'])
+        self.assertEqual(1, len(posts))
+        self.assertNotIn('GitHub rejected the inline anchor', posts[0]['body'])
+
+    def test_unidentified_anchor_rejection_moves_the_batch_to_the_body(self):
+        context, proposal = self.prepare_inline_review([
+            {'severity': 'Important', 'body': 'The first concern.', 'path': 'src/app.py', 'line': 1},
+            {'severity': 'Minor', 'body': 'The second concern.', 'path': 'src/app.py', 'line': 1},
+        ])
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                if not any(m == 'POST' and u.endswith('/reviews') for m, u, p in self.api.calls):
+                    self.api.calls.append((method, path, payload))
+                    raise self.ci.CIError('GitHub API request failed for reviews.', details={
+                        'message': 'Unprocessable Entity', 'status': '422',
+                        'errors': ['Pull request review thread line must be part of the diff'],
+                    })
+                return old_call(method, path, payload)
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, proposal)
+        posts = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/reviews')]
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(2, len(posts))
+        self.assertNotIn('comments', posts[1])
+        self.assertIn('The first concern.', posts[1]['body'])
+        self.assertIn('The second concern.', posts[1]['body'])
+
+    def test_anchor_rejection_accepts_thread_line_custom_error(self):
+        inline = [({'severity': 'Important', 'body': 'Concern.'},
+                   {'path': 'src/app.py', 'line': 1, 'side': 'RIGHT'})]
+        error = self.ci.CIError('GitHub API request failed for reviews.', details={
+            'message': 'Unprocessable Entity', 'status': '422',
+            'errors': [{'field': 'pull_request_review_thread.line', 'code': 'custom'}],
+        })
+        self.assertEqual({0}, self.ci.anchor_rejection(error, inline))
+
+    def test_anchor_rejection_accepts_path_errors(self):
+        inline = [({'severity': 'Important', 'body': 'Concern.'},
+                   {'path': 'src/app.py', 'line': 1, 'side': 'RIGHT'})]
+        # GitHub names the path when the file left the diff (live 422 shape),
+        # as a bare string, an indexed comment field or a thread field.
+        for errors in (
+            ['Path could not be resolved'],
+            [{'resource': 'PullRequestReview', 'field': 'comments.0.path', 'code': 'invalid'}],
+            [{'field': 'pull_request_review_thread.path', 'code': 'custom',
+              'message': 'Path could not be resolved'}],
+        ):
+            error = self.ci.CIError('GitHub API request failed for reviews.', details={
+                'message': 'Unprocessable Entity', 'status': '422', 'errors': copy.deepcopy(errors)})
+            self.assertEqual({0}, self.ci.anchor_rejection(error, inline))
+
+    def test_authorized_fork_review_publishes_when_head_repository_is_unchanged(self):
+        self.api.evidence['item']['head']['repo']['full_name'] = 'other/widget'
+        self.api.command_comments[90] = {'body': '/cc-review review', 'user': {'login': 'alice'}}
+        request = self.request(source='comment', comment_id=90, comment_kind='issue')
+        context = self.worker.prepare(request)
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(1, len([p for m, u, p in self.api.calls
+                                 if m == 'POST' and u.endswith('/reviews')]))
+
+    def test_review_withholds_when_pr_closes_immediately_before_submission(self):
+        context = self.worker.prepare(self.request())
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'GET' and path == 'repos/acme/widget/pulls/7':
+                self.api.evidence['item']['state'] = 'closed'
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
+        self.assertEqual('needs_attention', result['state'])
+        self.assertIn('PR changed before review publication', result['reason'])
+        self.assertFalse(any(m == 'POST' and u.endswith('/reviews') for m, u, p in self.api.calls))
+
+    def test_anchor_fallback_rechecks_the_open_pr_and_current_head(self):
+        context, proposal = self.prepare_inline_review([
+            {'severity': 'Important', 'body': 'The rejected anchor.', 'path': 'src/app.py', 'line': 1},
+        ])
+        old_call = self.api.call
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                self.api.calls.append((method, path, payload))
+                self.api.evidence['item']['head']['sha'] = 'b' * 40
+                raise self.ci.CIError('GitHub API request failed for reviews.', details={
+                    'message': 'Validation Failed', 'http_status': 422,
+                    'errors': [{'resource': 'PullRequestReview', 'field': 'comments.0.line', 'code': 'invalid'}],
+                })
+            return old_call(method, path, payload)
+        self.api.call = call
+        result = self.worker.finish(context, proposal)
+        posts = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/reviews')]
+        self.assertEqual('needs_attention', result['state'])
+        self.assertIn('PR changed before review publication', result['reason'])
+        self.assertEqual(1, len(posts))
 
     def test_triage_thread_failures_do_not_stop_other_threads(self):
         self.api.evidence['threads'] = review_threads()[:2]
@@ -615,13 +912,13 @@ class PublisherTests(unittest.TestCase):
         self.assertIn('2 bot threads answered, 1 resolved', result['reason'])
         self.assertIn('resolve failed on src/app.py:3', result['reason'])
 
-    def test_review_summary_saved_before_pr_review_is_posted(self):
+    def test_failed_review_post_keeps_the_status_retryable(self):
         context = self.worker.prepare(self.request())
         def broken(*args): raise self.ci.CIError('GitHub API request failed for reviews.')
         self.worker.publish = broken
         result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'body': 'Keep this finding.'})
         self.assertEqual('needs_attention', result['state'])
-        self.assertTrue(self.ci.read_summary(self.api.evidence['comments'][0]['body']).startswith('Keep this finding.'))
+        self.assertEqual('', self.ci.read_summary(self.api.evidence['comments'][0]['body']))
 
     def fix_api(self):
         old_call = self.api.call
@@ -645,6 +942,7 @@ class PublisherTests(unittest.TestCase):
         request = self.ci.route('pull_request_review_comment', thread_comment('/cc-review fix'), self.config, 'write')[0]
         context = self.worker.prepare(request)
         self.assertNotIn('terminal', context)
+        self.assertNotIn('review_bodies', context['snapshot'])
         self.assertEqual('T1', context['request']['target_thread'])
         self.assertEqual(['T1'], [t['id'] for t in context['snapshot']['threads']])
         self.assertEqual(['src/app.py'], list(context['snapshot']['file_contents']))
@@ -676,6 +974,106 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(self.ci.CIError):
             self.ci.validate_proposal(context['request'], dict(context['snapshot'], file_contents={'bin/tool': 'old'}),
                 {'status': 'completed', 'reason': '', 'fixed_threads': ['T1'], 'files': [{'path': 'bin/tool', 'content': 'new'}]}, self.config)
+
+    def test_targeted_fix_ignores_unrelated_review_history(self):
+        self.config['identity']['bot_login'] = 'rhuss-cc-review[bot]'
+        self.worker = self.ci.Coordinator(self.api, 'acme/widget', self.config, '1', 'https://github.com/acme/widget/actions/runs/1')
+        self.api.evidence['threads'] = review_threads()
+        self.api.command_comments[500] = {'body': '/cc-review fix', 'user': {'login': 'alice'}}
+        self.api.reviews = [{'body': '<!-- cc-review:ci-result:v1 abc --> ' + 'x' * 100000,
+                             'user': {'login': 'rhuss-cc-review[bot]'}}]
+        self.fix_api()
+        request = self.ci.route('pull_request_review_comment', thread_comment('/cc-review fix'), self.config, 'write')[0]
+        context = self.worker.prepare(request)
+        self.assertNotIn('terminal', context)
+        self.assertNotIn('review_bodies', context['snapshot'])
+
+    def test_pr_wide_fix_collects_own_review_body_findings(self):
+        own = ('Reviewed.\n\n### Findings in the review summary\n\n'
+               '**Important.** Fix the loader.\n\n'
+               '_Outside the current diff (`bin/tool`, line 2)._\n\n'
+               '<!-- cc-review:ci-result:v1 abc -->')
+        older = ('Reviewed earlier.\n\n### Findings in the review summary\n\n'
+                 '**Minor.** Fix the old loader.\n\n'
+                 '_Outside the current diff (`src/gone.py`, line 1)._\n\n'
+                 '<!-- cc-review:ci-result:v1 def -->')
+        # Reviews are listed oldest first; only the latest marked body is evidence.
+        self.api.reviews = [
+            {'body': older, 'commit_id': 'b' * 40, 'user': {'login': 'github-actions[bot]'}},
+            {'body': own, 'commit_id': 'a' * 40, 'user': {'login': 'github-actions[bot]'}},
+            {'body': 'Foreign review.', 'user': {'login': 'alice'}},
+            {'body': 'Own review without a result marker.', 'user': {'login': 'github-actions[bot]'}},
+        ]
+        self.api.evidence['threads'] = [review_threads()[0]]  # T1 open on src/app.py
+        self.api.evidence['files'] = [
+            {'filename': 'src/app.py', 'status': 'modified', 'patch': '@@ -1,2 +1,2 @@\n-old\n+new\n context'},
+            {'filename': 'bin/tool', 'status': 'modified', 'patch': '@@ -1,2 +1,2 @@\n-old\n+new\n context'},
+        ]
+        self.api.command_comments[90] = {'body': '/cc-review fix', 'user': {'login': 'alice'}}
+        request = self.request('fix', source='comment', comment_id=90, comment_kind='issue')
+        context = self.worker.prepare(request)
+        self.assertEqual([own], context['snapshot']['review_bodies'])
+        # The thread's file plus the file named only by the body-only finding.
+        self.assertEqual(['src/app.py', 'bin/tool'], self.api.fetched[-1])
+
+    def test_summary_finding_paths_reads_every_fallback_reason_and_skips_removed_files(self):
+        body = ('Reviewed.\n\n### Findings in the review summary\n\n'
+                '**Important.** A.\n\n_Outside the current diff (`a.py`, line 1)._\n\n'
+                '**Minor.** B.\n\n_Inline comment limit reached (`b.py`, line 2)._\n\n'
+                '**Minor.** C.\n\n_GitHub rejected the inline anchor (`c.py`, line 3)._\n\n'
+                '**Minor.** F.\n\n_Outside the current diff (`we&lt;ird&gt;.py`, line 5)._\n\n'
+                '### Still open\n\n'
+                '**Minor.** D.\n\n[Existing discussion](https://example.com)\n\n'
+                '**Minor.** E.\n\n_Outside the current diff (`d.py`, line 4)._')
+        self.assertEqual(['a.py', 'b.py', 'c.py', 'we<ird>.py'],
+                         self.ci.ci_review.summary_finding_paths([body]))
+        # A fallback finding on a deleted file is not fix evidence.
+        own = ('Reviewed.\n\n### Findings in the review summary\n\n'
+               '**Important.** Gone.\n\n_Outside the current diff (`gone.py`, line 1)._\n\n'
+               '**Important.** Stale.\n\n_Outside the current diff (`not-in-pr.py`, line 9)._\n\n'
+               '<!-- cc-review:ci-result:v1 abc -->')
+        self.api.reviews = [{'body': own, 'user': {'login': 'github-actions[bot]'}}]
+        self.api.evidence['threads'] = [review_threads()[0]]  # T1 open on src/app.py
+        self.api.evidence['files'] = [
+            {'filename': 'src/app.py', 'status': 'modified', 'patch': '@@ -1,2 +1,2 @@\n-old\n+new\n context'},
+            {'filename': 'gone.py', 'status': 'removed', 'patch': '@@ -1,1 +0,0 @@\n-old\n'},
+        ]
+        self.api.command_comments[90] = {'body': '/cc-review fix', 'user': {'login': 'alice'}}
+        request = self.request('fix', source='comment', comment_id=90, comment_kind='issue')
+        context = self.worker.prepare(request)
+        self.assertEqual(['src/app.py'], self.api.fetched[-1])
+
+    def test_summary_finding_paths_round_trips_every_rendered_fallback_reason(self):
+        # The renderer and the parser live in the same module; this pins them
+        # against drift so every published fallback reason stays fix evidence.
+        findings = [
+            {'severity': 'Important', 'body': 'A.', 'path': 'a.py', 'line': 1},
+            {'severity': 'Minor', 'body': 'B.', 'path': 'b.py', 'line': 2},
+            {'severity': 'Minor', 'body': 'C.', 'path': 'c.py', 'line': 3},
+        ]
+        fallback = [(findings[0], 'Outside the current diff'),
+                    (findings[1], 'Inline comment limit reached'),
+                    (findings[2], 'GitHub rejected the inline anchor')]
+        payload = self.ci.ci_review.review_payload('a' * 40, 'Reviewed', '<sub>footer</sub>',
+                                                   '<!-- cc-review:ci-result:v1 abc -->',
+                                                   [], fallback, [])
+        self.assertEqual(['a.py', 'b.py', 'c.py'],
+                         self.ci.ci_review.summary_finding_paths([payload['body']]))
+
+    def test_review_body_evidence_is_bounded(self):
+        body = '<!-- cc-review:ci-result:v1 abc --> ' + 'x' * 1000
+        self.api.reviews = [{'body': body, 'user': {'login': 'github-actions[bot]'}}]
+        bodies, complete = self.worker.own_review_bodies(7, 100)
+        self.assertEqual([], bodies)
+        self.assertFalse(complete)
+
+    def test_invalid_fix_target_records_attention_without_reading_a_head(self):
+        self.api.evidence['item'].pop('head')
+        request = self.request('fix', source='comment', comment_id=90, comment_kind='issue',
+                               state='needs_attention', reason='Command does not apply to this item.')
+        context = self.worker.prepare(request)
+        self.assertEqual('needs_attention', context['terminal']['state'])
+        self.assertIn('Command does not apply', context['terminal']['reason'])
 
     def test_fix_with_pending_checks_refused_before_model_run(self):
         self.api.evidence['checks'] = [{'name': 'test', 'status': 'in_progress', 'conclusion': None}]
@@ -767,7 +1165,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([{'labels': ['cc-review:pursue']}], self.label_posts())
 
     def test_assess_schema_requires_reply_and_assessment(self):
-        for op, fields in (('fix', {'files', 'fixed_threads', 'summary'}), ('triage', {'replies'}), ('review', {'body'}),
+        for op, fields in (('fix', {'files', 'fixed_threads', 'summary'}), ('triage', {'replies'}), ('review', {'body', 'findings'}),
                            ('assess', {'body', 'assessment', 'labels'})):
             self.assertEqual({'status', 'reason'} | fields, set(self.ci.proposal_schema(self.config, op)['properties']))
         assess = self.ci.proposal_schema(self.config, 'assess')
@@ -877,6 +1275,135 @@ class PublisherTests(unittest.TestCase):
         result = self.worker.finish(ctx, {'status': 'completed', 'reason': '', 'body': 'Reviewed'})
         self.assertEqual('completed', result['state'])
         self.assertFalse(any(m == 'POST' and u.endswith('/reviews') for m, u, _ in self.api.calls))
+
+
+FAKE_REVIEW_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+method = args[args.index('--method') + 1]
+endpoint = args[args.index('--method') + 2]
+payload = json.load(sys.stdin) if '--input' in args else None
+if method != 'POST' or not endpoint.endswith('/reviews'):
+    print('Unexpected endpoint: ' + endpoint, file=sys.stderr); sys.exit(1)
+root = Path(os.environ['CI_TEST_GH_DIR'])
+counter = root / 'review-posts'
+n = (int(counter.read_text()) if counter.exists() else 0) + 1
+counter.write_text(str(n))
+if n == 1:
+    if (root / 'plain-fail').exists():
+        # A real gh failure (auth, network, rate limit) writes to stderr and
+        # leaves stdout without a JSON body: details must come back None.
+        sys.stderr.write('gh: Authentication failed\n')
+        sys.exit(1)
+    errors_file = root / 'first-errors.json'
+    errors = json.loads(errors_file.read_text()) if errors_file.exists() else [
+        {'resource': 'PullRequestReview', 'field': 'comments.0.line', 'code': 'invalid'}]
+    body = json.dumps({'message': 'Validation Failed', 'status': '422', 'errors': errors})
+    sys.stdout.write('HTTP/1.1 422 Unprocessable Entity\r\nX-RateLimit-Remaining: 4999\r\n\r\n' + body + '\n')
+    sys.exit(1)
+body = json.dumps({'id': 9, 'user': {'login': 'github-actions[bot]'},
+                   'body': (payload or {}).get('body', '')})
+sys.stdout.write('HTTP/1.1 201 Created\r\nX-RateLimit-Remaining: 4999\r\n\r\n' + body + '\n')
+'''
+
+
+class ProductionReviewPostTests(unittest.TestCase):
+    """The real gh --include output parsing that feeds anchor_rejection (FR-008).
+
+    FakeGitHub replaces the API wholesale, so the production subprocess path
+    (gh api --include, headers stripped from stdout, 422 details parsed into
+    CIError.details) is otherwise never executed. Subclasses unittest.TestCase
+    and calls PolicyTests.setUp directly so the inherited tests are not re-run.
+    """
+    request = PolicyTests.request
+
+    def setUp(self):
+        PolicyTests.setUp(self)
+
+    def tearDown(self):
+        PolicyTests.tearDown(self)
+
+    def fake_gh_env(self, first_errors=None, preseed_posts=None, plain_fail=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        gh = Path(tmp.name) / 'gh'
+        gh.write_text(FAKE_REVIEW_GH)
+        gh.chmod(0o755)
+        saved = {key: os.environ.get(key) for key in ('PATH', 'CI_TEST_GH_DIR')}
+        os.environ['PATH'] = str(Path(tmp.name)) + os.pathsep + os.environ['PATH']
+        os.environ['CI_TEST_GH_DIR'] = tmp.name
+        def restore():
+            for key, value in saved.items():
+                if value is None: os.environ.pop(key, None)
+                else: os.environ[key] = value
+        self.addCleanup(restore)
+        if first_errors is not None:
+            (Path(tmp.name) / 'first-errors.json').write_text(json.dumps(first_errors))
+        if preseed_posts is not None:
+            (Path(tmp.name) / 'review-posts').write_text(str(preseed_posts))
+        if plain_fail:
+            (Path(tmp.name) / 'plain-fail').write_text('')
+
+    def run_inline_review(self):
+        real = self.ci.GitHub()
+        api = FakeGitHub(snapshot())
+
+        def call(method, path, payload=None):
+            if method == 'POST' and path.endswith('/reviews'):
+                api.calls.append((method, path, payload))
+                return real.call(method, path, payload)
+            return FakeGitHub.call(api, method, path, payload)
+        api.call = call
+        api.evidence['files'] = [
+            {'filename': 'src/app.py', 'status': 'modified',
+             'patch': '@@ -1,2 +1,2 @@\n-old\n+new\n context'}]
+        worker = self.ci.Coordinator(api, 'acme/widget', self.config, '1',
+                                     'https://github.com/acme/widget/actions/runs/1')
+        context = worker.prepare(self.request())
+        proposal = {'status': 'completed', 'reason': '', 'body': 'Reviewed', 'findings': [
+            {'severity': 'Important', 'body': 'The rejected anchor.', 'path': 'src/app.py', 'line': 1},
+            {'severity': 'Minor', 'body': 'The valid anchor.', 'path': 'src/app.py', 'line': 1},
+        ]}
+        result = worker.finish(context, proposal)
+        posts = [p for m, u, p in api.calls if m == 'POST' and u.endswith('/reviews')]
+        return result, posts
+
+    def test_review_post_422_details_reach_the_fallback_submission(self):
+        self.fake_gh_env()
+        result, posts = self.run_inline_review()
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(2, len(posts))
+        self.assertEqual(['The valid anchor.'], [c['body'].split('.** ', 1)[1] for c in posts[1]['comments']])
+        self.assertIn('The rejected anchor.', posts[1]['body'])
+        self.assertIn('GitHub rejected the inline anchor', posts[1]['body'])
+
+    def test_path_anchor_rejection_from_real_gh_output_moves_the_finding(self):
+        self.fake_gh_env(first_errors=[{'resource': 'PullRequestReview',
+                                        'field': 'comments.0.path', 'code': 'invalid'}])
+        result, posts = self.run_inline_review()
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(2, len(posts))
+        self.assertEqual(['The valid anchor.'], [c['body'].split('.** ', 1)[1] for c in posts[1]['comments']])
+        self.assertIn('The rejected anchor.', posts[1]['body'])
+
+    def test_review_post_success_response_parses_after_headers(self):
+        self.fake_gh_env(preseed_posts=1)  # the first and only POST gets the 201 response
+        value = self.ci.GitHub().call('POST', 'repos/acme/widget/pulls/7/reviews',
+                                      {'event': 'COMMENT', 'body': 'Reviewed'})
+        self.assertEqual(9, value['id'])  # headers stripped, JSON body parsed
+        result, posts = self.run_inline_review()
+        self.assertEqual('completed', result['state'])
+        self.assertEqual(1, len(posts))
+        self.assertEqual(2, len(posts[0]['comments']))
+
+    def test_review_post_failure_without_json_body_stays_generic(self):
+        self.fake_gh_env(plain_fail=True)  # gh writes to stderr only; no JSON on stdout
+        result, posts = self.run_inline_review()
+        self.assertEqual('needs_attention', result['state'])
+        self.assertEqual(1, len(posts))
+        self.assertIn('GitHub API request failed', result['reason'])
+        self.assertNotIn('GitHub rejected the inline anchor', posts[0]['body'])
 
 
 class SweepTests(unittest.TestCase):

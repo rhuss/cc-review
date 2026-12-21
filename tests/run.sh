@@ -5601,7 +5601,7 @@ test_local_record() {
 
 test_ci() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
+  if output="$(python3 -B "$ROOT/tests/test_diff_hunks.py" 2>&1 && python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
 }
 
 test_assessment_module() {
