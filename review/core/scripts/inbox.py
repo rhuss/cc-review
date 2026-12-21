@@ -7,6 +7,8 @@ only a one-line JSON summary naming that file, never the snapshot itself.
 Needs network access to the GitHub API.
 
 Contextual assessment uses commands/inbox.md; PR action eligibility is shared.
+The --auto and --unattended run-mode flags are echoed in the summary (both given:
+unattended); the command flow decides the behavior.
 Requires Python 3.9+ and gh; reviewer state is read without creating any paths.
 """
 
@@ -174,7 +176,14 @@ def parse_args(argv):
                         help="comma-separated pr,issue,discussion; repeat to combine (default: all)")
     parser.add_argument("--limit", type=int, default=10, help="items per type, 1..100 (default: 10)")
     parser.add_argument("--since", metavar="YYYY-MM-DD", help="updated-since date for all selected types")
+    parser.add_argument("--auto", action="store_true",
+                        help="cc-review records the action per attention item and asks one confirmation")
+    parser.add_argument("--unattended", action="store_true",
+                        help="run the whole sweep with no human; implies the --auto decision")
     args = parser.parse_args(argv)
+    if args.auto and args.unattended:
+        # --unattended implies the auto-decision: both flags behave as unattended (FR-016).
+        args.auto = False
     if args.repo is not None and (not re.fullmatch(REPO_PATTERN, args.repo)
                       or args.repo.split("/")[1] in (".", "..")):
         parser.error("--repo must be owner/name")
@@ -712,7 +721,8 @@ def collect(args, github, now=None):
     snapshot = {
         "schema_version": 1, "repository": repository, "repository_url": repo["url"],
         "host": github.host, "user": login, "collected_at": now.isoformat(),
-        "scope": {"types": args.types, "limit_per_type": args.limit, "since": args.since,
+        "scope": {"auto": args.auto, "unattended": args.unattended,
+                  "types": args.types, "limit_per_type": args.limit, "since": args.since,
                   "discussion_since": discussion_since, "pr_issue_state": "open",
                   "discovery_limit_per_reason": 100,
                   "pr_actions": {"review_mode": "default", "include_review_drafts": False,
@@ -753,6 +763,7 @@ def collect(args, github, now=None):
 
 def summarize(snapshot):
     return {"repository": snapshot["repository"], "user": snapshot["user"],
+            "auto": snapshot["scope"]["auto"], "unattended": snapshot["scope"]["unattended"],
             "sources": {source["type"]: {"status": source["status"], "selected": source["selected"]}
                         for source in snapshot["sources"]},
             "items": len(snapshot["items"]), "warnings": len(snapshot["warnings"])}
