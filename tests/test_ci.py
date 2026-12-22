@@ -935,6 +935,9 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(['T1', 'T2'], posted)
         self.assertEqual(['T1', 'T2'], resolves)
         self.assertEqual([], [p for m, u, p in self.api.calls if u == 'graphql' and 'resolveReviewThread' in p['query']])
+        # The PAT carries nothing but the two resolve mutations.
+        self.assertEqual(2, len(pat_api.calls))
+        self.assertTrue(all(u == 'graphql' and 'resolveReviewThread' in p['query'] for m, u, p in pat_api.calls))
         self.assertEqual(['pat-token'], constructed)
         self.assertEqual('completed', result['state'])
 
