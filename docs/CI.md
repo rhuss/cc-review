@@ -303,8 +303,16 @@ read/write on the repository. App installation tokens can answer review
 threads but GitHub refuses their `resolveReviewThread` mutation, so the
 finish step falls back to this token when a triage proposes resolutions;
 without it, a refused resolve is reported for a maintainer to do manually.
-Rotate it by generating a new PAT and overwriting the secret; nothing else
-changes.
+Store it as `CC_REVIEW_RESOLVE_TOKEN` with `gh secret set` and forward it in
+the caller workflow's `secrets:` block:
+
+```yaml
+    secrets:
+      resolve_token: ${{ secrets.CC_REVIEW_RESOLVE_TOKEN }}
+```
+
+The template `ci.py setup` writes already forwards it. Rotate the token by
+generating a new PAT and overwriting the secret; nothing else changes.
 
 ## Limits and failures
 
