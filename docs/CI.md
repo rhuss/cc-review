@@ -298,6 +298,14 @@ ignored, so older callers keep validating after `ci update`.
 Supply secrets with `gh secret set` using stdin or a private local file. Doctor
 reads secret names only. Provider values never enter item snapshots or prompts.
 
+An optional `resolve_token` secret holds a fine-grained PAT with pull requests
+read/write on the repository. App installation tokens can answer review
+threads but GitHub refuses their `resolveReviewThread` mutation, so the
+finish step falls back to this token when a triage proposes resolutions;
+without it, a refused resolve is reported for a maintainer to do manually.
+Rotate it by generating a new PAT and overwriting the secret; nothing else
+changes.
+
 ## Limits and failures
 
 Defaults: 10 sweep items, 30 model turns, 15 model minutes per item and 100,000 diff

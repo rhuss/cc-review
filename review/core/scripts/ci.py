@@ -1016,6 +1016,12 @@ class Coordinator:
             return 'Assessment posted' + (', labeled ' + ', '.join(f'`{label}`' for label in labels) if labels else '')
         elif op == 'triage':
             threads = {t['id']: t for t in snapshot['threads']}
+            # Installation tokens cannot resolve review threads: GitHub
+            # refuses the mutation ("Resource not accessible by
+            # integration"). A PAT in CC_REVIEW_RESOLVE_TOKEN resolves
+            # them; without one, a refused resolve is reported instead.
+            resolve_api = (GitHub(os.environ['CC_REVIEW_RESOLVE_TOKEN'])
+                           if os.environ.get('CC_REVIEW_RESOLVE_TOKEN') else self.api)
             answered = resolved = 0
             for reply in proposal.get('replies', []):
                 tid = reply['thread_id']; thread_marker = marker + '<!-- ' + digest(tid) + ' -->'
@@ -1032,7 +1038,7 @@ class Coordinator:
                     self.warnings.append(f'reply failed on {where}'); continue
                 if reply['resolve'] and not threads[tid].get('isResolved'):
                     try:
-                        self.api.call('POST', 'graphql', {'query': 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', 'variables': {'id': tid}})
+                        resolve_api.call('POST', 'graphql', {'query': 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', 'variables': {'id': tid}})
                         resolved += 1
                     except CIError: self.warnings.append(f'resolve failed on {where}')
                 elif reply['resolve']: resolved += 1
