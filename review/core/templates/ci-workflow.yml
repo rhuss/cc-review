@@ -40,3 +40,4 @@ jobs:
     secrets:
       anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
       app_private_key: ${{ secrets.CC_REVIEW_APP_PRIVATE_KEY }}
+      resolve_token: ${{ secrets.CC_REVIEW_RESOLVE_TOKEN }}

@@ -24,6 +24,10 @@ inputs:
   github_token:
     description: Repository or installation token; never passed to the model
     required: true
+  resolve_token:
+    description: Optional PAT that resolves review threads, which installation tokens cannot; empty disables the fallback
+    required: false
+    default: ''
   result:
     description: Structured model result JSON, or empty after failure
     required: false
@@ -72,6 +76,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
+        CC_REVIEW_RESOLVE_TOKEN: ${{ inputs.resolve_token }}
         CC_CONFIG: ${{ inputs.config }}
         CC_WORK_DIR: ${{ inputs.work_dir }}
         CC_RESULT: ${{ inputs.result }}
