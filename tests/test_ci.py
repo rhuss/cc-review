@@ -912,6 +912,32 @@ class PublisherTests(unittest.TestCase):
         self.assertIn('2 bot threads answered, 1 resolved', result['reason'])
         self.assertIn('resolve failed on src/app.py:3', result['reason'])
 
+    def test_resolves_go_through_the_pat_and_replies_through_the_app_token(self):
+        self.api.evidence['threads'] = review_threads()[:2]
+        pat_api = FakeGitHub(self.api.evidence)
+        constructed = []
+        def make_github(token=None):
+            constructed.append(token)
+            return pat_api
+        old_github = self.ci.GitHub
+        self.ci.GitHub = make_github
+        os.environ['CC_REVIEW_RESOLVE_TOKEN'] = 'pat-token'
+        try:
+            context = self.worker.prepare(self.request('triage'))
+            replies = [{'thread_id': t, 'body': 'Addressed.', 'resolve': True, 'evidence': 'seen'} for t in ('T1', 'T2')]
+            result = self.worker.finish(context, {'status': 'completed', 'reason': '', 'replies': replies})
+        finally:
+            del os.environ['CC_REVIEW_RESOLVE_TOKEN']
+            self.ci.GitHub = old_github
+        # Replies stay on the App installation handle; resolves switch to the PAT.
+        posted = [p['variables']['id'] for m, u, p in self.api.calls if u == 'graphql' and 'addPullRequestReviewThreadReply' in p['query']]
+        resolves = [p['variables']['id'] for m, u, p in pat_api.calls if u == 'graphql' and 'resolveReviewThread' in p['query']]
+        self.assertEqual(['T1', 'T2'], posted)
+        self.assertEqual(['T1', 'T2'], resolves)
+        self.assertEqual([], [p for m, u, p in self.api.calls if u == 'graphql' and 'resolveReviewThread' in p['query']])
+        self.assertEqual(['pat-token'], constructed)
+        self.assertEqual('completed', result['state'])
+
     def test_failed_review_post_keeps_the_status_retryable(self):
         context = self.worker.prepare(self.request())
         def broken(*args): raise self.ci.CIError('GitHub API request failed for reviews.')
