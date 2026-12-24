@@ -631,6 +631,35 @@ class LocalRecordTest(unittest.TestCase):
         self.cli('finish', '--attempt-id', first['attempt_id'], '--post-id', '501', '--url', 'https://x/501')
         self.assertEqual('posted', self.cli(*self.claim_args('Text' + line.format('run-2'), 'run-2'))['result'])
 
+    def reply_args(self, text, run, *more):
+        return ('claim', '--item', 'pr/7', '--surface', 'thread-reply', '--target', '101', '--body-file', self.body(text),
+                '--command', 'triage', '--run-id', run, '--mode', 'marker-free') + more
+
+    def test_an_open_reply_blocks_other_words_of_another_run(self):
+        self.cli(*self.reply_args('Fixed.', 'run-1'))
+        self.assertIn('less than 30 minutes', self.cli(*self.reply_args('It is fixed now.', 'run-2'), code=4))
+        self.assertIn('less than 30 minutes', self.cli('answer-thread', '--pr', '7', '--root', '101', '--answer', 'retry', code=4))
+        self.age_attempts()
+        self.assertEqual('unsettled', self.cli(*self.reply_args('It is fixed now.', 'run-2'))['result'])
+        self.cli('answer-thread', '--pr', '7', '--root', '101', '--answer', 'retry')
+        self.assertEqual('claimed', self.cli(*self.reply_args('It is fixed now.', 'run-2'))['result'])
+
+    def test_a_reply_to_the_same_activity_is_done(self):
+        first = self.cli(*self.reply_args('Fixed.', 'run-1', '--activity', 'k1'))
+        self.cli('finish', '--attempt-id', first['attempt_id'], '--post-id', '501', '--url', 'https://x/501')
+        self.assertEqual('501', self.cli(*self.reply_args('Other words', 'run-2', '--activity', 'k1'))['post_id'])
+        self.assertEqual('free', self.cli(*self.reply_args('Other words', 'run-2', '--activity', 'k2', '--check'))['result'])
+
+    def test_the_same_text_answers_a_newer_comment_again(self):
+        first = self.cli(*self.reply_args('Confirmed.', 'run-1'))
+        self.cli('finish', '--attempt-id', first['attempt_id'], '--post-id', '501', '--url', 'https://x/501')
+        own = self.node('Confirmed.')
+        seen = self.comments(own)
+        self.assertEqual('posted', self.cli(*self.reply_args('Confirmed.', 'run-2', '--comments-file', seen))['result'])
+        seen = self.comments(own, self.node('And now?', author='alice', number=502))
+        self.assertEqual('posted', self.cli(*self.reply_args('Confirmed.', 'run-1', '--comments-file', seen))['result'])
+        self.assertEqual('claimed', self.cli(*self.reply_args('Confirmed.', 'run-2', '--comments-file', seen))['result'])
+
     def test_a_recorded_comment_settles_no_other_attempt(self):
         def args(target, *more):
             return ('claim', '--item', 'pr/7', '--surface', 'pr-comment', '--target', target, '--body-file',

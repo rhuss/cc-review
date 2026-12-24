@@ -8,12 +8,14 @@
 # Options: --owner <o> --repo <r> --pr <n> --user <login> --command <c>
 #          --run-id <id> --mode marker-free|markers --body-file <file>
 #          [--old-marker <text>] [--earlier-attempt posted|retry] [--check]
+#          [--activity <key>]
 #
 # The body is posted as it is. Whether it is already on the PR is decided by the
 # local record and by the text of the user's own comments (post-lib.sh);
 # --source is the discussion a PR comment continues: one comment per run and
 # source. --old-marker recognizes a post that an earlier version of cc-review
-# marked with this hidden text. --check posts nothing: it answers FREE when
+# marked with this hidden text. --activity names the reviewer activity that a
+# reply answers: another run's reply to the same activity counts as this one. --check posts nothing: it answers FREE when
 # nothing speaks against posting.
 #
 # Stdout is exactly one result line (<root> is the root comment id of the
@@ -38,13 +40,13 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RECHECK_DELAY="${CC_REVIEW_POST_RECHECK_DELAY:-20}"
 
 usage() {
-  echo "Usage: post-once.sh thread-reply|pr-comment --owner <o> --repo <r> --pr <n> --user <login> --command <c> --run-id <id> --mode marker-free|markers --body-file <file> [--thread <id>] [--source <id>] [--old-marker <text>] [--earlier-attempt posted|retry] [--check]" >&2
+  echo "Usage: post-once.sh thread-reply|pr-comment --owner <o> --repo <r> --pr <n> --user <login> --command <c> --run-id <id> --mode marker-free|markers --body-file <file> [--thread <id>] [--source <id>] [--old-marker <text>] [--earlier-attempt posted|retry] [--activity <key>] [--check]" >&2
   exit 2
 }
 
 KIND="${1:-}"
 case "$KIND" in thread-reply|pr-comment) shift ;; *) usage ;; esac
-OWNER="" REPO="" PR="" GH_LOGIN="" COMMAND="" RUN_ID="" MODE="" BODY_FILE="" THREAD="" SOURCE="" OLD_MARKER="" EARLIER="" CHECK=""
+OWNER="" REPO="" PR="" GH_LOGIN="" COMMAND="" RUN_ID="" MODE="" BODY_FILE="" THREAD="" SOURCE="" OLD_MARKER="" EARLIER="" CHECK="" ACTIVITY=""
 while [ $# -gt 0 ]; do
   if [ "$1" = --check ]; then CHECK=--check; shift; continue; fi
   [ $# -ge 2 ] || usage
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do
     --body-file) BODY_FILE="$2" ;;
     --thread) THREAD="$2" ;;
     --source) SOURCE="$2" ;;
+    --activity) ACTIVITY="$2" ;;
     --old-marker) OLD_MARKER="$2" ;;
     --earlier-attempt) EARLIER="$2" ;;
     *) usage ;;
@@ -101,7 +104,10 @@ read_comments() {
     try "$T/read.err" fetch_issue_comments "$OWNER" "$REPO" "$PR" > "$T/comments.json"
     return
   fi
-  try "$T/read.err" fetch_pr_threads "$PR" "$OWNER" "$REPO" > "$T/threads.json" || return 1
+  # Another thread that could not be read completely does not matter here
+  try "$T/read.err" fetch_pr_threads "$PR" "$OWNER" "$REPO" > "$T/threads.json" \
+    || jq -e --arg t "$THREAD" 'any(.[]; .id == $t and .comments.pageInfo.hasNextPage != true)' \
+      "$T/threads.json" >/dev/null 2>&1 || return 1
   jq --arg t "$THREAD" '[.[] | select(.id == $t) | .comments.nodes[]]' "$T/threads.json" > "$T/comments.json"
 }
 
@@ -110,6 +116,7 @@ CLAIM_ARGS=()
 claim_args() {
   CLAIM_ARGS=(--item "pr/$PR" --surface "$KIND" --body-file "$BODY_FILE" --command "$COMMAND" --run-id "$RUN_ID" --mode "$MODE")
   if [ "$KIND" = thread-reply ]; then CLAIM_ARGS+=(--target "$ROOT"); elif [ -n "$SOURCE" ]; then CLAIM_ARGS+=(--target "$SOURCE"); fi
+  [ -z "$ACTIVITY" ] || CLAIM_ARGS+=(--activity "$ACTIVITY")
 }
 
 # lookup: asks the record and opens the attempt; prints the result line and exits

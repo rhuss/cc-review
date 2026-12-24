@@ -599,7 +599,7 @@ do_reviewer_triage() {
     # is checked: until then it would read as a new comment
     if [ "$known_posts" -gt 0 ] && [ -n "$action_body" ] \
       && [ "$(pr_field ".actions.reviewer_replies[\"$activity_key\"] // \"\"")" = "" ]; then
-      post_once thread-reply "$comment_id" "$action_body" --thread "$thread_id" --check
+      post_once thread-reply "$comment_id" "$action_body" --thread "$thread_id" --activity "$activity_key" --check
       case "$POST_WORD" in
         FOUND) "$BULK_STATE" record "$RUN" "$PR" reviewer_reply "$activity_key" "$POST_ID" >/dev/null ;;
         UNSETTLED) continue ;;
@@ -648,7 +648,7 @@ do_reviewer_triage() {
         if [ -n "$marker_reply" ]; then
           response_id="$marker_reply"
         else
-          post_once thread-reply "$comment_id" "$action_body" --thread "$thread_id"
+          post_once thread-reply "$comment_id" "$action_body" --thread "$thread_id" --activity "$activity_key"
           case "$POST_WORD" in
             POSTED) response_id="$POST_ID"; posted=$((posted + 1)) ;;
             FOUND) response_id="$POST_ID" ;;
@@ -907,7 +907,9 @@ do_triage() {
   # run records its own replies: they do not make the record of the PR complete
   while IFS= read -r tid; do
     [ -n "$tid" ] || continue
-    if has_recorded_reply "$threads" "$tid"; then
+    # Accepted once, a resume accepts it again: by then the record is not empty
+    if [ "$(pr_field "any((.actions.stale_answered // [])[]; . == \"$tid\")")" = true ] || has_recorded_reply "$threads" "$tid"; then
+      TID="$tid" "$BULK_STATE" pr-set "$RUN" "$PR" '.actions.stale_answered=((.actions.stale_answered // []) + [env.TID] | unique)' >/dev/null
       stale_threads+=("$tid")
     else
       echo "Warning: thread $tid on PR #$PR has no recorded reply; left open" >&2

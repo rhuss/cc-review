@@ -1726,6 +1726,9 @@ Each entry is performed by its `kind`, in order; the text of every reply and com
    set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" --command review \
      --run-id "$RUN_MARKER" --mode "$POSTING_MODE" --body-file "$DRAFT_DIR/resolution-$I.md" \
      --thread "$(printf '%s' "$ENTRY" | jq -r '.thread_id')"
+   # The activity this reply answers; an earlier version named it in a hidden line of the reply
+   ACTIVITY_KEY=$(printf '%s' "$ENTRY" | jq -r '.activity.activity_key // empty')
+   [ -n "$ACTIVITY_KEY" ] && set -- "$@" --activity "$ACTIVITY_KEY" --old-marker "\"activity_key\":\"$ACTIVITY_KEY\""
    [ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
    RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$DRAFT_DIR/resolution-$I.err"); RC=$?
    [ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$DRAFT_DIR/resolution-$I.err")"

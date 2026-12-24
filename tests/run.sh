@@ -3575,6 +3575,23 @@ test_bulk_apply_triage_repairs_shared_state() {
   assert_json "the shared state has the recorded reply again" "$(record_json '.threads."7"."102"')" '.action' "rejected"
 }
 
+test_fetch_threads_pages_in_zsh() {
+  local sh out
+  mkdir -p "$TEST_TMP/pages"
+  cat > "$TEST_TMP/pages/gh" <<'SH'
+#!/usr/bin/env bash
+more=true id=A
+for a in "$@"; do case "$a" in cursor=*) more=false id=B ;; esac; done
+printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":%s,"endCursor":"c1"},"nodes":[{"id":"%s","comments":{"nodes":[]}}]}}}}}\n' "$more" "$id"
+SH
+  chmod +x "$TEST_TMP/pages/gh"
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    out="$(PATH="$TEST_TMP/pages:$PATH" CC_REVIEW_PLATFORM=github "$sh" -c '. "$1"; fetch_pr_threads 7 acme widget' _ "$SCRIPTS/platform.sh" 2>&1)"
+    assert_json "$sh: both pages are read" "$out" 'map(.id) | join(",")' "A,B"
+  done
+}
+
 test_triage_state() {
   # Threads that an earlier version kept in the checkout are read once
   printf '{"7":{"comments":{"101":{"handledAt":"2026-01-01T00:00:00Z","action":"accepted","ourReplyId":"900"}}}}' > "$TEST_TMP/triage-state.json"
@@ -3650,6 +3667,26 @@ test_bulk_apply_triage_crash_after_post() {
   assert_json "the thread knows its reply" "$(tstate get 7 101)" '.ourReplyId' "900"
 }
 
+# A new run after the reply was posted but its thread not resolved: same activity,
+# other words, no second reply
+test_bulk_apply_reviewer_new_run_keeps_the_reply() {
+  reviewer_permission_fixture
+  local first="$REVIEWER_RUN" run out now
+  out="$(FAKE_GH_FAIL='api graphql*resolveReviewThread*' FAKE_GH_FAIL_MSG='HTTP 500' btriage "$first" 2>&1)"
+  assert_contains "the reply is posted, the resolution fails" "$out" "PARTIAL stale=1 replies=1"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  jq --arg now "$now" '.data.repository.pullRequest.reviewThreads.nodes[0].comments |= (.totalCount = 2
+    | .nodes += [{id:"PRRC_reply",databaseId:1001,author:{login:"me"},body:"Verified.",createdAt:$now,updatedAt:$now}])' \
+    "$TEST_TMP/gh/graphql-threads-7.json" > "$TEST_TMP/t.json" && mv "$TEST_TMP/t.json" "$TEST_TMP/gh/graphql-threads-7.json"
+  run="$(triage_run_pr7 "$(jq -r .expected_head "$TEST_TMP/bulk/$first/pr-7/triage-plan.json")")"
+  bstate pr-set "$run" 7 '.triage_role="reviewer"' '.author="alice"' '.authored_by_user=false' >/dev/null
+  mkdir -p "$TEST_TMP/bulk/$run/pr-7"
+  jq '.cc_review_threads[0].body = "I checked it, this is fixed."' "$TEST_TMP/bulk/$first/pr-7/triage-plan.json" > "$TEST_TMP/bulk/$run/pr-7/triage-plan.json"
+  : > "$TEST_TMP/gh.log"
+  assert_contains "the new run only resolves" "$(btriage "$run" 2>&1)" "ACTIONED replies=0 resolved=1"
+  assert_not_contains "no second reply" "$(cat "$TEST_TMP/gh.log")" "/replies"
+}
+
 # Stale handled threads: resolved with a recorded reply only; without any record
 # of the PR the user's own reply counts
 test_bulk_apply_triage_never_resolves_unanswered() {
@@ -3670,6 +3707,10 @@ test_bulk_apply_triage_never_resolves_unanswered() {
   assert_contains "the open threads are named" "$out" "thread PRRT_2 on PR #7 has no recorded reply"
   assert_json "the reason says so" "$(bstate pr-get "$run" 7)" '.reason' "2 threads left open: no recorded reply"
   rm "$TEST_TMP/record.json"
+  out="$(btriage "$run" 2>&1)"
+  # The authorship fallback holds for a resume, when the record is not empty any more
+  bstate pr-set "$run" 7 '.status="partially-applied"' '.actions.resolved=[]' >/dev/null
+  tstate set 7 555 accepted 901 >/dev/null
   out="$(btriage "$run" 2>&1)"
   assert_json "without a record the user's own reply counts" "$(bstate pr-get "$run" 7)" '.actions.resolved | join(",")' "PRRT_2"
 }
@@ -6494,6 +6535,8 @@ main() {
   run_test test_bulk_apply_triage_unsettled_reply
   run_test test_bulk_apply_triage_crash_after_post
   run_test test_bulk_apply_triage_never_resolves_unanswered
+  run_test test_bulk_apply_reviewer_new_run_keeps_the_reply
+  run_test test_fetch_threads_pages_in_zsh
   run_test test_bulk_state_resume_plan_edge_branches
   run_test test_bulk_select_triage_keeps_only_own_prs
   run_test test_bulk_select_explicit_list

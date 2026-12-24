@@ -16,6 +16,7 @@ Usage: local_record.py <subcommand> --repo owner/name --user <login> [--host git
   begin  --item pr/12 --surface review --body-file F --command review --run-id R --mode markers [--target T]
          [--review-file F]   what a review covers (a ReviewRecord without its id and time): kept on
                              the attempt and stored as a review once the attempt becomes a post
+         [--activity K]      the reviewer activity key that a thread reply answers
   finish --attempt-id A --post-id P --url U [--posted-at T]
   settle --attempt-id A --comments-file F
   abandon --attempt-id A
@@ -435,12 +436,14 @@ class Record:
         if mode not in MODES:
             raise RecordError('mode must be marker-free or markers.')
 
-    def begin(self, item, surface, body, *, target=None, command, run_id, mode, review=None):
+    def begin(self, item, surface, body, *, target=None, command, run_id, mode, review=None,
+              activity=None):
         """Record the intent to post body before the network call; returns the attempt.
 
         review (surface review only) is what the review covers, a ReviewRecord without review_id
         and submitted_at. However the attempt becomes a post later, also through another run or
         the user's answer, the review is stored with the commit and range of this attempt.
+        activity is the reviewer activity key that a thread reply answers.
         """
         self._check_new_attempt(item, surface, body, target, command, run_id, mode)
         digest = _digest(surface, body)
@@ -468,6 +471,8 @@ class Record:
                        'run_id': run_id, 'mode': mode}
             if review is not None:
                 attempt['review'] = review
+            if activity is not None:
+                attempt['activity'] = activity
             state['attempts'][attempt_id] = attempt
             return dict(attempt)
 
@@ -592,17 +597,24 @@ class Record:
                 return dict(post)
         return None
 
+    @staticmethod
+    def _fresh(attempt):
+        started = _parse_time(attempt.get('started_at'))
+        return started is not None and 0 <= (_now() - started).total_seconds() < LEASE
+
     def claim(self, item, surface, body, *, target=None, command, run_id, mode, comments=None,
-              earlier_attempt=None, check=False, review=None):
+              earlier_attempt=None, check=False, review=None, activity=None):
         """May body be posted now? One answer from the record and the comments already fetched.
 
         Returns (result, detail); the module documentation lists the results. A post counts as
         done when this run already made it (with whatever text), or when the same text is
         recorded for the same target; the target of a review is the reviewed commit. An open
         attempt is first looked for among the comments. Only the user can settle what stays
-        open, and nothing is posted until then. For a review every open attempt at the same
-        commit counts, whatever its run or text: a new run words the same findings differently.
-        An attempt at another commit is another review and never stands for this one.
+        open, and nothing is posted until then. Every open attempt at the same target counts,
+        whatever its run or text: a new run words the same answer differently. A review attempt
+        at another commit is another review and never stands for this one. A reply that answers
+        the same reviewer activity is done too. An earlier reply of another run is not, once
+        somebody else wrote in the thread after it: then this one answers the newer comment.
         """
         self._check_new_attempt(item, surface, body, target, command, run_id, mode)
         if earlier_attempt not in (None, 'posted', 'retry'):
@@ -613,8 +625,24 @@ class Record:
             if any(entry.get(name) != value for name, value in
                    (('item', item), ('surface', surface), ('target', target))):
                 return False
-            return (entry.get('run_id') == run_id or entry.get('body_sha256') == digest
-                    or is_open and surface == 'review')
+            return (own(entry) or entry.get('body_sha256') == digest and not answered_since(entry)
+                    or is_open and (target is not None or entry.get('body_sha256') == digest))
+
+        def own(entry):
+            return entry.get('run_id') == run_id or activity is not None and entry.get('activity') == activity
+
+        def answered_since(post):
+            if surface != 'thread-reply' or not post.get('post_id'):
+                return False
+            ids = [str(row.get('id')) for row in rows]
+            if post['post_id'] in ids:
+                later = rows[ids.index(post['post_id']) + 1:]
+            else:
+                since = _parse_time(post.get('posted_at') or post.get('started_at'))
+                later = [r for r in rows if since and (_parse_time(r.get('createdAt')) or since) > since]
+            return any(str(row.get('author') or '').lower() != self.user.lower() for row in later)
+
+        rows = comments or []
 
         def done(post):
             user_only = str(post.get('post_id', '')).startswith('user-confirmed:')
@@ -623,14 +651,13 @@ class Record:
         for post in self._state['posts'].values():
             if same(post):
                 return done(dict(post))
-        rows = comments or []
         for attempt in [a for a in self.open_attempts(item, surface) if same(a, is_open=True)]:
             post = self.settle(attempt, rows)
             if post is not None:
-                return done(post)
-            started = _parse_time(attempt.get('started_at'))
-            fresh = started is not None and 0 <= (_now() - started).total_seconds() < LEASE
-            if fresh and attempt.get('run_id') != run_id:
+                if own(post) or not answered_since(post):
+                    return done(post)
+                continue
+            if self._fresh(attempt) and attempt.get('run_id') != run_id:
                 raise RecordBusy('another run opened an attempt for ' + item + ' on ' + surface
                                  + ' less than 30 minutes ago; it may still be posting.')
             if earlier_attempt is None:
@@ -643,7 +670,7 @@ class Record:
         if check:
             return 'free', {}
         return 'claimed', self.begin(item, surface, body, target=target, command=command,
-                                     run_id=run_id, mode=mode, review=review)
+                                     run_id=run_id, mode=mode, review=review, activity=activity)
 
     # ------------------------------------------------------------------ reviews
 
@@ -729,7 +756,7 @@ class Record:
         return self._mutate(change)
 
     def settle_threads(self, pr, threads):
-        """Look for interrupted triage replies in the fetched threads of a pull request.
+        """Look for interrupted replies in the fetched threads of a pull request.
         Returns {settled: [{root, post_id}], unsettled: [{root, started_at}]}."""
         if not isinstance(threads, list):
             raise RecordError('threads must be a JSON array.')
@@ -740,8 +767,6 @@ class Record:
                 rows[str((nodes[0] or {}).get('databaseId'))] = comment_rows(nodes)
         result = {'settled': [], 'unsettled': []}
         for attempt in self.open_attempts('pr/' + _pr_number(pr), 'thread-reply'):
-            if attempt.get('command') != 'triage':
-                continue
             post = self.settle(attempt, rows.get(attempt.get('target'), []))
             if post is None:
                 result['unsettled'].append({'root': attempt.get('target'), 'started_at': attempt.get('started_at')})
@@ -752,9 +777,12 @@ class Record:
     def answer_thread(self, pr, root_id, answer):
         """The user's answer about the interrupted replies to a thread: posted or retry."""
         found = [a for a in self.open_attempts('pr/' + _pr_number(pr), 'thread-reply')
-                 if a.get('target') == str(root_id) and a.get('command') == 'triage']
+                 if a.get('target') == str(root_id)]
         if not found:
             raise RecordError('thread ' + str(root_id) + ' has no open attempt.')
+        if answer == 'retry' and any(self._fresh(a) for a in found):
+            raise RecordBusy('the attempt to reply to thread ' + str(root_id)
+                             + ' started less than 30 minutes ago; it may still be posting.')
         for attempt in found:
             if answer == 'posted':
                 self.settle_by_user(attempt)
@@ -893,7 +921,8 @@ def _run(record, args):
         result, detail = record.claim(args.item, args.surface, _read_body(args.body_file), target=args.target,
                                       command=args.command, run_id=args.run_id, mode=args.mode, comments=comments,
                                       earlier_attempt=args.earlier_attempt, check=args.check,
-                                      review=_read_json(args.review_file) if args.review_file else None)
+                                      review=_read_json(args.review_file) if args.review_file else None,
+                                      activity=args.activity)
         return dict(detail, result=result)
     if args.subcommand == 'finish':
         return record.finish(_open_attempt(record, args.attempt_id), post_id=args.post_id, url=args.url,
@@ -957,6 +986,7 @@ def _parser():
             p.add_argument('--earlier-attempt', choices=('posted', 'retry'))
             p.add_argument('--check', action='store_true')
             p.add_argument('--review-file')
+            p.add_argument('--activity')
     p = add('finish', 'turn an attempt into a post')
     p.add_argument('--attempt-id', required=True)
     p.add_argument('--post-id', required=True)

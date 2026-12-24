@@ -78,7 +78,7 @@ Reviewer triage verifies only the exact feedback activity that prompted triage. 
 
 For each owned unresolved thread, inspect the current code and classify the outcome as `confirmed-fixed`, `still-present`, `accepted-explanation`, `deferred`, or `unclear`. Only verified fixes and explanations accepted under the normal approval/unattended policy can be resolved. Draft an exact-thread reply for approval where required. Deferred work, disagreement, unanswered questions, and uncertain verification remain visible and are not recorded as handled. Reviewer triage never edits or commits code, pushes a branch, invokes author bot-fix or CI-repair steps, or advances a full-review baseline.
 
-**Single-PR lifecycle:** Load the identity-scoped cache with `reviewer_activity.py load`, fingerprint each exact owned thread at the live PR head, and compare the full Activity before deciding it is already handled. Immediately before every reply and every resolution, refresh the PR and thread data and require `reviewer_activity.py check` to allow the same exact open PR, other-author ownership, unresolved thread, root and complete conversation. Post an actual reviewer reply with the posting block of [Step 8](#step-8-post-replies), so the local record lets a retry recover the exact post. After the approved reply and any resolution succeed, record the completed outcome with `reviewer_activity.py record`; record a verified no-post `still-present` outcome too. If replying succeeded but resolving failed transiently, retain the reply result and retry only the resolution after a fresh exact check. Permission denial follows the terminal skip policy below. Never record preparation, skipped work, deferred outcomes, unanswered questions, disagreement, or unclear verification.
+**Single-PR lifecycle:** Run Step 2 and item 0 of Step 4 first (settle interrupted replies; an unanswered `UNSETTLED` thread is left alone). Load the identity-scoped cache with `reviewer_activity.py load`, fingerprint each exact owned thread at the live PR head, and compare the full Activity before deciding it is already handled. Immediately before every reply and every resolution, refresh the PR and thread data and require `reviewer_activity.py check` to allow the same exact open PR, other-author ownership, unresolved thread, root and complete conversation. Post an actual reviewer reply with the posting block of [Step 8](#step-8-post-replies), with `ACTIVITY_KEY` set to the activity's `activity_key`, so the local record lets a retry recover the exact post. After the approved reply and any resolution succeed, record the completed outcome with `reviewer_activity.py record`; record a verified no-post `still-present` outcome too. If replying succeeded but resolving failed transiently, retain the reply result and retry only the resolution after a fresh exact check. Permission denial follows the terminal skip policy below. Never record preparation, skipped work, deferred outcomes, unanswered questions, disagreement, or unclear verification.
 
 ### Resolution permission and grouped notifications
 
@@ -294,8 +294,8 @@ CURSOR=""
 PAGE=1
 
 while true; do
-  CURSOR_ARG=""
-  [ -n "$CURSOR" ] && CURSOR_ARG="-f cursor=$CURSOR"
+  set --
+  [ -n "$CURSOR" ] && set -- -f "cursor=$CURSOR"
 
   # Fetch and sanitize in one pipeline - never run jq on unsanitized output
   PAGE_JSON=$(gh api graphql -f query='
@@ -328,7 +328,7 @@ while true; do
                   createdAt
                   updatedAt
                   originalCommit { oid }
-                  pullRequestReview { author { login } body commit { oid } }
+                  pullRequestReview { databaseId author { login } body commit { oid } }
                 }
               }
             }
@@ -336,7 +336,7 @@ while true; do
         }
       }
     }
-  ' -f owner="$OWNER" -f repo="$REPO" -F number="$PR_NUM" $CURSOR_ARG \
+  ' -f owner="$OWNER" -f repo="$REPO" -F number="$PR_NUM" "$@" \
     | python3 "$SANITIZE_JSON")
 
   # Use printf '%s' instead of echo to preserve sanitized JSON intact
@@ -494,10 +494,11 @@ For each thread in `reviewThreads.nodes`:
 0. **Settle interrupted replies first** (once, before looking at any thread). A reply of an earlier pass may be on the PR although GitHub's answer never arrived:
    ```bash
    source "$PLATFORM"; source "$CORE_DIR/scripts/rate-limit.sh"
-   fetch_pr_threads "$PR_NUM" "$OWNER" "$REPO" > "$TRIAGE_TMP/threads.json" || exit 1
+   fetch_pr_threads "$PR_NUM" "$OWNER" "$REPO" > "$TRIAGE_TMP/threads.json" \
+     || jq -e 'type == "array"' "$TRIAGE_TMP/threads.json" >/dev/null 2>&1 || exit 1
    "$TRIAGE_STATE" settle "$PR_NUM" "$TRIAGE_TMP/threads.json"
    ```
-   `FOUND <comment id> <reply id>`: the reply is there; the thread is now recorded as answered. `UNSETTLED <comment id> <started_at>`: no matching reply was found. Ask one single-select question per line: "An earlier attempt to reply to <thread link> at <started_at> may have gone through, but no matching reply was found. What should happen?" with the options **It is already there, do not post** (`"$TRIAGE_STATE" answer "$PR_NUM" "<comment id>" posted`) and **Post it now** (the same with `retry`; the thread is then triaged as new). Never answer the question on the user's behalf. Without an answer, leave the thread alone in this pass and report it in Step 13.
+   `FOUND <comment id> <reply id>`: the reply is there; the thread is now recorded as answered. `UNSETTLED <comment id> <started_at>`: no matching reply was found. Ask one single-select question per line: "An earlier attempt to reply to <thread link> at <started_at> may have gone through, but no matching reply was found. What should happen?" with the options **It is already there, do not post** (`"$TRIAGE_STATE" answer "$PR_NUM" "<comment id>" posted`) and **Post it now** (the same with `retry`; the thread is then triaged as new; an attempt younger than 30 minutes may still be posting, so `retry` is refused until then and the thread waits for a later pass). Never answer the question on the user's behalf. Without an answer, leave the thread alone in this pass and report it in Step 13.
 1. **Skip resolved threads**: If `isResolved` is true, skip entirely.
 2. **Check state by exact comment ID**: For the first comment's `databaseId`, run:
    ```bash
@@ -717,6 +718,8 @@ export TRIAGE_REPOSITORY="$OWNER/$REPO" TRIAGE_USER="$GH_USER"
 set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUM" --user "$GH_USER" --command triage \
   --run-id "$TRIAGE_RUN" --mode "$POSTING_MODE" --body-file "$TRIAGE_TMP/$COMMENT_DB_ID.md" --thread "$THREAD_NODE_ID"
 [ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+# Reviewer triage: the activity_key of the thread's fingerprint, so another run never answers it again
+[ -n "${ACTIVITY_KEY:-}" ] && set -- "$@" --activity "$ACTIVITY_KEY"
 RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$TRIAGE_TMP/post.err"); RC=$?
 [ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$TRIAGE_TMP/post.err")"
 echo "REPLY rc=$RC $RESULT"
@@ -812,7 +815,8 @@ gh api graphql -f query='
 On each triage pass, after processing new threads, check for threads that were handled in a previous pass but are still unresolved. A thread is stale-handled when:
 
 1. It is in the local record as `accepted` or `rejected` with a reply (`may-resolve` prints `YES`), or the authorship rule of Step 4 recognizes our reply, AND
-2. It is still unresolved on GitHub, AND
+2. It is still unresolved on GitHub.
+   For a thread recorded as `replied` (its reply was found after an interruption, so the verdict is not recorded), read our reply: it counts as `accepted` or `rejected` when the text clearly says so, otherwise leave it open and report it, AND
 3. The last comment in the thread is either from us (the triage reply) or from the bot acknowledging our reply
 
 For each stale-handled thread, resolve it via the same GraphQL mutation above. These were left open due to the previous behavior and should be cleaned up.

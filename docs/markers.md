@@ -114,7 +114,7 @@ on 2026-12-16.
 - Reader: `reviewer_activity.py` still recognizes the reply of an earlier version by this line (`matching_activity_reply`, and the fingerprint that drops own replies).
 - Purpose: recognize the exact reply this machine posted on a reviewer thread.
 - Effect of removal: none since phase 3; the recorded reply ids do the same job.
-- Marker-free behavior: the reviewer-activity cache and the local record hold the reply ids; the fingerprint drops those replies while their text is unchanged.
+- Marker-free behavior: the local record keeps the activity key and the id of each reply, so another run never answers the same activity again; the fingerprint drops those replies while their text is unchanged.
 - Decision: removed (phase 3); readers still recognize the old line.
 - Phase: 3.
 - Decision date: 2026-12-16.

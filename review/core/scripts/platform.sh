@@ -232,7 +232,7 @@ _github_fetch_pr_threads() {
   local has_next="true"
   local cursor=""
   local max_pages=20
-  local page_count=0
+  local page_count=0 result page_threads cursor_args=()
 
   while [ "$has_next" = "true" ]; do
     page_count=$((page_count + 1))
@@ -242,12 +242,10 @@ _github_fetch_pr_threads() {
       break
     fi
 
-    local cursor_arg=""
-    if [ -n "$cursor" ]; then
-      cursor_arg="-f cursor=$cursor"
-    fi
+    # An array and declarations outside the loop: triage.md runs this in zsh too
+    cursor_args=()
+    [ -n "$cursor" ] && cursor_args=(-f "cursor=$cursor")
 
-    local result
     result=$(gh api graphql -f query='
       query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
@@ -284,9 +282,8 @@ _github_fetch_pr_threads() {
           }
         }
       }
-    ' -f owner="$owner" -f repo="$repo" -F number="$pr_number" $cursor_arg) || return 1
+    ' -f owner="$owner" -f repo="$repo" -F number="$pr_number" ${cursor_args[@]+"${cursor_args[@]}"}) || return 1
 
-    local page_threads
     if ! page_threads=$(printf '%s' "$result" | jq -ce '
       select(((.errors // []) | length) == 0)
       | .data.repository.pullRequest.reviewThreads
@@ -381,7 +378,7 @@ _github_fetch_reviews() {
   local has_next="true"
   local cursor=""
   local max_pages=20
-  local page_count=0
+  local page_count=0 result page_reviews cursor_args=()
 
   while [ "$has_next" = "true" ]; do
     page_count=$((page_count + 1))
@@ -391,12 +388,10 @@ _github_fetch_reviews() {
       return 1
     fi
 
-    local cursor_arg=""
-    if [ -n "$cursor" ]; then
-      cursor_arg="-f cursor=$cursor"
-    fi
+    # An array and declarations outside the loop: triage.md runs this in zsh too
+    cursor_args=()
+    [ -n "$cursor" ] && cursor_args=(-f "cursor=$cursor")
 
-    local result
     result=$(gh api graphql -f query='
       query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
@@ -427,9 +422,8 @@ _github_fetch_reviews() {
           }
         }
       }
-    ' -f owner="$owner" -f repo="$repo" -F number="$pr_number" $cursor_arg) || return 1
+    ' -f owner="$owner" -f repo="$repo" -F number="$pr_number" ${cursor_args[@]+"${cursor_args[@]}"}) || return 1
 
-    local page_reviews
     if ! page_reviews=$(printf '%s' "$result" | jq -ce '
       select(((.errors // []) | length) == 0)
       | .data.repository.pullRequest.reviews
