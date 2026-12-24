@@ -260,7 +260,7 @@ Names that several tasks share. A task that defines one must use exactly this si
 
 - [X] T081 [P] In `tests/run.sh`, add `test_marker_free_fixtures_have_no_markers`: render every marker-free fixture output of the converted commands (issue comment, reply, and after phase 2 and 3 the review and triage bodies) and assert none contains `<!-- cc-review` (SC-001); extend it in each delivery phase
 - [X] T082 Run `bash tests/run.sh` at the end of each delivery phase and compare with the T001 baseline; no new failures
-- [ ] T083 Run quickstart.md for the delivery phase (phase 1: sections 1 to 7; phase 2: the US5 independent test; phase 3: the US6 independent test) and record the outcome in the pull request description draft
+- [X] T083 Run quickstart.md for the delivery phase (phase 1: sections 1 to 7; phase 2: the US5 independent test; phase 3: the US6 independent test) and record the outcome in the pull request description draft
 - [X] T084 [P] Flag the changed guide pages for `/guide:evolve` (the guide under `docs/guide/` has its own source-verified update process); do not hand-edit generated guide output
 
 ---
