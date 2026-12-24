@@ -106,26 +106,13 @@ do_head() {
   fi
 }
 
-# review_done <completion.json>: true when this review is already on the PR
-# (posted by this run, or the same text at the same commit); records and reports it
+# review_done: true when this review is already on the PR; reports it and, last,
+# keeps its id in the run state (the local record knows the review by then)
 review_done() {
-  local id at="" own=true answer
-  if [ -s "$T/found" ]; then
-    id=$(cat "$T/found")
-    at=$(jq -r --argjson id "$id" 'first(.[] | select(.databaseId == $id) | .submittedAt) // ""' "$T/current/reviews.json")
-    answer="FOUND $id"
-  else
-    case "$(claimed result)" in
-      posted) id=$(claimed post_id); answer="FOUND $id" ;;
-      confirmed) id="user-confirmed:$MARKER"; answer="CONFIRMED $(claimed started_at)" ;;
-      *) return 1 ;;
-    esac
-    at=$(jq -r '.posted_at // .started_at // ""' "$T/claim.json")
-    # The same text from another run keeps the range that run recorded
-    [ "$(claimed run_id)" = "$MARKER" ] || own=false
-  fi
-  if [ "$own" = true ]; then record_review "$id" "$at" "$1"; fi
-  case "$answer" in FOUND*) "$BULK_STATE" record "$RUN" "$PR" review_id "$id" >/dev/null ;; esac
+  local answer
+  posted_review > "$T/answer" || return 1
+  answer=$(cat "$T/answer")
+  [ -z "$REVIEW_ID" ] || "$BULK_STATE" record "$RUN" "$PR" review_id "$REVIEW_ID" >/dev/null
   echo "$answer"
 }
 
@@ -146,7 +133,7 @@ do_marker() {
   fi
   check_args "$@"
   RUN="$2" PR="$3"
-  local state recorded head line scope completion posted text body rc=0 id url submitted attempt
+  local state recorded head line scope completion text body REVIEW_ID="" rc=0 id url submitted attempt
   local live_head fresh_complete outcomes
   state=$(state_file "$RUN")
   recorded=$(pr_field '.actions.review_id // ""')
@@ -170,8 +157,6 @@ do_marker() {
 
   scope="$(dirname "$state")/pr-$PR/scope"
   completion="$scope/completion.json"
-  # What an attempt of this run posted, written right before its POST
-  posted="$scope/posted-completion.json"
   text="cc-review found no issues at"
   if [ -f "$completion" ] && [ "$(jq -r '.complete' "$completion")" != true ]; then
     text="cc-review could not complete all checks at"
@@ -188,7 +173,7 @@ do_marker() {
     echo "Error: $(cat "$T/claim.err")" >&2
     exit 1
   fi
-  if review_done "$posted"; then return; fi
+  if review_done; then return; fi
   if [ "$(claimed result)" = unsettled ]; then
     echo "UNSETTLED $(claimed started_at)"
     exit 1
@@ -237,7 +222,7 @@ do_marker() {
   else
     # Without scope evidence the review names its run, never a range
     printf 'null\n' > "$T/completion.json"
-    line="<!-- cc-review:run-id:$MARKER -->"
+    line="<!-- cc-review:run-id:$MARKER incomplete -->"
   fi
   body=$(printf '%s `%s`.' "$text" "${head:0:7}")
   [ "$MODE" != markers ] || body=$(printf '%s\n\n%s' "$body" "$line")
@@ -251,19 +236,15 @@ do_marker() {
     fi
   fi
 
+  review_covers "$T/completion.json"
   claim_review || { echo "Error: $(cat "$T/claim.err")" >&2; exit 1; }
-  if review_done "$posted"; then return; fi
+  if review_done; then return; fi
   if [ "$(claimed result)" = unsettled ]; then
     echo "UNSETTLED $(claimed started_at)"
     exit 1
   fi
   attempt=$(claimed attempt_id)
   EARLIER=""
-  if ! { mkdir -p "$scope" && cp "$T/completion.json" "$posted"; }; then
-    record_cli abandon --attempt-id "$attempt" >/dev/null 2>&1 || true
-    echo "Error: cannot write $posted" >&2
-    exit 1
-  fi
   # post_review merges gh's stderr into its output
   post_review "$OWNER" "$REPO" "$PR" "$T/payload.json" > "$T/out" 2>"$T/err" || rc=$?
   id=$(jq -r '.id // empty' "$T/out" 2>/dev/null || true)
@@ -283,7 +264,7 @@ do_marker() {
       # The review may exist: look for it once; without a trace the attempt
       # stays open, and the next call answers UNSETTLED
       sleep "${CC_REVIEW_POST_RECHECK_DELAY:-20}"
-      if find_marker && claim_review --check && review_done "$posted"; then return; fi
+      if find_posted && review_done; then return; fi
     fi
     if [ "$rc" -eq 0 ]; then
       echo "Error: posting the no-findings review on PR #$PR returned no review id" >&2
@@ -295,10 +276,9 @@ do_marker() {
   submitted=$(jq -r '.submitted_at // empty' "$T/out" 2>/dev/null || true)
   url=$(jq -r '.html_url // empty' "$T/out" 2>/dev/null || true)
   [ -n "$url" ] || url="https://github.com/$OWNER/$REPO/pull/$PR#pullrequestreview-$id"
-  "$BULK_STATE" record "$RUN" "$PR" review_id "$id" >/dev/null
   record_cli finish --attempt-id "$attempt" --post-id "$id" --url "$url" ${submitted:+--posted-at "$submitted"} >/dev/null 2>"$T/finish.err" \
     || echo "Warning: the review was posted, but not recorded: $(last_line "$T/finish.err")" >&2
-  record_review "$id" "$submitted" "$T/completion.json"
+  "$BULK_STATE" record "$RUN" "$PR" review_id "$id" >/dev/null
   echo "POSTED $id"
 }
 

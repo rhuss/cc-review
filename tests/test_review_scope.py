@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'review/core/scripts'))
 try:
@@ -191,17 +192,26 @@ class ScopeTests(unittest.TestCase):
         head = self.old
         completion = dict(complete=True, evidence=dict(identity=IDENTITY, run_id='first', head_oid=head, mode='full',
                           base_oid=self.base, coverage_key=KEY, complete=True, parent_run_id=None, root_run_id='first'))
-        posted = dict(completion=completion, identity=IDENTITY, run_id='first', head_oid=head, review_id='1001',
-                      submitted_at='2026-10-28T09:00:00Z', posting_mode='marker-free')
-        self.assertEqual(self.local(number='1001'), run('record', posted))
+        posting = dict(completion=completion, identity=IDENTITY, run_id='first', head_oid=head, posting_mode='marker-free')
+        covers = run('record', posting)
+        self.assertEqual(covers, {k: v for k, v in self.local(number='1001').items() if k not in ('review_id', 'submitted_at')})
+        # GitHub never answered; preparing the next run finds the review by its text.
+        with patch.dict(os.environ, env):
+            local = scope.local_record.open_record(IDENTITY['host'], IDENTITY['repository'], IDENTITY['user'])
+            attempt = local.begin('pr/%d' % IDENTITY['pr'], 'review', 'Review text', target=head, command='review',
+                                  run_id='first', mode='marker-free', review=covers)
         self.grow(3, 30)
         prepare = ('--repo', str(self.repo), '--output', out.name)
+        self.assertEqual('full', run('prepare', self.snapshot(reviews=[]), *prepare)['mode'])
+        late = dict(databaseId=1001, body='Review text', author=dict(login=IDENTITY['user']), commit=dict(oid=head),
+                    submittedAt=attempt['started_at'])
+        self.assertEqual('incremental', run('prepare', self.snapshot(reviews=[late]), *prepare)['mode'])
         result = run('prepare', self.snapshot(reviews=[]), *prepare)
         self.assertEqual(('incremental', 'first'), (result['mode'], result['baseline']['run_id']))
-        # Evidence that does not belong to the posted review is no baseline.
-        stored = run('record', dict(posted, review_id='1002', run_id='other', submitted_at='2026-10-28T10:00:00Z'))
+        # Evidence that does not belong to the review is no baseline.
+        stored = run('record', dict(posting, run_id='other'))
         self.assertFalse(stored['complete'])
-        stored = run('record', dict(posted, review_id='1003', run_id='third', completion=None))
+        stored = run('record', dict(posting, run_id='third', completion=None))
         self.assertFalse(stored['complete'])
 
     def test_incompatible_coverage_and_broken_chain_use_full(self):

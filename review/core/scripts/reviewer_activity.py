@@ -247,16 +247,17 @@ def review_marker(body):
 
 
 def recorded_reviews(host, repository, user, warnings=None):
-    """A function pr -> [ReviewRecord] over the local record, read once on first use.
+    """A function (pr, fetched reviews) -> [ReviewRecord] over the local record, read once on
+    first use. Among the fetched reviews it also finds those whose posting was interrupted.
     A damaged record counts as empty and adds its warning to warnings."""
     record = []
 
-    def reviews(pr):
+    def reviews(pr, fetched=()):
         if not record:
             record.append(local_record.open_record(host, repository, user))
             if record[0].warning and warnings is not None:
                 warnings.append(record[0].warning)
-        return record[0].reviews(pr)
+        return record[0].reviews(pr, local_record.comment_rows(list(fetched)))
     return reviews
 
 

@@ -563,7 +563,7 @@ def attach_assessment(entry, raw, context):
     value = dict(entry, detail=raw, host=context["host"])
     evidence = normalize_pr(value, "inbox", context["repository"], context["user"])
     evidence["handled_complete"] = context["handled_complete"]
-    add_recorded_reviews(evidence, context["recorded"](evidence["number"]))
+    add_recorded_reviews(evidence, context["recorded"](evidence["number"], evidence["reviews"]))
     entry["assessment"] = assess_pr(evidence, context["handled"])
 
 

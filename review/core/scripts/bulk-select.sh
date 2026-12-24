@@ -342,8 +342,11 @@ do_review() {
     printf '{}\n' > "$recorded"
   fi
   jq -s --arg user "$user" --arg marker "$MARKER" --slurpfile recorded "$recorded" '
+    # An interrupted review counts as a candidate too; the assessment decides
     ($recorded[0].reviews // {}) as $local
-    | (.[1] | map(select(.headRefOid as $h | ($local[.number | tostring] // []) as $own |
+    | [($recorded[0].attempts // {})[] | select(.surface == "review") | {item, head_oid: .target}] as $open
+    | (.[1] | map(select(.headRefOid as $h | "pr/\(.number)" as $item
+      | (($local[.number | tostring] // []) + [$open[] | select(.item == $item)]) as $own |
       (.author.login != $user and any($own[]; .head_oid != $h))
       or any($own[]; .complete == false)
       or (.author.login != $user and any(.reviews[]?; .author.login == $user

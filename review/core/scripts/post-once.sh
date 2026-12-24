@@ -163,7 +163,7 @@ fi
 # The answer does not say whether the post exists: look for it once
 message=$(last_line "$T/out" "$T/err")
 sleep "$RECHECK_DELAY"
-if read_comments && claim "$T/comments.json" "${CLAIM_ARGS[@]}" --check \
+if ( read_comments ) 2>/dev/null && claim "$T/comments.json" "${CLAIM_ARGS[@]}" --check \
     && [ "$(claimed result)" = posted ]; then
   result FOUND "$(claimed post_id)"
   exit 0

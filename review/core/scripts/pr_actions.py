@@ -301,7 +301,7 @@ def main(argv=None):
         for value in values:
             normalized = normalize_pr(value, args.source, args.repo, args.user)
             normalized.update(host=args.host, handled_complete=handled_complete)
-            add_recorded_reviews(normalized, recorded(normalized["number"]))
+            add_recorded_reviews(normalized, recorded(normalized["number"], normalized["reviews"]))
             evidence.append(normalized)
         if args.operation == "select":
             result = select_prs(evidence, records, args.action, args.limit, args.review_mode, args.include_review_drafts, args.full)

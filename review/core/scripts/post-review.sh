@@ -157,28 +157,9 @@ sha256() {
   python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
 }
 
-# found_review: when this review is on the PR, prints FOUND or CONFIRMED, records
-# its range and exits 0. The review line decides for a marked review, the record
-# and the text for every other one.
+# found_review: when this review is on the PR, prints FOUND or CONFIRMED and exits 0
 found_review() {
-  local id
-  if [ -s "$T/found" ]; then
-    id=$(cat "$T/found")
-    record_review "$id" "$(jq -r --argjson id "$id" 'first(.[] | select(.databaseId == $id) | .submittedAt) // ""' "$T/current/reviews.json")" "$SCOPE/completion.json"
-    echo "FOUND $id"
-    exit 0
-  fi
-  case "$(claimed result)" in
-    posted) id=$(claimed post_id) ;;
-    confirmed) id="user-confirmed:$MARKER" ;;
-    *) return 0 ;;
-  esac
-  # The same text at the same commit from another run keeps that run's range
-  if [ "$(claimed run_id)" = "$MARKER" ]; then
-    record_review "$id" "$(jq -r '.posted_at // .started_at // ""' "$T/claim.json")" "$SCOPE/completion.json"
-  fi
-  if [ "$(claimed result)" = posted ]; then echo "FOUND $id"; else echo "CONFIRMED $(claimed started_at)"; fi
-  exit 0
+  if posted_review; then exit 0; fi
 }
 
 # stop_unless_free: ends the run when the record says that this review is posted,
@@ -352,7 +333,10 @@ if [ "$CHECK_ONLY" = true ]; then
   exit 0
 fi
 
-# 6. POST the checked file unchanged, inside an attempt of the local record
+# 6. POST the checked file unchanged, inside an attempt of the local record.
+#    The draft keeps the coverage evidence its text was written from; completion.json
+#    may have been written again since
+if [ -f "$DRAFT/completion.json" ]; then review_covers "$DRAFT/completion.json"; else review_covers "$SCOPE/completion.json"; fi
 failed=false
 claim_review || failed=true
 stop_unless_free "$failed"
@@ -387,7 +371,7 @@ for ((attempt = 1; ; attempt++)); do
   # the attempt stays open, so the next run asks instead of posting again
   if ! refused "$T/out" "$T/err"; then
     sleep "$RECHECK_DELAY"
-    if find_marker && claim_review --check; then found_review; fi
+    if find_posted; then found_review; fi
     write_recovery
     echo "FAILED other $message"
     exit 1
@@ -406,7 +390,7 @@ done
 #    without a readable id is checked with the search of step 4)
 id=$(jq -r '.id // empty' "$T/out" 2>/dev/null || true)
 if [ -z "$id" ]; then
-  if find_marker && claim_review --check; then found_review; fi
+  if find_posted; then found_review; fi
   write_recovery
   echo "FAILED other the review POST returned no review id"
   exit 1
@@ -417,5 +401,4 @@ submitted=$(jq -r '.submitted_at // empty' "$T/out" 2>/dev/null || true)
 record_cli finish --attempt-id "$ATTEMPT" --post-id "$id" --url "$url" ${submitted:+--posted-at "$submitted"} \
   >/dev/null 2>"$T/finish.err" \
   || echo "Warning: the review was posted, but not recorded: $(last_line "$T/finish.err")" >&2
-record_review "$id" "$submitted" "$SCOPE/completion.json"
 echo "POSTED $id $url"

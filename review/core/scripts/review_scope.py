@@ -492,7 +492,7 @@ def publication_marker(completion, identity, run_id, head_oid):
 
 
 def review_record(value):
-    """The ReviewRecord of a posted review. Evidence that does not belong to exactly this
+    """What a review about to be posted covers: its ReviewRecord without id and time. Evidence that does not belong to exactly this
     pull request, run and head is not trusted: the review is then recorded as incomplete."""
     identity, run_id, head = _identity(value['identity']), value['run_id'], value['head_oid']
     completion = value.get('completion') or {}
@@ -500,10 +500,10 @@ def review_record(value):
     usable = evidence if _belongs(evidence, identity, run_id, head) else {}
     complete = (completion.get('complete') is True and bool(usable)
                 and _proves(activity.review_line(run_id, usable, complete=True), usable))
-    return dict(review_id=str(value['review_id']), run_id=run_id, root_run_id=usable.get('root_run_id'),
+    return dict(run_id=run_id, root_run_id=usable.get('root_run_id'),
                 parent_run_id=usable.get('parent_run_id'), base_oid=usable.get('base_oid'), head_oid=head,
                 coverage_key=usable.get('coverage_key'), complete=complete,
-                submitted_at=value['submitted_at'], mode=value['posting_mode'])
+                mode=value['posting_mode'])
 
 
 def _record(identity):
@@ -528,7 +528,10 @@ def main():
             if not args.output:
                 raise ValueError('prepare requires --output')
             identity = _identity(snapshot.get('identity'))
-            snapshot['local_reviews'] = _record(identity).reviews(identity['pr'])
+            record = _record(identity)
+            # A review whose answer from GitHub never arrived counts from here on
+            record.settle_reviews(identity['pr'], local_record.comment_rows(snapshot.get('reviews') or []))
+            snapshot['local_reviews'] = record.reviews(identity['pr'])
             result = plan_scope(Path(args.repo), snapshot)
             directory = Path(args.output)
             directory.mkdir(parents=True, exist_ok=True)
@@ -546,8 +549,7 @@ def main():
         elif args.command == 'publication':
             result = publication_marker(snapshot['completion'], snapshot['identity'], snapshot['run_id'], snapshot['head_oid'])
         elif args.command == 'record':
-            entry = review_record(snapshot)
-            result = _record(snapshot['identity']).put_review(snapshot['identity']['pr'], entry)
+            result = review_record(snapshot)
         elif args.command == 'refresh':
             result = refresh_completion(snapshot['candidate'], snapshot['threads_snapshot'], snapshot['outcomes'])
         else:

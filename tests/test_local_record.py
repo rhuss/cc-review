@@ -226,7 +226,7 @@ class LocalRecordTest(unittest.TestCase):
         # and the normalized body must match.
         attempt = fresh('issue/11')
         post = record.settle(attempt, [self.comment('me', self.stamp(attempt, timedelta(seconds=-60)),
-                                                    'Exact reply\r\n')])
+                                                    'Exact reply\r\n', identifier='C2')])
         self.assertIsNotNone(post)
         self.assertEqual('text-match', post['settled_by'])
         # 121 seconds before started_at is too old.
@@ -585,6 +585,64 @@ class LocalRecordTest(unittest.TestCase):
         self.record_file.write_text(json.dumps(data))
         found = self.cli(*self.claim_args('Review text', 'run-2', '--comments-file', self.comments()))
         self.assertEqual('unsettled', found['result'])
+
+    def covers(self, run='run-1', oid='a' * 40):
+        path = Path(self._tmp.name) / 'covers.json'
+        path.write_text(json.dumps(dict(run_id=run, root_run_id=run, parent_run_id=None, base_oid='b' * 40, head_oid=oid,
+                                        coverage_key='c' * 64, complete=True, mode='marker-free')))
+        return path
+
+    def age_attempts(self):
+        data = json.loads(self.record_file.read_text())
+        for attempt in data['attempts'].values():
+            attempt['started_at'] = '2026-12-01T10:00:00Z'
+        self.record_file.write_text(json.dumps(data))
+
+    def test_a_late_review_is_recorded_at_its_own_commit(self):
+        self.cli(*self.claim_args('Review text', 'run-1', '--review-file', self.covers()))
+        # The run goes on at another commit: the earlier review is not this one.
+        moved = list(self.claim_args('New text', 'run-1', '--comments-file', self.comments(self.node('Review text')),
+                                     '--review-file', self.covers(oid='d' * 40)))
+        moved[moved.index('a' * 40)] = 'd' * 40
+        self.assertEqual('claimed', self.cli(*moved)['result'])
+        record = self.lr.open_record('github.com', 'rhuss/cc-review', 'me')
+        reviews = self.lr.comment_rows([self.node('Review text')])
+        self.assertEqual(['a' * 40], [r['head_oid'] for r in record.reviews(7, reviews)])
+        self.assertEqual([], record.reviews(7))
+        record.settle_reviews(7, reviews)
+        self.assertEqual([('501', 'a' * 40, True)],
+                         [(r['review_id'], r['head_oid'], r['complete']) for r in record.reviews(7)])
+        self.assertEqual(['d' * 40], [a['target'] for a in record.open_attempts()])
+
+    def test_every_open_review_attempt_at_the_commit_is_settled_first(self):
+        self.cli(*self.claim_args('Review text', 'run-1', '--review-file', self.covers()))
+        self.age_attempts()
+        found = self.cli(*self.claim_args('Other words', 'run-2', '--comments-file', self.comments()))
+        self.assertEqual(('unsettled', 'run-1'), (found['result'], found['run_id']))
+        found = self.cli(*self.claim_args('Other words', 'run-2', '--comments-file',
+                                          self.comments(self.node('Review text'))))
+        self.assertEqual(('posted', '501'), (found['result'], found['post_id']))
+        kept = self.cli('latest-review', '--pr', '7')['review']
+        self.assertEqual(('run-1', '501', True), (kept['run_id'], kept['review_id'], kept['complete']))
+
+    def test_the_review_line_is_not_part_of_the_text(self):
+        line = '\n\n<!-- cc-review:run-id:{} incomplete -->'
+        first = self.cli(*self.claim_args('Text' + line.format('run-1')))
+        self.cli('finish', '--attempt-id', first['attempt_id'], '--post-id', '501', '--url', 'https://x/501')
+        self.assertEqual('posted', self.cli(*self.claim_args('Text' + line.format('run-2'), 'run-2'))['result'])
+
+    def test_a_recorded_comment_settles_no_other_attempt(self):
+        def args(target, *more):
+            return ('claim', '--item', 'pr/7', '--surface', 'pr-comment', '--target', target, '--body-file',
+                    self.body('Still open.'), '--command', 'review', '--run-id', 'run-1', '--mode', 'marker-free') + more
+        self.cli(*args('B'))
+        first = self.cli(*args('A'))
+        self.cli('finish', '--attempt-id', first['attempt_id'], '--post-id', '1001', '--url', 'https://x/1001')
+        seen = self.comments(dict(self.node('Still open.', number=1001)))
+        self.assertEqual('unsettled', self.cli(*args('B', '--comments-file', seen))['result'])
+        self.assertEqual('1001', self.cli(*args('A', '--comments-file', seen))['post_id'])
+        self.assertIn('already recorded', self.cli('finish', '--attempt-id', 'review:run-1:pr/7:pr-comment:B',
+                                                   '--post-id', '1001', '--url', 'x', code=1))
 
     def test_claim_check_opens_nothing(self):
         self.assertEqual('free', self.cli(*self.claim_args('Review text', 'run-1', '--check'))['result'])

@@ -390,6 +390,7 @@ class AssembleTest(unittest.TestCase):
         for completion in (False, dict(complete=False, marker='', reasons=[])):
             body = Draft(self, completion=completion).payload['body']
             self.assertEqual(body.splitlines()[-1], '<!-- cc-review:run-id:' + MARKER + ' incomplete -->')
+            self.assertIn('- **Coverage**: incomplete (', body)
 
     def test_marker_free_has_no_hidden_line_but_keeps_the_visible_provenance(self):
         texts = {}

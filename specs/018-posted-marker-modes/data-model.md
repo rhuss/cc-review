@@ -48,9 +48,10 @@ LocalRecord
 | `item` | string | `issue/<n>`, `pr/<n>` or `discussion/<n>`. |
 | `surface` | `issue-comment` \| `pr-comment` \| `discussion-comment` \| `review` \| `thread-reply` | |
 | `target` | string or null | Thread or comment being answered, when any. |
-| `body_sha256` | hex | SHA-256 of the exact body after normalization (CRLF to LF, trailing whitespace stripped). |
+| `body_sha256` | hex | SHA-256 of the exact body after normalization (CRLF to LF, trailing whitespace stripped); for a review without its review line. |
 | `started_at` | RFC 3339 UTC | Written before the network call. |
 | `command`, `run_id`, `mode` | strings | For reports. |
+| `review` | object, optional | Surface `review` only: what the review covers, a ReviewRecord without `review_id` and `submitted_at`. It moves to `reviews` when the attempt becomes a post, whoever settles it. |
 
 ### Post
 

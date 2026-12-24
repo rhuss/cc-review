@@ -347,7 +347,7 @@ def usable_completion(completion, slots):
     """completion.json when it belongs to this run and commit. Any other evidence (for
     example from before a fix round) proves nothing about this review: it is incomplete."""
     if not isinstance(completion, dict):
-        return dict(complete=False, reasons=[])
+        return dict(complete=False, reasons=['no coverage evidence was recorded'])
     evidence, commit = completion.get('evidence'), _text(slots.get('commit_id'))
     if evidence is None and completion.get('complete') is not True:
         return completion
@@ -407,8 +407,8 @@ def summary_body(slots, facts, active, summary_only, removed, mode, completion=N
     completion = usable_completion(completion, slots)
     line = review_line(completion, slots)
     reasons = [_text(r) for r in completion.get('reasons') or [] if _text(r)]
-    if reasons and completion.get('complete') is not True:
-        lines.append('- **Coverage**: incomplete ({})'.format('; '.join(reasons)))
+    if completion.get('complete') is not True:
+        lines.append('- **Coverage**: incomplete ({})'.format('; '.join(reasons) or 'no reason was recorded'))
     if mode == 'markers':
         lines += ['', line]
     return '\n'.join(lines)
@@ -506,6 +506,8 @@ def cmd_assemble(args):
     completion = _load(args.completion, None) if args.completion else None
     payload, summary_only = assemble(slots, facts, limit, args.mode, completion)
     _write_json(out / 'payload.json', payload)
+    # What this text was written from; post-review.sh records it with the post
+    _write_json(out / 'completion.json', usable_completion(completion, slots))
     if not (out / 'thread-actions.json').exists():
         _write_json(out / 'thread-actions.json', [])
     # The check result and the preview belong to the previous payload

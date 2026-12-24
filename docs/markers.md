@@ -37,7 +37,7 @@ on 2026-12-16.
 
 ## cc-review:run-id
 
-- Format: `<!-- cc-review:run-id:<run-id> base=<base-oid> cov=<coverage-key> parent=<parent-run-id|->[ incomplete] -->`, one line at the end of Review Details, posted only in marker mode. Without a usable range it is `<!-- cc-review:run-id:<run-id> incomplete -->`; a bulk no-findings review without any scope evidence carries `<!-- cc-review:run-id:<run-id> -->`. Earlier versions posted that bare line together with the separate scope and incomplete lines below; both forms are still read.
+- Format: `<!-- cc-review:run-id:<run-id> base=<base-oid> cov=<coverage-key> parent=<parent-run-id|->[ incomplete] -->`, one line at the end of Review Details, posted only in marker mode. Without a usable range it is `<!-- cc-review:run-id:<run-id> incomplete -->`; Earlier versions posted that bare line together with the separate scope and incomplete lines below; both forms are still read.
 - Surface: PR review body.
 - Reader: `post-review.sh` and `bulk-apply.sh` deduplicate reviews (together with the local record); `bulk-select.sh`, `pr_actions.py` and `reviewer_activity.py` use it to select what to re-review; `review_scope.py` reads the reviewed range.
 - Purpose: carry the run identity and the reviewed range so follow-up reviews are incremental.

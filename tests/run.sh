@@ -2822,7 +2822,7 @@ test_bulk_apply_marker_posts_comment_with_commit_id() {
   assert_json "pinned to the reviewed commit" "$input" '.commit_id' "$head"
   assert_json "no inline comments" "$input" '.comments | length' "0"
   assert_json "states the result at the short sha" "$input" '.body | startswith("cc-review found no issues at `abcdef1`.")' "true"
-  assert_json "carries this run's marker" "$input" '.body | contains("<!-- cc-review:run-id:'"$run"'/pr-7 -->")' "true"
+  assert_json "carries this run's marker" "$input" '.body | contains("<!-- cc-review:run-id:'"$run"'/pr-7 incomplete -->")' "true"
   assert_eq "review id recorded" "1001" "$(bstate pr-get "$run" 7 .actions.review_id)"
   : > "$TEST_TMP/gh.log"
   assert_eq "a recorded marker is not posted again" "RECORDED 1001" "$(bapply marker "$run" 7)"
@@ -2836,8 +2836,9 @@ test_bulk_apply_marker_skips_when_present() {
   reviews_fixture "$TEST_TMP/gh" 7 '[
     {databaseId: 1, body: "<!-- cc-review:run-id:'"$run"'/pr-70 -->", author: {login: "me"}, commit: {oid: "x"}, comments: {nodes: []}},
     {databaseId: 2, body: "<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "mallory"}, commit: {oid: "x"}, comments: {nodes: []}},
-    {databaseId: 555, body: "cc-review found no issues.\n\n<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "me"}, commit: {oid: "x"}, comments: {nodes: []}}]'
-  assert_eq "this run's marker by the user is found, not a copy by someone else" "FOUND 555" "$(bapply marker "$run" 7)"
+    {databaseId: 3, body: "Earlier head.\n\n<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "me"}, commit: {oid: "x"}, comments: {nodes: []}},
+    {databaseId: 555, body: "cc-review found no issues.\n\n<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "me"}, commit: {oid: "abcdef1234567890abcdef1234567890abcdef12"}, comments: {nodes: []}}]'
+  assert_eq "this run's marker by the user at the reviewed commit is found, not a copy by someone else" "FOUND 555" "$(bapply marker "$run" 7)"
   assert_not_contains "nothing is posted" "$(cat "$TEST_TMP/gh.log")" "--method POST"
   assert_eq "the found id is recorded" "555" "$(bstate pr-get "$run" 7 .actions.review_id)"
 }
@@ -2859,6 +2860,15 @@ test_bulk_apply_marker_free() {
   : > "$TEST_TMP/gh.log"
   assert_eq "the record finds it" "FOUND 1001" "$(bapply marker "$run" 7)"
   assert_not_contains "nothing is posted twice" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  # Interrupted right after the post: the record catches up, with the range
+  jq '.attempts = {(.posts["1001"].attempt_id): (.posts["1001"] + {review: (.reviews["7"][0] | del(.review_id, .submitted_at))})} | .posts = {} | .reviews = {}' \
+    "$TEST_TMP/record.json" > "$TEST_TMP/r.json" && mv "$TEST_TMP/r.json" "$TEST_TMP/record.json"
+  bstate pr-set "$run" 7 '.actions.review_id=null' >/dev/null
+  reviews_fixture "$TEST_TMP/gh" 7 "$(jq -nc --arg h "$head" '[{databaseId:1001,body:("cc-review found no issues at `" + $h[:7] + "`."),
+    author:{login:"me"},commit:{oid:$h},state:"COMMENTED",submittedAt:(now | floor | todate),comments:{nodes:[]}}]')"
+  assert_eq "a crash after the post is found by its text" "FOUND 1001" "$(bapply marker "$run" 7)"
+  assert_json "and what it covered is recorded" "$(cat "$TEST_TMP/record.json")" '.reviews["7"][0] | "\(.review_id) \(.head_oid)"' "1001 $head"
+  reviews_fixture "$TEST_TMP/gh" 7 '[]'
   # An answer that never arrived: ask, never guess
   run="$(review_run_pr7 "$head")"
   jq '.options = ["--no-markers"]' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
@@ -4875,6 +4885,36 @@ test_post_once() {
   assert_eq "missing arguments are a usage error" "2" "$(bash "$SCRIPTS/post-once.sh" pr-comment >/dev/null 2>&1; echo $?)"
 }
 
+# The coverage a posted review is recorded with is the one of its own commit and draft
+test_post_review_records_what_was_posted() {
+  local out rc DRAFT_MODE=marker-free head_a="$DRAFT_HEAD" head_b
+  head_b="$(printf 'e%.0s' {1..40})"
+  # The evidence was written again after the draft: the draft's own evidence counts
+  draft_setup
+  printf '{"complete":false,"reasons":["later"]}\n' > "$TEST_TMP/scope/completion.json"
+  post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  assert_eq "the review is recorded as drafted" "true" "$(record_json '.reviews["7"][0].complete')"
+  # A timeout at head A, the review appears late, the same run goes on at head B
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  own_review_after_post 5252
+  jq --arg h "$head_b" '.commit_id = $h' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" && mv "$TEST_TMP/p.json" "$TEST_TMP/draft/payload.json"
+  printf '{"state":"OPEN","headRefOid":"%s"}\n' "$head_b" > "$TEST_TMP/gh/pr-view-7.json"
+  DRAFT_HEAD="$head_b"
+  out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
+  DRAFT_HEAD="$head_a"
+  assert_contains "the review of the new head is posted" "$out" "POSTED "
+  assert_eq "only the new head is recorded for it" "[\"$head_b\"]" "$(record_json '[.reviews["7"][].head_oid]')"
+  # Another run words the same review differently: ask, do not post
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  jq '.attempts |= with_entries(.value.started_at = "2026-12-01T10:00:00Z" | .value.run_id = "earlier" | .value.body_sha256 = "x")' \
+    "$TEST_TMP/record.json" > "$TEST_TMP/r.json" && mv "$TEST_TMP/r.json" "$TEST_TMP/record.json"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"
+  assert_eq "an open attempt of another run is asked about" "UNSETTLED 2026-12-01T10:00:00Z" "$out"
+  assert_eq "nothing was posted a second time" "1" "$(posted_count)"
+}
+
 test_post_review_check_only() {
   local out rc fp reviews
   draft_setup
@@ -6417,6 +6457,7 @@ main() {
   run_test test_post_review_marker_free
   run_test test_post_review_unsettled_attempt
   run_test test_post_once
+  run_test test_post_review_records_what_was_posted
   run_test test_post_review_check_only
   run_test test_post_review_ignored_authors
   run_test test_post_review_outside_repo

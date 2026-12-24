@@ -1671,7 +1671,7 @@ echo "POST rc=$POST_RC $POST_RESULT"
 Map the result line:
 
 - `POSTED <review_id> <html_url>`: the review is on the PR. Extract the review URL and show it to the user as a clickable link. Then seed the reviewer activity (below) and run the thread actions (7.5l2).
-- `FOUND <review_id>`: an earlier attempt of this run already posted it; show `https://github.com/$OWNER/$REPO/pull/$PR_NUMBER#pullrequestreview-<review_id>` as the link, never post again, then continue as for `POSTED`.
+- `FOUND <review_id>`: an earlier attempt already posted a review at this commit; show `https://github.com/$OWNER/$REPO/pull/$PR_NUMBER#pullrequestreview-<review_id>` as the link, never post again, then continue as for `POSTED`.
 - `CONFIRMED <started_at>`: the user said that the attempt started at that time is on the PR (`EARLIER_ATTEMPT=posted`). Never post again; show the PR link, say that the review's own link is unknown, then run the thread actions (7.5l2) without the seeding.
 - `UNSETTLED <started_at>`: an earlier attempt of this review may have gone through, but no matching review was found; nothing was posted. With `INTERACTIVE` true, ask one single-select question: "An earlier attempt to post this review on <PR link> at <started_at> may have gone through, but no matching review was found. What should happen?" with the options **It is already there, do not post** (run the block again with `EARLIER_ATTEMPT=posted`) and **Post it now** (run the block again with `EARLIER_ATTEMPT=retry`). Never answer the question on the user's behalf. With `INTERACTIVE` false, post nothing, perform no thread action, and report the review as withheld with this reason in Step 8.
 - `STALE head`, `STALE closed` or `STALE commit`: nothing was posted (see **Head moved** below; `STALE commit` means the draft has no pinned commit or another one, and `STALE closed` that the PR is no longer open). Report "review not posted, the PR head moved" (or the closed state), keep the local report, and report it as stale in Step 8. Never post without a pinned commit and never redraft for this (FR-014a).
@@ -1679,7 +1679,7 @@ Map the result line:
 - `REFUSED fingerprint`: the draft files changed after the approval. With `INTERACTIVE` true, show the current preview and ask again (7.5k3); never post the changed draft without a new approval. With `INTERACTIVE` false, do not ask: withhold the review and report it in Step 8.
 - `REFUSED payload`: the draft is not a plain comment or request for changes, lacks this run's review line in marker mode, or has one in marker-free mode; nothing was posted. Withhold the review and report it in Step 8.
 - `FAILED <auth|other> <message>`: when the POST itself failed, `post-review.sh` wrote `$DRAFT_DIR/recovery.json`; copy it to the persistent recovery directory and report the failure as described in 7.5m. A failure to read the PR, its reviews or its conversation before the POST writes no recovery file (nothing was attempted): report the message and that a re-run is needed.
-- `POST_RC` 75: GitHub's rate limit; nothing was posted. Tell the user to re-run with `--pr {PR_NUMBER}` later.
+- `POST_RC` 75: GitHub's rate limit before or as the answer to the POST; nothing was posted. Tell the user to re-run with `--pr {PR_NUMBER}` later.
 
 After success, fetch the posted review's exact inline comment IDs and their current threads. Seed completed `still-present` activity only when the thread contains exactly the posted root comment (matching its exact ID), that root is authored by the authenticated reviewer with cc-review source/review provenance, and the full conversation is complete at `REVIEWED_HEAD`. If any reply already exists, leave it unrecorded so triage can assess it. Do not record foreign roots, incomplete conversations, rejected findings, or a review that was not posted.
 
@@ -1765,7 +1765,7 @@ echo "PR-COMMENT $RESULT"
 [ "$RC" -eq 0 ]
 ```
 
-`POSTED`, `FOUND` (already on the PR) and `CONFIRMED` (the user said so; there is no comment id to record) are done. `UNSETTLED <started_at>` means that an earlier attempt may have gone through, but no matching comment was found: nothing was posted. With `INTERACTIVE` true, ask the question of 7.5l for this reply or comment ("An earlier attempt to post this reply on <link> at <started_at> may have gone through, but no matching comment was found. What should happen?") and run the block again for this entry only, with `EARLIER_ATTEMPT=posted` or `EARLIER_ATTEMPT=retry`; with `INTERACTIVE` false (also in a bulk subagent) skip this entry, go on with the next one and report it. On `FAILED`, perform no further thread action and report the remaining ones in Step 8, as for a failed check. Step 8 counts the continuation replies and PR comments next to the replies and resolutions.
+`POSTED`, `FOUND` (already on the PR) and `CONFIRMED` (the user said so; there is no comment id to record) are done. `UNSETTLED <started_at>` means that an earlier attempt may have gone through, but no matching comment was found: nothing was posted. With `INTERACTIVE` true, ask the question of 7.5l for this reply or comment ("An earlier attempt to post this reply on <link> at <started_at> may have gone through, but no matching comment was found. What should happen?") and run the block again for this entry only, with `EARLIER_ATTEMPT=posted` or `EARLIER_ATTEMPT=retry`; with `INTERACTIVE` false (also in a bulk subagent) skip this entry, go on with the next one and report it (a bulk subagent counts it as `unsettled` in its STATUS line, never as done). On `FAILED`, perform no further thread action and report the remaining ones in Step 8, as for a failed check. Step 8 counts the continuation replies and PR comments next to the replies and resolutions.
 
 In bulk mode the coordinator runs this in one subagent per PR, only when `thread-actions.json` is not empty. It sets `DRAFT_DIR="$PR_DIR/post"`, `RUN_MARKER="<run id>/pr-<n>"`, `POSTING_MODE` (the run's recorded posting mode), `PR_NUMBER`, `OWNER`, `REPO` and `GH_USER` from the run state, and records each completed action the moment it completes, so a resumed run does it once: a resolution reply and a continuation reply with `bulk-state.sh record <run> <n> reply <root comment id> <reply id>`, a resolution with `resolved <thread id>`, and a PR conversation comment with `pr_comment <source_id> <comment id>` (from `POSTED` or `FOUND`). It skips the entries already recorded in `.actions` (`replies`, `resolved`, `pr_comments`).
 
@@ -2034,7 +2034,7 @@ if [ -f "$DRAFT_DIR/draft.json" ] && [ "$(jq -r '.inputs_key // ""' "$DRAFT_DIR/
   # A review draft, or thread actions without a review (item 3, no payload)
   # (a review assembled in the other posting mode is drafted again)
   if [ -f "$DRAFT_DIR/payload.json" ]; then
-    [ "$(jq -r '.mode // "markers"' "$DRAFT_DIR/draft.json")" != "$POSTING_MODE" ] || TAO=no
+    [ "$(jq -r '.mode // ""' "$DRAFT_DIR/draft.json")" != "$POSTING_MODE" ] || TAO=no
   elif jq -e '.thread_actions_only == true' "$DRAFT_DIR/draft.json" >/dev/null && [ -f "$DRAFT_DIR/thread-actions.json" ]; then TAO=yes
   fi
 fi
