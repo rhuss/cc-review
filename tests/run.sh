@@ -101,6 +101,8 @@ run_test() {
   CURRENT_TEST="$name"
   TEST_TMP="$RUN_TMP/$name"
   mkdir -p "$TEST_TMP"
+  # No test may read or write the local record of the machine it runs on
+  export CC_REVIEW_RECORD_FILE="$TEST_TMP/record.json"
   "$name"
 }
 
@@ -2523,6 +2525,49 @@ test_bulk_select_incomplete_current_head() {
     out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
     assert_json "$author PR: incomplete current head remains selectable" "$out" '[.selected[].number] | join(",")' "14"
   done
+}
+
+# recorded_review <pr> <head> <complete> [<run>] [<time>] [<review id>]: one marker-free
+# review in the test's local record
+recorded_review() {
+  jq -n --arg h "$2" --argjson c "$3" --arg r "${4:-run-1}" --arg t "${5:-2026-10-20T10:00:00Z}" --arg id "${6:-900}" \
+    '{review_id:$id,run_id:$r,root_run_id:$r,parent_run_id:null,base_oid:("b"*40),head_oid:$h,
+      coverage_key:("c"*64),complete:$c,submitted_at:$t,mode:"marker-free"}' > "$TEST_TMP/recorded-review.json"
+  python3 -B "$SCRIPTS/local_record.py" put-review --repo acme/widget --user me --pr "$1" \
+    --review-file "$TEST_TMP/recorded-review.json" >/dev/null
+}
+
+test_bulk_select_reads_new_line_and_local_record() {
+  local out line rest
+  make_bulk_repo
+  mkdir -p "$TEST_TMP/gh"
+  rest="base=$(printf 'b%.0s' {1..40}) cov=$(printf 'c%.0s' {1..64}) parent=-"
+  # The new line at an older head, at the current head, and incomplete at the current head
+  for line in "14|0000000000000000000000000000000000000999||selected" \
+              "14|0000000000000000000000000000000000000014||reviewed-at-head" \
+              "14|0000000000000000000000000000000000000014| incomplete|selected"; do
+    jq --arg oid "$(printf '%s' "$line" | cut -d'|' -f2)" --arg m "<!-- cc-review:run-id:r1 $rest$(printf '%s' "$line" | cut -d'|' -f3) -->" \
+      '[.[] | select(.number == 14) | .reviews = [{author:{login:"me"},state:"COMMENTED",body:("Review\n\n" + $m),commit:{oid:$oid}}]]' \
+      "$BULK_FIXTURES/pr-list-reviewed-by.json" > "$TEST_TMP/gh/pr-list-reviewed-by.json"
+    out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+    if [ "${line##*|}" = selected ]; then
+      assert_json "new line, $line" "$out" '[.selected[].number] | index(14) != null' "true"
+    else
+      # reviewed at its head: not a re-review candidate at all
+      assert_json "new line, $line" "$out" '[.selected[].number] | index(14) == null' "true"
+    fi
+  done
+  # PR 15 has a review by the user without any marker: only the local record knows it
+  cp "$BULK_FIXTURES/pr-list-reviewed-by.json" "$TEST_TMP/gh/pr-list-reviewed-by.json"
+  recorded_review 15 0000000000000000000000000000000000000999 true
+  out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+  assert_json "a recorded marker-free review at an older head is a re-review" "$out" '[.selected[].number] | index(15) != null' "true"
+  recorded_review 15 0000000000000000000000000000000000000015 true run-2 2026-10-21T10:00:00Z 901
+  out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+  assert_json "a recorded review at the head is not selected" "$out" '[.selected[].number] | index(15) == null' "true"
+  recorded_review 15 0000000000000000000000000000000000000015 false run-3 2026-10-22T10:00:00Z 902
+  out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+  assert_json "an incomplete latest attempt remains work" "$out" '[.selected[].number] | index(15) != null' "true"
 }
 
 test_bulk_select_full_override() {
@@ -6195,6 +6240,7 @@ main() {
   run_test test_bulk_resume_reasks_changed_draft
   run_test test_bulk_apply_marker_validates_completion_evidence
   run_test test_platform_thread_collection_discloses_truncation
+  run_test test_bulk_select_reads_new_line_and_local_record
   run_test test_bulk_select_full_override
   run_test test_review_adapters_pass_full_scope
   run_test test_bulk_select_incomplete_current_head

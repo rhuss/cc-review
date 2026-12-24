@@ -26,8 +26,8 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-from pr_actions import normalize_pr, assess_pr
-from reviewer_activity import load_activity
+from pr_actions import add_recorded_reviews, normalize_pr, assess_pr
+from reviewer_activity import load_activity, recorded_reviews
 import posting_mode
 
 
@@ -380,10 +380,10 @@ def detail_query(kind):
                   + " reviewThreads(last: 20) { " + page
                   + " nodes { id isResolved isOutdated path line"
                   + " rootComment: comments(first: 1) { nodes { " + comment
-                  + " originalCommit { oid } pullRequestReview { body author { login } commit { oid } } } }"
+                  + " originalCommit { oid } pullRequestReview { databaseId body author { login } commit { oid } } } }"
                   + " comments(last: 10) { " + page
                   + " nodes { " + comment + " originalCommit { oid }"
-                  + " pullRequestReview { body author { login } commit { oid } } } } } }"
+                  + " pullRequestReview { databaseId body author { login } commit { oid } } } } } }"
                   + " commits(last: 20) { " + page
                   + " nodes { commit { oid committedDate url messageHeadline statusCheckRollup { state } } } }")
     elif kind == "discussion":
@@ -563,6 +563,7 @@ def attach_assessment(entry, raw, context):
     value = dict(entry, detail=raw, host=context["host"])
     evidence = normalize_pr(value, "inbox", context["repository"], context["user"])
     evidence["handled_complete"] = context["handled_complete"]
+    add_recorded_reviews(evidence, context["recorded"](evidence["number"]))
     entry["assessment"] = assess_pr(evidence, context["handled"])
 
 
@@ -732,7 +733,8 @@ def collect(args, github, now=None):
     discussion_since = args.since or (now.date() - timedelta(days=90)).isoformat()
     handled, state_warnings = load_activity(github.host, repository, login) if "pr" in args.types else ({}, [])
     action_context = dict(host=github.host, repository=repository, user=login,
-                          handled=handled, handled_complete=not state_warnings)
+                          handled=handled, handled_complete=not state_warnings,
+                          recorded=recorded_reviews(github.host, repository, login, state_warnings))
     snapshot = {
         "schema_version": 1, "repository": repository, "repository_url": repo["url"],
         "host": github.host, "user": login, "collected_at": now.isoformat(),
@@ -771,6 +773,8 @@ def collect(args, github, now=None):
         snapshot["sources"].append(source)
         snapshot["items"].extend(entries)
         snapshot["warnings"].extend(kind + ": " + warning for warning in source["warnings"])
+    # The local record is read with the first assessed pull request
+    snapshot["warnings"].extend(w for w in state_warnings if w not in snapshot["warnings"])
     if not any(source["status"] != "unavailable" for source in snapshot["sources"]):
         raise InboxError("No selected item type could be read. " + "; ".join(snapshot["warnings"]))
     return snapshot

@@ -163,8 +163,10 @@ def _hash(text):
 
 def _check_identity(host, repository, user):
     parts = repository.split('/') if isinstance(repository, str) else []
-    if (len(parts) != 2
-            or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', part) for part in parts)
+    # A repository name may start with a dot, dash or underscore (.github); an owner may not.
+    if (len(parts) != 2 or parts[1] in ('.', '..')
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', parts[0])
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+', parts[1])
             or not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', host)
             or not isinstance(user, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*(\[bot\])?', user)):
         raise RecordError('host, repository and user must be safe identity components')

@@ -285,6 +285,78 @@ class AssessmentTests(unittest.TestCase):
         value['reviews'][0]['body'] += '\n<!-- cc-review-incomplete:v1 -->'
         self.assertFalse(self.assess(value)['review']['exclusion'] == 'reviewed-at-head')
 
+    def test_new_review_line_is_recognized_like_the_old_markers(self):
+        line = "Review\n\n<!-- cc-review:run-id:r base=" + "b" * 40 + " cov=" + "c" * 64 + " parent=-{} -->"
+        for head, flag, eligible, exclusion, kind in (
+                ("head", "", False, "reviewed-at-head", "reviewed-at-head"),
+                ("old", "", True, None, "changed-head"),
+                ("head", " incomplete", True, None, "incomplete-review")):
+            value = pr()
+            value["reviews"] = [{"author": {"login": "me"}, "body": line.format(flag), "commit": {"oid": head},
+                                 "submittedAt": "2026-10-28T10:00:00Z"}]
+            review = self.assess(value)["review"]
+            self.assertEqual((eligible, exclusion, kind),
+                             (review["eligible"], review["exclusion"], review["evidence"][0]["kind"]))
+
+    def record(self, number="900", head="head", complete=True, run="run-1", time="2026-10-28T10:00:00Z"):
+        return dict(review_id=number, run_id=run, root_run_id=run, parent_run_id=None, base_oid="b" * 40,
+                    head_oid=head * 10 if head != "head" else "d" * 40, coverage_key="c" * 64, complete=complete,
+                    submitted_at=time, mode="marker-free")
+
+    def test_a_locally_recorded_review_counts_as_a_cc_review_review(self):
+        plain = {"author": {"login": "me"}, "body": "## cc-review Summary", "commit": {"oid": "d" * 40},
+                 "submittedAt": "2026-10-28T10:00:00Z"}
+        for recorded, exclusion, kind in (
+                ([], "not-requested", None),
+                ([self.record()], "reviewed-at-head", "reviewed-at-head"),
+                ([self.record(head="0123")], None, "changed-head"),
+                ([self.record(), self.record("901", complete=False, run="run-2", time="2026-10-28T11:00:00Z")],
+                 None, "incomplete-review")):
+            value = pr()
+            value.update(head_oid="d" * 40, reviews=[plain])
+            self.p.add_recorded_reviews(value, recorded)
+            review = self.assess(value)["review"]
+            self.assertEqual(exclusion, review["exclusion"])
+            self.assertEqual(kind, (review["evidence"] or [{}])[0].get("kind"))
+
+    def test_select_reads_the_local_record(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(os.environ, CC_REVIEW_RECORD_FILE=temp + "/record.json",
+                       CC_REVIEW_REVIEWER_STATE_FILE=temp + "/state.json")
+            Path(temp, "review.json").write_text(json.dumps(self.record()))
+            subprocess.run([sys.executable, "-B", str(SCRIPTS / "local_record.py"), "put-review", "--repo", "acme/widget",
+                            "--user", "me", "--pr", "7", "--review-file", temp + "/review.json"],
+                           check=True, env=env, capture_output=True)
+            value = dict(pr(), head_oid="d" * 40)
+            out = subprocess.run([sys.executable, "-B", str(SCRIPTS / "pr_actions.py"), "select", "--source", "canonical",
+                                  "--repo", "acme/widget", "--user", "me", "--host", "github.com", "--review-mode",
+                                  "all-open", "--action", "review", "--limit", "5"], input=json.dumps([value]),
+                                 check=True, env=env, capture_output=True, text=True)
+            self.assertEqual("reviewed-at-head", json.loads(out.stdout)["excluded"][0]["reason"])
+
+    def test_owned_root_accepts_the_new_line_and_a_recorded_review(self):
+        root = dict(thread()["root"], body="Edited, without a footer")
+        line = "<!-- cc-review:run-id:r base=" + "b" * 40 + " cov=" + "c" * 64 + " parent=- incomplete -->"
+        root["pullRequestReview"] = {"databaseId": 900, "author": {"login": "me"}, "body": "Text"}
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.dict(os.environ, CC_REVIEW_RECORD_FILE=temp + "/record.json"):
+            self.assertFalse(self.a.owned_root(root, "me", IDENTITY))
+            import local_record
+            local_record.open_record("github.com", "acme/widget", "me").put_review(7, self.record())
+            self.assertTrue(self.a.owned_root(root, "me", IDENTITY))
+            self.assertFalse(self.a.owned_root(root, "me"))
+            self.assertFalse(self.a.owned_root(root, "me", dict(IDENTITY, pr=8)))
+            foreign = dict(root, pullRequestReview=dict(root["pullRequestReview"], author={"login": "alice"}))
+            self.assertFalse(self.a.owned_root(foreign, "me", IDENTITY))
+            t = thread()
+            t["root"] = root
+            t["comments"]["nodes"][0] = root
+            self.assertIsNotNone(self.a.fingerprint(t, "head", "me", IDENTITY))
+            value = dict(pr(), threads=[t])
+            self.assertTrue(self.assess(value)["triage"]["eligible"])
+        root["pullRequestReview"]["body"] = "Text\n\n" + line
+        self.assertTrue(self.a.owned_root(root, "me"))
+
     def test_incomplete_personal_attempt_remains_work_after_request_is_cleared(self):
         value = pr()
         incomplete = dict(author={'login':'me'}, body='<!-- cc-review:run-id:first -->\n<!-- cc-review-incomplete:v1 -->',

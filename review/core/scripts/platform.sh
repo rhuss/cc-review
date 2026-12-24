@@ -276,7 +276,7 @@ _github_fetch_pr_threads() {
                     createdAt
                     updatedAt
                     originalCommit { oid }
-                    pullRequestReview { author { login } body state }
+                    pullRequestReview { databaseId author { login } body state }
                   }
                 }
               }

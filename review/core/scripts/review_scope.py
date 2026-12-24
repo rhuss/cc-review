@@ -309,7 +309,7 @@ def verification_targets(snapshot):
         if activity.author(root) == identity['user'] and not isinstance(root.get('body'), str):
             warnings.append('Owned root content is unavailable')
             continue
-        if not activity.owned_root(root, identity['user']):
+        if not activity.owned_root(root, identity['user'], identity):
             continue
         current = activity.fingerprint(thread, head, identity['user'], identity)
         if not current or thread.get('isResolved') is not False or thread.get('id') in seen:
@@ -465,7 +465,7 @@ def refresh_completion(candidate, snapshot, outcomes):
         return dict(complete=False, reasons=['Publication identity or head changed'])
     targets = verification_targets(snapshot)
     resolved = {t.get('id') for t in snapshot['threads'] if t.get('isResolved') is True
-                and activity.owned_root(activity.root_comment(t), scope['identity']['user'])}
+                and activity.owned_root(activity.root_comment(t), scope['identity']['user'], scope['identity'])}
     outcomes = [o for o in outcomes if (o.get('activity') or {}).get('thread_id') not in resolved]
     verification = reconcile_verifications(targets, outcomes)
     return completion_marker(scope, candidate['run_id'], candidate['reviewers'], verification)

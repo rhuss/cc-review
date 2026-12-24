@@ -12,6 +12,8 @@ import tempfile
 import sys
 from typing import Optional
 
+import local_record
+
 
 def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -244,15 +246,41 @@ def review_marker(body):
             "incomplete": bool(incomplete) or bool(OLD_INCOMPLETE.search(text)), "count": len(found)}
 
 
-def owned_root(root, user):
+def recorded_reviews(host, repository, user, warnings=None):
+    """A function pr -> [ReviewRecord] over the local record, read once on first use.
+    A damaged record counts as empty and adds its warning to warnings."""
+    record = []
+
+    def reviews(pr):
+        if not record:
+            record.append(local_record.open_record(host, repository, user))
+            if record[0].warning and warnings is not None:
+                warnings.append(record[0].warning)
+        return record[0].reviews(pr)
+    return reviews
+
+
+def owned_root(root, user, identity=None):
+    """True when the root comment is a finding of the user's own cc-review run.
+
+    The source footer or the parent review's line proves it. Without either (a marker-free
+    review whose comment was edited), the local record decides, which needs the identity."""
     if not isinstance(root, dict) or author(root) != user or not isinstance(root.get("body"), str):
         return False
     body = _without_fenced_code(root["body"])
     source = re.search(r"(?m)^_Source: [A-Za-z0-9][A-Za-z0-9 ._-]*_\s*$", body)
     review = root.get("pullRequestReview") or root.get("review") or {}
-    marked_review = (author(review) == user and re.search(r"(?m)^<!-- cc-review:run-id:[^\s<>]{1,256} -->$",
-                                                         _without_fenced_code(review.get("body") or "")))
-    return bool(source or marked_review)
+    if source:
+        return True
+    if author(review) != user:
+        return False
+    if review_marker(review.get("body")):
+        return True
+    number = review.get("databaseId")
+    if not number or not isinstance(identity, dict) or identity.get("user") != user:
+        return False
+    recorded = recorded_reviews(identity["host"], identity["repository"], user)(identity["pr"])
+    return any(entry["review_id"] == str(number) for entry in recorded)
 
 
 def conversation_complete(thread):
@@ -273,7 +301,7 @@ def fingerprint(thread: dict, head_oid: str, user: str, identity: Optional[dict]
     if not isinstance(thread, dict) or not isinstance(head_oid, str) or not head_oid:
         return None
     root = root_comment(thread)
-    if (not owned_root(root, user) or not isinstance(thread.get("id"), str) or not thread["id"]
+    if (not owned_root(root, user, identity) or not isinstance(thread.get("id"), str) or not thread["id"]
             or not isinstance(root.get("id"), str) or not root["id"]
             or not conversation_complete(thread)):
         return None

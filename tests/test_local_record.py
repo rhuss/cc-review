@@ -95,6 +95,13 @@ class LocalRecordTest(unittest.TestCase):
         self.assertEqual(('github.com', 'rhuss/cc-review', 'me'),
                          (on_disk['host'], on_disk['repository'], on_disk['user']))
 
+    def test_repository_names_with_a_leading_dot_are_valid(self):
+        for name in ('.github', '_tool'):
+            self.assertIsNone(self.open('rhuss/' + name).warning)
+        for name in ('.', '..', '', 'a b'):
+            with self.assertRaises(self.lr.RecordError):
+                self.open('rhuss/' + name)
+
     def test_missing_file_opens_empty_without_warning(self):
         record = self.open()
         self.assertIsNone(record.warning)
