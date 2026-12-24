@@ -120,7 +120,7 @@ Giving both flags behaves as `--unattended`. Every unattended entry point (the i
 
 By default, PRs and issues are open, including draft PRs, with no recency cutoff. Discussions cover the last 90 days of activity, including answered and closed conversations. An explicit `--since` replaces that window and applies to all selected types.
 
-The report states its scope and coverage. Discovery is bounded to 100 matches per relevance reason, and long bodies and conversations are shortened. Reached limits, missing context, failed sources, and disabled or inaccessible Discussions are shown explicitly. Participation or a recent update alone does not mean you owe a response.
+The report states its scope and coverage. Discovery is bounded to 100 matches per relevance reason, and long bodies and conversations are shortened. The texts that decide who acts next stay complete: everything you wrote, what people answered after your latest comment, and unresolved review threads you took part in. When a part of them could not be collected, the item is marked uncertain, names what is missing, and gets no recommendation. Reached limits, missing context, failed sources, and disabled or inaccessible Discussions are shown explicitly. Participation or a recent update alone does not mean you owe a response.
 
 The inbox requires Python 3.9+, `jq`, and `gh` authenticated for the selected repository. It uses the existing plugin installation and works independently of a spec-kit ship pipeline.
 

@@ -814,6 +814,56 @@ class NoProjectLabelNames(unittest.TestCase):
                 self.assertEqual([], pattern.findall(path.read_text()))
 
 
+class DecisiveTextContract(unittest.TestCase):
+    """Spec 022: decisive texts are read whole, and a fragment yields no recommendation."""
+
+    def setUp(self):
+        self.md = INBOX_MD.read_text()
+
+    def section(self, start, end):
+        return self.md.split(start, 1)[1].split(end, 1)[0]
+
+    def test_fixtures_carry_the_fields(self):
+        for snap in (load(FIXTURE), load(FIXTURE_EMPTY)):
+            self.assertTrue(snap["scope"]["detail_bounds"]["decisive_window"])
+            for item in snap["items"]:
+                self.assertEqual(not item["decisive_missing"], item["decisive_complete"])
+
+    def test_decisive_texts_are_read_to_their_end(self):
+        reading = self.section("## 2. Read Scope", "## 3. Assess")
+        for words in ("decisive_complete, decisive_missing", "Read every decisive text of an item to its end",
+                      "read a long one in slices", "Bot text and everything else keep the character limits"):
+            self.assertIn(words, reading)
+
+    def test_incomplete_decisive_text_precedes_every_rule(self):
+        rules = self.section("Apply these rules:", "### Labels and triage state")
+        first = rules.strip().split("\n\n", 1)[0]
+        for words in ("Incomplete decisive text comes first", "certainty `Uncertain`", "neither Skip nor Reply",
+                      "Name what is missing", "link the item"):
+            self.assertIn(words, first)
+        for row in ("review request", "triage", "stale", "acceptance"):
+            self.assertIn(row, first)
+
+    def test_take_names_no_action(self):
+        self.assertIn('"My take: no recommendation, because <what is missing>"',
+                      self.section("### Attention detail", "### Waiting on others"))
+
+    def test_tour_question_has_no_recommended_label(self):
+        asking = self.section("### Asking during the tour", "### 6a.")
+        rule = next(line for line in asking.splitlines() if "No recommendation on incomplete decisive text" in line)
+        self.assertIn('append "(Recommended)" to no option', rule)
+        self.assertIn("Skip as usual", rule)
+
+    def test_briefing_quotes_decisive_texts(self):
+        briefing = self.section("### 6b.", "### 6c.")
+        for words in ('"Decisive text complete"', "quotes the decisive texts", "summarizes everything else",
+                      "suggests no action"):
+            self.assertIn(words, briefing)
+
+    def test_coverage_explains_the_window(self):
+        self.assertIn("decisive_window rule", self.section("### Coverage account", "## 5."))
+
+
 class AskingTheUserContract(unittest.TestCase):
     """Every interactive command asks fixed choices with the question tool.
 

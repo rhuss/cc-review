@@ -27,7 +27,7 @@
       "activity": 20,
       "replies": 10,
       "body_characters": 2000,
-      "activity_body_characters": 1000,
+      "activity_body_characters": 1000, "decisive_window": "Texts by people that decide who acts next are kept whole.",
       "people": 100,
       "labels": 20,
       "label_events": 20,

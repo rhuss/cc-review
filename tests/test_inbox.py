@@ -178,7 +178,7 @@ def detail(kind="issue", number=1, labels=(), events=(), linked=()):
     return value
 
 
-class InboxTests(unittest.TestCase):
+class InboxHarness(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -220,6 +220,8 @@ class InboxTests(unittest.TestCase):
         path.parent.rmdir()
         return snap
 
+
+class InboxTests(InboxHarness):
     def test_help_is_offline(self):
         result = self.run_cli("--help", path="")
         self.assertEqual(0, result.returncode, result.stderr)
@@ -472,11 +474,12 @@ class InboxTests(unittest.TestCase):
         fixture = self.action_fixture()
         value = fixture["details"]["pr-7"]
         reply = value["reviewThreads"]["nodes"][0]["comments"]["nodes"][1]
-        reply["body"] = "x" * 1200 + "first tail"
+        # The two bodies differ only in a character that display sanitization removes.
+        reply["body"] = "x" * 1200 + "tail"
         first = self.snapshot("--type", "pr", fixture=fixture)["items"][0]
         self.assertTrue(first["assessment"]["review"]["eligible"])
         self.assertTrue(first["assessment"]["triage"]["eligible"])
-        reply["body"] = "x" * 1200 + "changed tail"
+        reply["body"] = "x" * 1200 + "ta\u200bil"
         second = self.snapshot("--type", "pr", fixture=fixture)["items"][0]
         self.assertEqual(first["detail"]["reviewThreads"], second["detail"]["reviewThreads"])
         self.assertNotEqual(first["assessment"]["triage"]["evidence"][0]["activity"],
@@ -633,7 +636,9 @@ class InboxTests(unittest.TestCase):
         node["title"] = "A\x1b[31m title\x07"
         value = detail()
         value["body"] = "x" * 2500
-        value["comments"]["nodes"][0]["body"] = "\x1b[31mHello\u202e\n" + "y" * 1500
+        # Outside the decisive window (spec 022): alice commented later.
+        value["comments"] = connection([comment("\x1b[31mHello\u202e\n" + "y" * 1500),
+                                        dict(comment("Thanks", "alice"), createdAt="2026-10-22T10:00:00Z")])
         snap = self.snapshot("--type", "issue", fixture={
             "search": {"issue": {"authored": {"nodes": [node]}}}, "details": {"issue-1": value}})
         entry = snap["items"][0]
@@ -814,6 +819,8 @@ class InboxTests(unittest.TestCase):
         self.assertTrue(snapshot["items"][0]["context_complete"], snapshot["items"][0]["warnings"])
         self.assertFalse(snapshot["items"][1]["context_complete"])
         self.assertIn("deadline reached", " ".join(snapshot["items"][1]["warnings"]).lower())
+        self.assertEqual([True, False], [entry["decisive_complete"] for entry in snapshot["items"]])
+        self.assertIn("deadline reached", " ".join(snapshot["items"][1]["decisive_missing"]).lower())
 
     def test_real_cli_only_reads_and_preserves_git_state(self):
         subprocess.run(["git", "init", "-q", str(self.project)], check=True, capture_output=True)
@@ -1298,6 +1305,297 @@ class InboxTests(unittest.TestCase):
                 self.assertEqual("", result.stdout)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual([], list(self.tmpdir.iterdir()))
+
+
+LONG = 6000
+
+
+def text(tag, length=LONG):
+    """A long text whose decisive sentence is its end."""
+    end = f" [end of {tag}]"
+    return (f"{tag}: " + "1. a point that needs an answer. " * (length // 30))[:length - len(end)] + end
+
+
+def said(tag, author, day, length=LONG, bot=False, **extra):
+    """A comment of 2026-11-<day>, with its own identity."""
+    at = f"2026-11-{day:02d}T10:00:00Z"
+    return dict({"id": "c-" + tag, "body": text(tag, length), "url": "https://github.com/acme/widgets/c/" + tag,
+                 "author": {"login": author, "__typename": "Bot" if bot else "User"},
+                 "createdAt": at, "updatedAt": at}, **extra)
+
+
+def cut(nodes, total=50):
+    return dict(connection(nodes, more=True), totalCount=total)
+
+
+def review(tag, author, day, length=LONG, bot=False):
+    node = said(tag, author, day, length, bot)
+    node["submittedAt"] = node.pop("createdAt")
+    return dict(node, state="COMMENTED", commit={"oid": "old-head"})
+
+
+def thread(*nodes, resolved=False, total=None):
+    comments = connection(nodes[-10:], more=total is not None or len(nodes) > 10)
+    comments["totalCount"] = total or len(nodes)
+    return {"id": "t-" + nodes[0]["id"], "isResolved": resolved, "isOutdated": False, "path": "src/relay.py",
+            "line": 7, "rootComment": {"nodes": [nodes[0]]}, "comments": comments}
+
+
+class DecisiveContextTests(InboxHarness):
+    """Spec 022: the texts that decide the next action are whole, or the item says what is missing."""
+
+    def collect_item(self, kind="issue", reasons=("commented",), args=(), search=None, **fields):
+        value = detail(kind)
+        value["author"] = {"login": "bob", "__typename": "User"}
+        if kind == "pr":
+            value.update(reviews=connection(), reviewThreads=connection(), comments=connection())
+        if kind == "discussion":
+            value.update(answer=None, isAnswered=False)
+        value.update(fields)
+        found = {reason: {"nodes": [item(kind, author="bob")]} for reason in reasons}
+        found.update(search or {})
+        snap = self.snapshot("--type", kind, *args, fixture={
+            "search": {kind: found}, "details": {kind + "-1": value}})
+        self.assertEqual(1, len(snap["items"]))
+        entry = snap["items"][0]
+        self.assertEqual(not entry["decisive_missing"], entry["decisive_complete"])
+        if not entry["decisive_complete"]:
+            self.assertFalse(entry["context_complete"])
+        return entry
+
+    def assert_whole(self, tag, node, length=LONG):
+        self.assertEqual(text(tag, length), node["body"])
+        self.assertIs(True, node["decisive"])
+
+    def assert_cut(self, node, cap=1000):
+        self.assertEqual(cap, len(node["body"]))
+        self.assertNotIn("decisive", node)
+
+    def assert_missing(self, entry, *words):
+        self.assertFalse(entry["decisive_complete"])
+        for word in words:
+            self.assertIn(word, " ".join(entry["decisive_missing"]))
+
+    # The #4268 shape: feedback by the user, a long numbered follow-up weeks later.
+    def test_long_follow_up_after_my_comment_is_whole(self):
+        entry = self.collect_item(body=text("description"), comments=connection([
+            said("early", "carol", 1), said("feedback", "alice", 11), said("follow-up", "bob", 28)]))
+        early, feedback, follow_up = entry["detail"]["comments"]["nodes"]
+        self.assert_cut(early)
+        self.assert_whole("feedback", feedback)
+        self.assert_whole("follow-up", follow_up)
+        self.assert_cut(entry["detail"], 2000)
+        self.assertTrue(entry["decisive_complete"])
+        self.assertFalse(any("nodes[2]" in warning for warning in entry["warnings"]))
+
+    def test_texts_up_to_githubs_own_limit_are_whole(self):
+        entry = self.collect_item(comments=connection([
+            said("ask", "alice", 1), said("answer", "bob", 2, 65536)]))
+        self.assert_whole("answer", entry["detail"]["comments"]["nodes"][1], 65536)
+
+    def test_a_short_later_ping_does_not_cut_my_request(self):
+        entry = self.collect_item(comments=connection([
+            said("request", "Alice", 1), said("between", "bob", 2), said("ping", "alice", 3, 40)]))
+        request, between, ping = entry["detail"]["comments"]["nodes"]
+        self.assert_whole("request", request)
+        self.assert_cut(between)
+        self.assert_whole("ping", ping, 40)
+
+    def test_bot_text_keeps_its_limit_and_stays_harmless(self):
+        entry = self.collect_item(comments=connection([
+            said("ask", "alice", 1), said("walkthrough", "helper", 2, bot=True),
+            said("summary", "helper[bot]", 3), said("answer", "bob", 4)]))
+        _, walkthrough, summary, answer = entry["detail"]["comments"]["nodes"]
+        self.assert_cut(walkthrough)
+        self.assert_cut(summary)
+        self.assert_whole("answer", answer)
+        self.assertTrue(entry["decisive_complete"])
+
+    def test_bot_test_agrees_with_reply(self):
+        import inbox
+        import reply
+        for actor in (None, {}, {"login": None}, {"login": "bob", "__typename": "User"},
+                      {"login": "helper", "__typename": "Bot"}, {"login": "Helper[BOT]"}, {"login": "bob"}):
+            with self.subTest(actor=actor):
+                self.assertEqual(reply._is_bot(actor), inbox.is_bot(actor))
+
+    def test_never_commented_keeps_the_whole_conversation(self):
+        for reason in ("mentioned", "assigned", "authored"):
+            with self.subTest(reason=reason):
+                author = "alice" if reason == "authored" else "bob"
+                entry = self.collect_item(
+                    reasons=(reason,), body=text("description"), author={"login": author, "__typename": "User"},
+                    comments=cut([said("one", "bob", 1), said("two", "carol", 2),
+                                  said("bot", "helper", 3, bot=True), dict(said("ghost", "x", 4), author=None)]))
+                one, two, bot, ghost = entry["detail"]["comments"]["nodes"]
+                self.assert_whole("description", entry["detail"])
+                self.assert_whole("one", one)
+                self.assert_whole("two", two)
+                self.assert_cut(bot)
+                self.assert_whole("ghost", ghost)
+                # Older comments exist, but the window is the collected conversation.
+                self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+
+    def test_bot_description_keeps_its_limit(self):
+        entry = self.collect_item(reasons=("assigned",), body=text("description"),
+                                  author={"login": "updates", "__typename": "Bot"})
+        self.assert_cut(entry["detail"], 2000)
+
+    def test_discussion_window_spans_comments_and_replies(self):
+        entry = self.collect_item("discussion", answer=said("answer", "bob", 9), comments=connection([
+            said("first", "bob", 1, replies=connection([said("old reply", "carol", 2), said("mine", "alice", 5),
+                                                        said("late reply", "bob", 8)])),
+            said("second", "carol", 3, replies=connection([said("newer reply", "carol", 7)])),
+            said("third", "dave", 6, replies=connection())]))
+        first, second, third = entry["detail"]["comments"]["nodes"]
+        old, mine, late = first["replies"]["nodes"]
+        for node in (first, old, second):
+            self.assert_cut(node)
+        self.assert_whole("mine", mine)
+        self.assert_whole("late reply", late)
+        self.assert_whole("newer reply", second["replies"]["nodes"][0])
+        self.assert_whole("third", third)
+        self.assert_whole("answer", entry["detail"]["answer"])
+
+    # The #5858 shape: the requested fix is at the end of the user's inline finding.
+    def test_my_unresolved_review_thread_is_whole(self):
+        entry = self.collect_item("pr", reasons=("reviewed",), reviewThreads=connection([thread(
+            said("finding", "alice", 2), said("walkthrough", "helper", 3, bot=True), said("defense", "bob", 4))]))
+        nodes = entry["detail"]["reviewThreads"]["nodes"][0]
+        self.assert_whole("finding", nodes["rootComment"]["nodes"][0])
+        finding, walkthrough, defense = nodes["comments"]["nodes"]
+        self.assert_whole("finding", finding)
+        self.assert_cut(walkthrough)
+        self.assert_whole("defense", defense)
+        self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+
+    def test_resolved_and_foreign_threads_keep_their_limits(self):
+        entry = self.collect_item("pr", reasons=("reviewed", "authored"), reviewThreads=connection([
+            thread(said("finding", "alice", 2), said("fixed", "bob", 3), resolved=True),
+            thread(said("foreign", "carol", 4), said("foreign answer", "bob", 5))]))
+        resolved, foreign = entry["detail"]["reviewThreads"]["nodes"]
+        self.assert_whole("finding", resolved["comments"]["nodes"][0])
+        self.assert_cut(resolved["comments"]["nodes"][1])
+        for node in foreign["comments"]["nodes"] + foreign["rootComment"]["nodes"]:
+            self.assert_cut(node)
+        self.assertTrue(entry["decisive_complete"])
+
+    def test_review_summaries_follow_the_conversation_window(self):
+        entry = self.collect_item("pr", comments=connection([said("mine", "alice", 5)]), reviews=connection([
+            review("own old", "alice", 1), review("other old", "bob", 2), review("other new", "bob", 6),
+            review("bot new", "helper", 7, bot=True)]))
+        own, old, new, bot = entry["detail"]["reviews"]["nodes"]
+        self.assert_whole("own old", own)
+        self.assert_cut(old)
+        self.assert_whole("other new", new)
+        self.assert_cut(bot)
+
+    def test_repeated_review_summary_is_whole_once(self):
+        def finding(number):
+            return said(f"finding {number}", "alice", number, 50, pullRequestReview={
+                "body": text("summary"), "author": {"login": "alice"}, "commit": {"oid": "old-head"}})
+
+        def copies(entry):
+            return [node["pullRequestReview"]["body"] for current in entry["detail"]["reviewThreads"]["nodes"]
+                    for part in ("rootComment", "comments") for node in current[part]["nodes"]]
+        threads = [thread(finding(1)), thread(finding(2))]
+        entry = self.collect_item("pr", reviews=connection([review("summary", "alice", 1)]),
+                                  reviewThreads=connection(threads))
+        self.assert_whole("summary", entry["detail"]["reviews"]["nodes"][0])
+        self.assertEqual([1000] * 4, [len(body) for body in copies(entry)])
+        # The review itself was not collected: its first copy is the only whole one.
+        entry = self.collect_item("pr", reviewThreads=connection(threads))
+        self.assertEqual([LONG, 1000, 1000, 1000], [len(body) for body in copies(entry)])
+
+    def test_my_comment_older_than_the_collected_ones_is_missing(self):
+        entry = self.collect_item(body=text("description"),
+                                  comments=cut([said("one", "bob", 1), said("two", "carol", 2)]))
+        self.assert_missing(entry, "your latest comment", "2 collected")
+        self.assertIn("decisive", " ".join(entry["warnings"]))
+        self.assert_whole("one", entry["detail"]["comments"]["nodes"][0])
+
+    def test_unattended_run_flags_the_item_and_only_reads(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.base)}):
+            entry = self.collect_item(args=("--unattended",), comments=cut([said("one", "bob", 1)]))
+        self.assert_missing(entry, "your latest comment")
+        for call in self.calls():
+            self.assertTrue(call[:2] == ["repo", "view"] or "graphql" in call, call)
+            self.assertNotIn("mutation", json.dumps(call))
+
+    def test_unknown_comment_history_is_not_taken_for_never_commented(self):
+        comments = cut([said("one", "bob", 1)])
+        for commented in (None, {"nodes": [], "count": 150, "more": True}):
+            with self.subTest(commented=commented):
+                entry = self.collect_item(reasons=("mentioned",), search={"commented": commented}, comments=comments)
+                self.assert_missing(entry, "could not be checked")
+        # Without unread comments the search result does not matter.
+        entry = self.collect_item(reasons=("mentioned",), search={"commented": None},
+                                  comments=connection([said("one", "bob", 1)]))
+        self.assertTrue(entry["decisive_complete"])
+
+    def test_unread_replies_and_reviews_after_my_comment_are_missing(self):
+        replies = cut([said("late", "bob", 9)])
+        entry = self.collect_item("discussion", comments=connection([
+            said("mine", "alice", 5, replies=replies)]))
+        self.assert_missing(entry, "replies")
+        entry = self.collect_item("discussion", comments=connection([
+            said("first", "bob", 1, replies=cut([said("early", "carol", 2), said("mine", "alice", 5)]))]))
+        self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+        entry = self.collect_item("pr", comments=connection([said("mine", "alice", 5)]),
+                                  reviews=cut([review("late", "bob", 9)]))
+        self.assert_missing(entry, "review summaries")
+
+    def test_an_old_answer_of_mine_does_not_hide_unread_comments(self):
+        entry = self.collect_item("discussion", answer=said("answer", "alice", 1), comments=cut([
+            said("late", "bob", 9, replies=connection())]))
+        self.assert_whole("answer", entry["detail"]["answer"])
+        self.assert_missing(entry, "comments")
+
+    def test_unread_review_threads_count_only_when_i_may_have_joined(self):
+        foreign = thread(said("foreign", "carol", 4))
+        mine = thread(said("finding", "alice", 4))
+        def entry(threads, reviews, reasons=("review_requested",)):
+            return self.collect_item("pr", reasons=reasons, reviewThreads=cut(threads), reviews=reviews)
+        self.assertTrue(entry([foreign], connection())["decisive_complete"])
+        self.assertTrue(entry([foreign], cut([review("other", "carol", 4)]))["decisive_complete"])
+        self.assert_missing(entry([mine], connection()), "review threads")
+        self.assert_missing(entry([foreign], connection([review("mine", "alice", 4)])), "review threads")
+        self.assert_missing(entry([foreign], cut([review("other", "carol", 4)]), ("reviewed",)), "review threads")
+
+    def test_unread_middle_of_my_thread_is_missing(self):
+        nodes = [said("finding", "alice", 1)] + [said(f"reply {n}", "bob", n) for n in range(2, 13)]
+        entry = self.collect_item("pr", reasons=("reviewed",), reviewThreads=connection([thread(*nodes)]))
+        self.assert_missing(entry, nodes[0]["url"])
+        # Eleven comments are all collected: the first one and the last ten.
+        entry = self.collect_item("pr", reasons=("reviewed",), reviewThreads=connection([thread(*nodes[:11])]))
+        self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+        entry = self.collect_item("pr", reasons=("reviewed",),
+                                  reviewThreads=connection([thread(*nodes, resolved=True)]))
+        self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+
+    def test_unreadable_context_is_missing(self):
+        for comments in (None, {}, connection([None]), connection([dict(said("x", "bob", 1), body=None)])):
+            with self.subTest(comments=comments):
+                self.assert_missing(self.collect_item(comments=comments), "comments", "could not be read")
+        self.assert_missing(self.collect_item("pr", reasons=("reviewed",), reviewThreads=None),
+                            "review threads", "could not be read")
+
+    def test_failed_detail_read_is_missing(self):
+        snap = self.snapshot("--type", "issue", fixture={
+            "search": {"issue": {"commented": {"nodes": [item()]}}}, "details": {"issue-1": "permission denied"}})
+        self.assert_missing(snap["items"][0], "permission denied")
+
+    def test_window_rule_is_in_the_scope(self):
+        entry_bounds = self.snapshot()["scope"]["detail_bounds"]
+        self.assertIn("whole", entry_bounds["decisive_window"])
+        self.assertEqual((2000, 1000), (entry_bounds["body_characters"], entry_bounds["activity_body_characters"]))
+
+    def test_window_reads_no_cc_review_markers(self):
+        import inspect
+        import inbox
+        source = inspect.getsource(inbox.decisive_window)
+        for token in ("_Source", "run-id", "owned_root"):
+            self.assertNotIn(token, source)
 
 
 if __name__ == "__main__":
