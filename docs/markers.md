@@ -186,6 +186,17 @@ modes (constitution principle I, amendment 1.0.1):
 
 - `_Source:` lines: the visible `\_Source: <agent>_` line under a review finding names the
   reviewer that produced it.
+- The unattended disclosure line: `_Source: cc-review unattended run_`, appended by the posting
+  step as the final line of the comment, separated from the body by a blank line, after the
+  mechanical body fixes. Posted by the unattended reply mode (`reply <target> --unattended`,
+  appended in `reply.py` post) and by the local unattended issue assessment (`issue N
+  --unattended` through `ci.py finish --run-kind local-unattended`); unattended triage thread
+  replies do not carry it yet and stay gated until the follow-up change that unlocks them. It
+  tells the reader that the comment was posted without a human approving its text; it is
+  present in both posting modes (mode resolution never removes it), never configurable, and
+  nothing reads it back. It never appears on interactive posts (approved text is posted
+  unchanged) or on CI posts (CI dispatch requests never carry the local-unattended run kind,
+  so CI output is unchanged).
 - The attribution sentence: the visible provenance sentence in a review's details.
 - `cc-review:*` labels: GitHub state applied to issues (for example `cc-review:pursue`), not
   text in a comment; CI and local unattended runs apply them as before.

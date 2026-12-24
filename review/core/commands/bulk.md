@@ -206,6 +206,19 @@ echo "GH_USER=$GH_USER OWNER=$OWNER REPO=$REPO"
 
 Keep `GH_USER`, `OWNER` and `REPO`.
 
+## Kill-Switch (`BULK_MODE=unattended` only)
+
+Before any collection, an unattended bulk run checks the per-repository kill-switch with the repository from the Prerequisites block, as one simple command:
+
+~~~bash
+# Substitute the absolute core path.
+python3 -B '<core>/scripts/posting_mode.py' unattended-gate --repo "$OWNER/$REPO"
+~~~
+
+Exit 0 prints nothing: continue with the posting-mode resolution below, whose header stays this command's first output. Any other exit stops the run before anything is read, posted or changed: show its one `Error:` line and stop (a scheduled run's log then shows the refusal immediately).
+
+A resumed run gates too, whatever flags this invocation gave: when the unfinished-run check below finds the run to continue and that run's recorded mode is unattended, run this same gate on its repository before resuming, so a kill-switch written after the run paused still stops it before anything posts.
+
 ## Posting Mode
 
 Resolve the posting mode before any other text of this run is shown; its header line is this command's first output.

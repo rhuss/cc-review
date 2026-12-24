@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_review  # noqa: E402  (structured review findings)
 import assessment  # noqa: E402  (shared assessment rendering, stdlib only)
 import local_record  # noqa: E402  (cc-review's own posts, assessments and attempts)
+import posting_mode  # noqa: E402  (kill-switch gate and the disclosure line)
 from assessment import repair_dashes  # noqa: E402
 
 CORE = Path(__file__).resolve().parents[1]
@@ -43,6 +44,12 @@ OWN_CHECK_PREFIX = 'cc-review / '  # check runs of the managed caller job `cc-re
 STATUS_PREFIX = '<!-- cc-review:ci:v1 '
 SUMMARY_START = '<!-- cc-review:summary:v1 -->'
 SUMMARY_END = '<!-- /cc-review:summary:v1 -->'
+# Disclosure appended to the reply of a local unattended issue assessment (the
+# `issue N --unattended` path passes --run-kind local-unattended). Fixed wording,
+# never configurable; CI dispatch requests never carry the run kind, so CI
+# output is byte-for-byte unchanged. Defined once in posting_mode.
+DISCLOSURE_LINE = posting_mode.DISCLOSURE_LINE
+RUN_KINDS = ('local-unattended',)
 REVIEW_HINT = 'Available on demand: comment `/cc-review review` to start a review.'
 FIXED_PREFIX = '<!-- cc-review:fixed:v1 '
 # Caller triggers added after v1.8; `update` inserts missing ones after issue_comment.
@@ -627,7 +634,7 @@ def result_marker(request):
 
 
 class Coordinator:
-    def __init__(self, api, repo, config, run_id, run_url, mode=None):
+    def __init__(self, api, repo, config, run_id, run_url, mode=None, run_kind=''):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo): raise CIError('Invalid repository identity.')
         self.api, self.repo, self.config = api, repo, config
         self.run_id, self.run_url = str(run_id), run_url
@@ -636,6 +643,9 @@ class Coordinator:
         # CI always posts markers and ignores any --mode argument; a local run follows the resolved mode.
         self.ci = os.environ.get('GITHUB_ACTIONS') == 'true'
         self.mode = 'markers' if self.ci else (mode if mode in ('marker-free', 'markers') else 'markers')
+        # 'local-unattended' marks a local run posting under the user's login without approval;
+        # never set under GITHUB_ACTIONS, so the disclosure line can never reach CI output.
+        self.run_kind = '' if self.ci else (run_kind or '')
         self.record_warning = None
         self._permission = None
 
@@ -883,16 +893,37 @@ class Coordinator:
     def local_assess(self, request, snapshot, proposal):
         """Post the assessment locally: reply and label only, state in the local record (FR-010).
 
-        Returns ('posted', outcome) or ('unsettled', reason) when an earlier attempt may have
-        posted and nothing confirms it; a local run never waits for an answer.
+        The local assess path is exclusively the `issue N --unattended` flow, so it
+        requires --run-kind local-unattended (a local finish without it refuses) and
+        runs the unattended kill-switch gate itself, so a skipped prompt step can
+        never post. Returns ('posted', outcome) or ('unsettled', reason) when an
+        earlier attempt may have posted and nothing confirms it; a local run never
+        waits for an answer.
         """
         n = request['number']
         root = f'repos/{self.repo}'
+        if self.run_kind != 'local-unattended':
+            raise CIError('local issue assessment requires --run-kind local-unattended; '
+                          'nothing was posted. Rerun finish with the flag the unattended '
+                          'issue flow passes.')
+        try:
+            posting_mode.unattended_gate(self.repo)
+        except posting_mode.PostingModeError as error:
+            raise CIError(str(error)) from error
         record = self.open_record()
         marker = (self.mode == 'markers'
                   and self._viewer_permission() in ('TRIAGE', 'WRITE', 'MAINTAIN', 'ADMIN'))
         rendered = assessment.render(proposal['body'], proposal['assessment'], self.config['labels'],
                                      self.mode, assessment_marker=marker)
+        if not posting_mode.disclosure_safe(rendered):
+            # Fail closed: the appended line would not render (an unclosed code fence
+            # or an unbalanced HTML comment); an unattended post must not go out hidden.
+            raise CIError('the reply would hide the disclosure line (an unclosed code fence or an '
+                          'unbalanced HTML comment); nothing was posted')
+        # Disclosure for a comment posted without a human approving the text: appended as the
+        # final line, separated by a blank line, after the assessment rendering (and its
+        # optional hidden marker). Present in both posting modes; CI output never carries it.
+        rendered = rendered.rstrip() + '\n\n' + DISCLOSURE_LINE
         labels = [self.config['labels'][proposal['assessment']['recommendation']]]
         comments = [{'id': c.get('id'), 'url': c.get('html_url'),
                      'author': ((c.get('user') or {}).get('login')),
@@ -914,8 +945,13 @@ class Coordinator:
                 self.api.call('POST', f'{root}/issues/{n}/labels', {'labels': labels})
             return 'posted', 'Assessment already posted' + label_text
         if record is not None:
-            record.begin('issue/%d' % n, 'issue-comment', rendered,
-                         command='unattended-issue', run_id=self.run_id, mode=self.mode)
+            try:
+                record.begin('issue/%d' % n, 'issue-comment', rendered,
+                             command='unattended-issue', run_id=self.run_id, mode=self.mode)
+            except local_record.RecordBusy as error:
+                raise CIError('Another cc-review run is posting this assessment: ' + str(error)) from error
+            except local_record.RecordError:
+                pass
         posted = self.api.call('POST', f'{root}/issues/{n}/comments', {'body': rendered.rstrip() + '\n'})
         if record is not None:
             opens = record.open_attempts('issue/%d' % n, 'issue-comment')
@@ -1429,6 +1465,9 @@ def main(argv=None):
     parser.add_argument('--result')
     parser.add_argument('--mode', choices=('marker-free', 'markers'),
                         help='the posting mode posting_mode.py resolved (ignored under GITHUB_ACTIONS)')
+    parser.add_argument('--run-kind', choices=RUN_KINDS,
+                        help="marks a local unattended run: 'local-unattended' appends the unattended "
+                             'disclosure line to the posted reply (never used by CI dispatch)')
     parser.add_argument('--ref', help='immutable integration commit SHA')
     parser.add_argument('--root', default='.')
     parser.add_argument('--remove', action='store_true')
@@ -1444,7 +1483,8 @@ def main(argv=None):
         summary_lines(header)
     run_id = os.environ.get('GITHUB_RUN_ID', 'local')
     run_url = f'https://github.com/{args.repo}/actions/runs/{run_id}'
-    coordinator = Coordinator(api, args.repo, config, run_id, run_url, mode=args.mode)
+    coordinator = Coordinator(api, args.repo, config, run_id, run_url, mode=args.mode,
+                               run_kind=args.run_kind or '')
     directory = Path(args.work_dir).resolve()
     if args.command == 'select':
         event = json.loads(Path(args.event_file).read_text())

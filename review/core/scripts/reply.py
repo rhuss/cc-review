@@ -4,7 +4,8 @@
 Deterministic half of the reply command (commands/reply.md); the assistant
 drafts and the user approves, this script does everything else:
 
-  reply.py collect TARGET [--repo owner/name] [--draft-file PATH] [--since TIME] [--ignore-author LOGIN]...
+  reply.py collect TARGET [--repo owner/name] [--draft-file PATH] [--since TIME] [--unattended]
+                       [--ignore-author LOGIN]...
   reply.py refresh --run-dir DIR
   reply.py post    --run-dir DIR --body-file DIR/reply.md|DIR/draft.md [--reply-to-url URL]
                    [--accept FINGERPRINT] [--ignore-author LOGIN]...
@@ -15,6 +16,13 @@ comment anchor). collect writes snapshot.json to a new private directory under
 $TMPDIR (else /tmp), outside the invoking checkout. Every subcommand prints one
 JSON line on standard output (usage errors print to standard error instead).
 Thread bodies are never printed; titles and change excerpts are untrusted text.
+
+--unattended runs the fixed unattended policy of commands/reply.md: collect
+refuses it together with --draft-file, runs the unattended kill-switch gate
+(posting_mode.py unattended-gate) before any thread read, and records it in the
+snapshot; post then appends the disclosure line "_Source: cc-review unattended
+run_" as the final line of the posted comment, after the mechanical body fixes
+and only in unattended runs.
 
 Exit codes: 0 success (collected, fresh, posted, already-posted), 1 error,
 2 usage error, 3 changed since the baseline read (nothing posted), 4 the
@@ -58,6 +66,10 @@ URL_SECTIONS = {"issue": "issues", "pr": "pull", "discussion": "discussions"}
 MAX_NUMBER = 2 ** 31 - 1
 ACCEPTED = ("Use issue#N, pr#N, discussion#N, or the item URL "
             "(.../issues/N, .../pull/N or .../discussions/N).")
+# Disclosure appended to comments this run posts without a human approving the
+# text (unattended runs only). Fixed wording, never configurable (spec 019 FR-012);
+# defined once in posting_mode and appended by every local unattended posting path.
+DISCLOSURE_LINE = posting_mode.DISCLOSURE_LINE
 TRIAGE = ("Inline review comments and review threads are answered with triage, not reply. "
           "To answer the pull request conversation, use pr#N or the .../pull/N URL.")
 
@@ -414,6 +426,28 @@ def resolve_repository(github, parsed, repo_arg):
                              + repository + " on " + host + " (renamed or moved?). Use the item's current URL.")
     github.host = host
     return repository
+
+
+def _unattended_gate(repository):
+    """Stop an unattended run when the repository's kill-switch is set.
+
+    Refusals carry the resolver's one Error: line verbatim. Fail closed: the
+    gate runs before any thread read, on the repository the arguments name
+    when they name one, and again on the resolved repository when it differs.
+    """
+    if not repository:
+        return
+    try:
+        posting_mode.unattended_gate(repository)
+    except posting_mode.PostingModeError as exc:
+        raise ReplyError("Error: " + str(exc)) from exc
+
+
+def _gate_repository(parsed, repo_arg):
+    """The repository the arguments already name, or None when they do not."""
+    if parsed["kind"] == "url":
+        return parsed["owner"] + "/" + parsed["repo"]
+    return repo_arg or None
 
 
 def resolve_type(github, repository, parsed):
@@ -907,17 +941,26 @@ def collect(args, github):
         except OSError as exc:
             raise ReplyError("Cannot read the draft file: " + clean_text(str(exc))) from exc
     check_repo_agreement(parsed, args.repo)
+    named_repo = _gate_repository(parsed, args.repo)
+    if args.unattended:
+        # Before any network call, whenever the arguments already name the repository.
+        _unattended_gate(named_repo)
     try:
         run_dir = Path(snapshot_directory(SNAPSHOT_PREFIX))
     except InboxError as exc:
         raise ReplyError(str(exc)) from exc
     try:
         repository = resolve_repository(github, parsed, args.repo)
+        if args.unattended and (not named_repo or repository.lower() != named_repo.lower()):
+            # Typed target without --repo, or a renamed repository: gate on the
+            # canonical repository, still before any thread read.
+            _unattended_gate(repository)
         kind = resolve_type(github, repository, parsed)
         live = read_thread(github, repository, kind, parsed["number"], since=args.since)
         snapshot = build_snapshot(github.host, repository, live, anchor=parsed.get("anchor"),
                                   since=args.since, ignored=args.ignore_author)
         snapshot["posting_flag"] = "markers" if args.markers else ("marker-free" if args.no_markers else None)
+        snapshot["unattended"] = bool(args.unattended)
         write_json(run_dir / SNAPSHOT_FILE, snapshot)
         if draft is not None:
             write_private(run_dir / "draft.md", draft, replace=False)
@@ -941,6 +984,9 @@ def refresh(args, github):
     if live["id"] != target["id"]:
         raise ReplyError("The item is not the one read before; start reply again.")
     fresh = build_snapshot(snapshot["host"], snapshot["repository"], live, anchor=target.get("anchor"))
+    # Run-scoped fields survive the rebuild; keep the list in one place with collect's.
+    fresh["posting_flag"] = snapshot.get("posting_flag")
+    fresh["unattended"] = bool(snapshot.get("unattended"))
     write_json(run_dir / SNAPSHOT_FILE, fresh)
     return 0, summary(run_dir, fresh)
 
@@ -1141,20 +1187,51 @@ def _post(args, github, run_dir, snapshot):
     except (OSError, UnicodeError) as exc:
         raise ReplyError("Cannot read the body file: " + clean_text(str(exc))) from exc
     body, dashes, normalized = prepare_body(text)
+    if snapshot.get("unattended"):
+        if not posting_mode.disclosure_safe(body):
+            # Fail closed: the appended line would not render (an unclosed code fence
+            # or an unbalanced HTML comment); an unattended post must not go out hidden.
+            raise ReplyError("The draft would hide the disclosure line (an unclosed code fence or an "
+                             "unbalanced HTML comment); nothing was posted. Close it and post again.")
+        # Disclosure for a comment posted without a human approving the text: appended
+        # here, after the mechanical fixes and never in the draft, as the final line,
+        # separated by a blank line. Interactive posts never carry it.
+        body = body + "\n\n" + DISCLOSURE_LINE
     if len(body) > GITHUB_BODY_LIMIT:
         raise ReplyError("The reply has " + format(len(body), ",") + " characters; GitHub accepts at most "
                          + format(GITHUB_BODY_LIMIT, ",") + ". Shorten it.")
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    # Duplicate and attempt matching spans posting modes: an unattended post carries
+    # the disclosure line, an interactive post of the same text does not, so each
+    # mode also matches the other mode's recorded form of the same body.
+    if snapshot.get("unattended") and body.endswith("\n\n" + DISCLOSURE_LINE):
+        dedup_variants = (body, body[:-(len(DISCLOSURE_LINE) + 2)])
+    elif not snapshot.get("unattended"):
+        dedup_variants = (body, body + "\n\n" + DISCLOSURE_LINE)
+    else:
+        dedup_variants = (body,)
     reply_to = resolve_parent(snapshot, args.reply_to_url) if args.reply_to_url else None
     github.host = snapshot["host"]
     record = _record_of(snapshot)
     item_id, surface = _record_target(snapshot)
     mode = _record_mode(snapshot)
-    record_hash = (hashlib.sha256(local_record.normalize(body).encode("utf-8")).hexdigest()
-                   if surface is not None else None)
+    body_hashes = set()
+    if surface is not None:
+        for candidate in dedup_variants:
+            body_hashes.add(hashlib.sha256(local_record.normalize(candidate).encode("utf-8")).hexdigest())
+        # record_hash stays the hash of the body this run sends (what record.begin
+        # stores, and what the finish and abandon filters below match); body_hashes
+        # widens attempt matching across posting modes.
+        record_hash = hashlib.sha256(local_record.normalize(body).encode("utf-8")).hexdigest()
+    else:
+        record_hash = None
     if record is not None and surface is not None:
         # A post of exactly this body on this item, recorded on this machine: never send again (FR-010).
-        found_post = record.posted(item_id, surface, body)
+        found_post = None
+        for candidate in dedup_variants:
+            found_post = record.posted(item_id, surface, candidate)
+            if found_post is not None:
+                break
         if found_post is not None:
             return 0, _with_record_warning(
                 {"status": "already-posted", "url": found_post.get("url") or target["url"],
@@ -1162,7 +1239,28 @@ def _post(args, github, run_dir, snapshot):
                             "on this machine; nothing was sent again."}, record)
     open_attempt = None
     if record is not None and surface is not None:
-        matches = [a for a in record.open_attempts(item_id, surface) if a.get("body_sha256") == record_hash]
+        attempts = record.open_attempts(item_id, surface)
+        if snapshot.get("unattended"):
+            # An overlapping run's in-flight attempt on this item (any body text) must
+            # never let this run post a second answer: settle it, and fail closed when
+            # nothing confirms it.
+            foreign = [a for a in attempts if a.get("body_sha256") not in body_hashes]
+            if foreign:
+                newest = sorted(foreign, key=lambda a: str(a.get("started_at") or ""), reverse=True)[0]
+                nodes = search_comments(github, snapshot, reply_to or target["id"],
+                                        "replies" if reply_to else "comments")
+                settled = record.settle(newest, _settle_comments(nodes))
+                if settled is not None:
+                    return 0, _with_record_warning(
+                        {"status": "already-posted", "url": settled.get("url") or target["url"],
+                         "message": "Another cc-review run already posted a reply on this item; "
+                                    "nothing was sent again."}, record)
+                return 4, _with_record_warning(
+                    {"status": "unsettled", "item_url": target["url"], "started_at": newest.get("started_at"),
+                     "message": "Another cc-review run has an open attempt to reply on this item, and it "
+                                "cannot be confirmed. Nothing was sent. Check the item before posting."},
+                    record)
+        matches = [a for a in attempts if a.get("body_sha256") in body_hashes]
         if matches:
             open_attempt = sorted(matches, key=lambda a: str(a.get("started_at") or ""), reverse=True)[0]
     if open_attempt is not None and not attempt_path.exists():
@@ -1326,6 +1424,9 @@ def parse_args(argv):
                      help="posting mode flag of the invocation; reply.py itself ignores it")
     sub.add_argument("--no-markers", action="store_true",
                      help="posting mode flag of the invocation; reply.py itself ignores it")
+    sub.add_argument("--unattended", action="store_true",
+                     help="run the fixed unattended policy: kill-switch gate before any read,"
+                          " disclosure line on the posted comment; excludes --draft-file")
     ignore(sub)
     for name, text in (("refresh", "read the thread again and replace the baseline"),
                        ("check", "diagnostic: compare the live thread with the baseline; never writes")):
@@ -1344,6 +1445,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if getattr(args, "markers", False) and getattr(args, "no_markers", False):
         parser.error("use either --markers or --no-markers, not both.")
+    if getattr(args, "unattended", False) and getattr(args, "draft_file", None) is not None:
+        parser.error("--unattended and --draft-file exclude each other: the draft comes from the thread alone.")
     if getattr(args, "repo", None) is not None and (not re.fullmatch(REPO_PATTERN, args.repo)
                                                      or args.repo.split("/")[1] in (".", "..")):
         parser.error("--repo must be owner/name")

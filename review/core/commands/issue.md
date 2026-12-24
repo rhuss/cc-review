@@ -23,6 +23,8 @@ After the bulk dispatch above and before any interactive steps, if `--unattended
 is present without `--bulk`/`--resume` (and without the bulk-only flags, which
 the bulk dispatch already handled), read and execute
 `commands/unattended.md` from the resolved core directory and return.
+Its startup kill-switch check runs before any collection or read: on refusal
+the run stops with the resolver's one `Error:` line.
 Its fixed policy overrides preview, confirmation and no-publishing boundaries
 for this explicit unattended invocation. An explicit item target is required.
 
@@ -48,9 +50,9 @@ Whenever this command asks the user to choose between named answers (for example
 
 ## Inputs and Boundaries
 
-`issue <issue-number-or-URL> [--repo owner/name]`
+`issue <issue-number-or-URL> [--repo owner/name] [--markers|--no-markers] [--unattended]`
 
-An explicit positive issue number or canonical `https://github.com/owner/repo/issues/N` is required. Numbers use --repo or the invoking gh repository context. A URL selects its repository; --repo must agree. Only GitHub.com issues are supported. --help displays collector help without network access.
+An explicit positive issue number or canonical `https://github.com/owner/repo/issues/N` is required. Numbers use --repo or the invoking gh repository context. A URL selects its repository; --repo must agree. Only GitHub.com issues are supported. `--markers`/`--no-markers` set the posting mode for this run; `--unattended` dispatches to the single-item unattended mode below. --help displays collector help without network access.
 
 - Keep the checkout, branch, index, configuration, and remote issue unchanged. Never implement, post, assign, label, close, or launch PR review/triage. `issue` itself never posts; the only command it may launch is the step 5 hand-off to `reply`, after the maintainer accepts it, and `reply` posts only after its own approval.
 - Publishing requires a separate explicit user request outside this command: accepting the step 5 hand-off is that request, and `reply` is the command outside `issue` that posts. Do not offer or accept --post or unattended implementation flags.

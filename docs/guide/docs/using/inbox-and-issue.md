@@ -1,26 +1,29 @@
 # Inbox and issue assessment
 
 <!-- Sources:
-cc-review:README.md:78-108
-cc-review:README.md:109-126
-cc-review:README.md:261-270
-cc-review:review/core/commands/inbox.md:18-42
-cc-review:review/core/commands/inbox.md:89-113
-cc-review:review/core/commands/inbox.md:119-172
-cc-review:review/core/commands/inbox.md:173-226
-cc-review:review/core/commands/issue.md:8-18
-cc-review:review/core/commands/issue.md:27-39
-cc-review:review/core/commands/issue.md:81-92
-cc-review:review/core/commands/issue.md:101-122
-cc-review:review/core/commands/reply.md:1-146
+cc-review:README.md:78-116
+cc-review:README.md:117-135
+cc-review:README.md:270-280
+cc-review:review/core/commands/inbox.md:27-71
+cc-review:review/core/commands/inbox.md:100-135
+cc-review:review/core/commands/inbox.md:141-195
+cc-review:review/core/commands/inbox.md:196-250
+cc-review:review/core/commands/inbox.md:362-461
+cc-review:review/core/commands/issue.md:8-20
+cc-review:review/core/commands/issue.md:30-42
+cc-review:review/core/commands/issue.md:84-95
+cc-review:review/core/commands/issue.md:104-125
+cc-review:review/core/commands/reply.md:1-60
+cc-review:review/core/commands/reply.md:78-115
+cc-review:review/core/commands/reply.md:185-215
 cc-review:review/core/templates/issue-assessment.md:1-5
-cc-review:review/core/commands/unattended.md:9-21
+cc-review:review/core/commands/unattended.md:1-35
 cc-review:docs/CI.md:135-177
 -->
 
 A repository collects pull requests, issues, and Discussions from many people, and not every one of them is yours to act on. Two commands help you decide where your attention goes before you start reviewing or writing code. `/cc-review:inbox` surveys one repository and groups the open items by who needs to act next. `/cc-review:issue` assesses a single issue, separates its concrete need, its fit with the project, and whether the work is justified, and drafts a reply. A third command, `/cc-review:reply`, answers someone: it drafts a reply to an issue, a Discussion, or a pull request conversation with you and posts exactly one comment after you approve it.
 
-The inbox report and the guided tour are read-only, and interactive assessment never posts a comment. Acting on what you find is a separate, explicit step: you hand chosen items to other commands yourself. `reply` posts only a comment you approved, and explicit unattended assessment is the one form of assessment on this page that publishes on its own.
+The inbox report and the guided tour are read-only, and interactive assessment never posts a comment. Acting on what you find is a separate, explicit step: you hand chosen items to other commands yourself. `reply` posts only a comment you approved. The explicit unattended modes are the exception: an unattended run publishes on its own, under a fixed policy and with a visible disclosure line on every comment it posts.
 
 All three commands need Python 3.9 or newer, `jq`, and an authenticated `gh` for the repository you work with.
 
@@ -92,6 +95,20 @@ When a batch launched a bulk run or an issue assessment, the tour ends with that
 
 When notes are left over, the run's final message closes with a **Follow-ups** checklist: each note on a choice other than reply, each reply note whose reply did not post (abandoned, refused, failed, or in a batch you cancelled) or whose outcome is unknown, and each reply note whose command was only printed for you to run, with the item link. Notes of a batch you cancelled at the confirmation are listed too. It comes right before the advice to clear the conversation, so copy it first. Notes live only in the conversation and are never written to a file.
 
+## Run the automatic modes
+
+Two flags replace the per-item tour with an automatically decided plan. The report is the same in every mode; only what happens after it changes.
+
+`/cc-review:inbox --auto` builds the plan from the report's own assessments: a current review request becomes review, unresolved feedback on your own pull request becomes triage, a next step of answering someone becomes a reply, a stale item becomes skip with the decision as its reason, a needs-triage or not-accepted issue becomes an assessment, and anything uncertain, manual-only, or without an applicable action becomes skip with its reason. One line per attention item, in report order, then exactly one confirmation: run the plan, change a choice, or cancel. Changing a choice re-opens the per-item question only for the items you name, with full note support. On confirmation the hand-offs run like the tour's, all attention items at once: replies first, one at a time and each with its own approval, then the bulk review and triage runs, then the issues. The run ends with the **Follow-ups** checklist covering every skip and unposted reply. When nobody can answer the confirmation, the plan is printed, nothing runs, and the run points you at `--unattended`.
+
+`/cc-review:inbox --unattended` runs the whole sweep with no human: the same plan executes through the unattended variants of the delegated commands, in the same order. Only items whose certainty is explicit get a posted reply, drafted from the thread alone in your voice; inferred and uncertain items stay needs attention, and nothing is guessed. The run ends with an outcomes report listing every attention item exactly once as posted, needs attention, or skipped, with a one-line reason each, so a scheduled run's log tells you in the morning what happened and what still needs you.
+
+Every comment an unattended run posts under your login carries the fixed final line `_Source: cc-review unattended run_`, separated from the body by a blank line. It tells the reader that no human approved the text. The line is never configurable, is present in both posting modes, and nothing reads it back. Reviews need no extra line because they already carry their attribution sentence.
+
+Every unattended entry point checks a per-repository kill-switch at startup, before any collection: `automation.repositories.<owner/name>.unattended: never` in `~/.cc-review/config.yml` stops the run for that repository with a one-line error, nothing read and nothing posted. The entry is user-level (a checkout must never influence what is posted under your name) and only ever disables; the `--unattended` flag is the consent, the kill-switch is the exception. It covers the inbox, a directly invoked `reply --unattended`, and the unattended modes of review, triage, and issue.
+
+Giving both flags behaves as `--unattended`.
+
 ## Assess a single issue
 
 Before you commit time to an issue, you want to know whether it describes a real need, whether that need fits the project, and whether building it is justified. `/cc-review:issue` reads the issue conversation and any matching project guidance, makes those three judgments separately, and renders a reply draft and maintainer reasoning.
@@ -114,7 +131,7 @@ Assessment works on GitHub.com issues only, the target must be an issue (pull re
 
 Interactive assessment never posts comments, edits code, assigns, labels, or closes the issue, and it never launches a review. Posting the drafted reply is a separate step: the hand-off to `reply`, which you accept explicitly.
 
-Explicit `issue N --unattended` is the exception. An unattended run asks no questions and posts the rendered reply and the configured triage labels under the unattended policy. That policy also governs unattended review and triage, including the CI workflows; read [Automate cc-review in GitHub Actions](ci.md) for how it is configured and what it publishes.
+Explicit `issue N --unattended` is the exception. An unattended run asks no questions and posts the rendered reply and the configured triage labels under the unattended policy; the posted reply carries the `_Source: cc-review unattended run_` disclosure line as its final line, and the run checks the repository's kill-switch before anything is read. That policy also governs unattended review and triage, including the CI workflows; read [Automate cc-review in GitHub Actions](ci.md) for how it is configured and what it publishes.
 
 ## Reply to a conversation
 
@@ -138,10 +155,12 @@ Sometimes the next step is simply to answer someone. `/cc-review:reply` reads th
 
 Right before posting, `reply` checks whether anyone else commented, edited a comment, or changed the title, body, or state since it read the thread. Your own activity, bots, the accounts in `pr_posting.ignore_authors`, and label changes don't count. One exception: on a Discussion, a title or state change counts even when you made it, because GitHub doesn't record who made it. On a thread too long to read in full, any update since the read is reported as "the item was updated", because `reply` can't see what changed. If something changed, nothing is posted: you see what is new and choose to revise the draft (which needs a fresh approval), post anyway, or abandon. When posting fails, `reply` tells you why and never retries on its own. When you retry, it first checks whether the failed attempt created the comment after all, so one approval never produces two comments.
 
-`reply` writes nothing besides that one comment: no labels, no state changes, no reactions, no edits, and no marker or signature inside the comment. Inline review comments on a pull request belong to `/cc-review:triage`, and `reply` refuses them. There is no unattended mode; when nobody can approve, nothing is posted.
+`reply` writes nothing besides that one comment: no labels, no state changes, no reactions, no edits, and no marker or signature inside the comment. Inline review comments on a pull request belong to `/cc-review:triage`, and `reply` refuses them. In an interactive run where nobody can approve, nothing is posted.
+
+`reply <target> --unattended` is the one exception: an unattended run drafts from the thread alone in your voice, posts exactly one comment with the `_Source: cc-review unattended run_` disclosure line as its final line, and fails closed with a needs-attention outcome instead of guessing whenever the interactive flow would have asked you something (a locked or archived target, a question already answered elsewhere, an answer the thread does not contain, a Discussion with no selected comment). It refuses `--intent` and `--draft-file`, checks the repository's kill-switch before reading anything, and reports posted, needs attention, or failed. The unattended inbox hands its replies to exactly this mode.
 
 > [!IMPORTANT]
-> The inbox report, the guided tour itself, and interactive assessment are read-only. The tour's fan-out, the `issue` hand-off, and `issue N --unattended` hand work to commands that act under their own confirmation and publication policy. `reply` posts exactly one comment, and only after you approve it; the inbox adds no write authority of its own.
+> The inbox report, the guided tour itself, and interactive assessment are read-only. The tour's fan-out, the `issue` hand-off, and `issue N --unattended` hand work to commands that act under their own confirmation and publication policy. `reply` posts exactly one comment, and only after you approve it, except in the unattended mode, which posts under its fixed policy with the disclosure line. The inbox adds no write authority of its own.
 
 > [!NOTE]
 > This page covers the commands you run. For how the inbox weighs responsibility and how assessment judges need and fit, read [How it works](../how-it-works/index.md). For the full flag list, see the [Reference](../reference/index.md).

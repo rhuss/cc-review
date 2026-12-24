@@ -477,8 +477,8 @@ class TourNotesContract(unittest.TestCase):
         self.assert_phrases("the re-asked question shows the kept note", "Kept note: ask for a reproducer.")
 
     def test_clean_up_heading_names_the_follow_ups(self):
-        self.assertIn("## 7. Clean Up and Follow-ups\n", self.md)
-        self.assertNotIn("## 7. Clean Up\n", self.md)
+        self.assertIn("## 8. Clean Up and Follow-ups\n", self.md)
+        self.assertNotIn("## 8. Clean Up\n", self.md)
 
     def test_note_rules_are_stated_once(self):
         # 6e owns the note and checklist rules; 6c, 6d and step 7 point to it.

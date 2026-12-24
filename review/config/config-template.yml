@@ -49,6 +49,21 @@
 #   mode: marker-free            # marker-free | markers; default when unset: marker-free
 #   repositories:                # optional per target repository overrides (case-insensitive)
 #     owner/name: markers
+#
+# Unattended kill-switch. An entry here forbids every unattended posting path
+# (inbox --unattended, unattended reply, and the unattended modes of review,
+# triage and issue) for that repository; the check runs at startup, before any
+# collection or read. These keys are read ONLY from ~/.cc-review/config.yml
+# (the user config), never from this project file: a checkout must not decide
+# what is posted under your name. `never` is the only value, the entry only
+# ever disables (there is no `always` and no global default: the --unattended
+# flag is the consent, this entry is the exception), and absence of the entry
+# means the flag governs.
+#
+# automation:
+#   repositories:
+#     ai-openshell/openshell:
+#       unattended: never
 
 severity:
   min_confidence: 70

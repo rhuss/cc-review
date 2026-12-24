@@ -1647,9 +1647,11 @@ class LocalRunTests(unittest.TestCase):
         self.state_home = self.base / 'state-home'
         self.saved = {key: os.environ.get(key) for key in
                       ('GITHUB_ACTIONS', 'GITHUB_STEP_SUMMARY', 'XDG_STATE_HOME', 'PATH', 'CI_TEST_STATE',
-                       'CI_TEST_PERMISSION')}
+                       'CI_TEST_PERMISSION', 'HOME')}
         os.environ.update(PATH=str(self.base) + os.pathsep + os.environ['PATH'],
-                          CI_TEST_STATE=str(self.state), XDG_STATE_HOME=str(self.state_home))
+                          CI_TEST_STATE=str(self.state), XDG_STATE_HOME=str(self.state_home),
+                          HOME=str(self.base / 'home'))
+        (self.base / 'home').mkdir()
         os.environ.pop('GITHUB_ACTIONS', None)
         os.environ.pop('GITHUB_STEP_SUMMARY', None)
         os.environ.pop('CI_TEST_PERMISSION', None)
@@ -1666,9 +1668,14 @@ class LocalRunTests(unittest.TestCase):
         return {'number': 7, 'operation': 'assess', 'source': 'dispatch', 'actor': '',
                 'permission': 'none', 'repository': 'acme/widget', **kw}
 
-    def worker(self, mode='marker-free'):
+    def worker(self, mode='marker-free', run_kind='local-unattended'):
         return self.ci.Coordinator(self.ci.GitHub(), 'acme/widget', self.config, 'local',
-                                   'https://github.com/acme/widget/actions/runs/local', mode=mode)
+                                   'https://github.com/acme/widget/actions/runs/local', mode=mode,
+                                   run_kind=run_kind)
+
+    def disclosed(self, text='Thank you. This need fits.'):
+        """The stored form of a posted local unattended assessment: text plus the disclosure line."""
+        return text + '\n\n' + self.ci.posting_mode.DISCLOSURE_LINE + '\n'
 
     def recorded(self):
         return self.ci.local_record.open_record('github.com', 'acme/widget', 'github-actions[bot]')
@@ -1685,9 +1692,9 @@ class LocalRunTests(unittest.TestCase):
         stored = self.stored()
         self.assertEqual(['cc-review:pursue'], stored['labels'])
         self.assertEqual(1, len(stored['comments']))
-        self.assertEqual('Thank you. This need fits.\n', stored['comments'][0]['body'])
+        self.assertEqual(self.disclosed(), stored['comments'][0]['body'])
         record = self.recorded()
-        self.assertIsNotNone(record.posted('issue/7', 'issue-comment', 'Thank you. This need fits.\n'))
+        self.assertIsNotNone(record.posted('issue/7', 'issue-comment', self.disclosed()))
         entry = record.assessment(7)
         self.assertEqual(context['request']['fingerprint'], entry['fingerprint'])
         self.assertEqual('pursue', entry['recommendation'])
@@ -1702,7 +1709,7 @@ class LocalRunTests(unittest.TestCase):
     def test_open_attempt_without_match_skips_without_prompting(self):
         worker = self.worker()
         context = worker.prepare(self.request())
-        self.recorded().begin('issue/7', 'issue-comment', 'Thank you. This need fits.\n',
+        self.recorded().begin('issue/7', 'issue-comment', self.disclosed(),
                               command='unattended-issue', run_id='local', mode='marker-free')
         result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
         self.assertEqual('skipped', result['state'])
@@ -1713,17 +1720,17 @@ class LocalRunTests(unittest.TestCase):
         worker = self.worker()
         context = worker.prepare(self.request())
         from datetime import datetime, timezone
-        attempt = self.recorded().begin('issue/7', 'issue-comment', 'Thank you. This need fits.\n',
+        attempt = self.recorded().begin('issue/7', 'issue-comment', self.disclosed(),
                                         command='unattended-issue', run_id='local', mode='marker-free')
         value = self.stored()
-        value['comments'].append({'id': 42, 'body': 'Thank you. This need fits.\n',
+        value['comments'].append({'id': 42, 'body': self.disclosed(),
                                   'user': {'login': 'github-actions[bot]'},
                                   'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')})
         self.state.write_text(json.dumps(value))
         result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
         self.assertEqual('completed', result['state'])
         self.assertEqual(1, len(self.stored()['comments']))
-        post = self.recorded().posted('issue/7', 'issue-comment', 'Thank you. This need fits.\n')
+        post = self.recorded().posted('issue/7', 'issue-comment', self.disclosed())
         self.assertEqual('text-match', post['settled_by'])
 
     def test_unreadable_record_is_reported_and_the_run_continues(self):
@@ -1747,6 +1754,30 @@ class LocalRunTests(unittest.TestCase):
         self.assertNotIn('### cc-review CI', stored['comments'][0]['body'])
         self.assertNotIn('cc-review:ci-result', stored['comments'][0]['body'])
         self.assertEqual(['cc-review:pursue'], stored['labels'])
+
+    def test_without_the_run_kind_local_assess_refuses(self):
+        # Spec 019 FR-012: the disclosure must never depend on the model remembering
+        # the flag; a local finish without the run kind posts nothing.
+        worker = self.worker(run_kind='')
+        context = worker.prepare(self.request())
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('needs_attention', result['state'])
+        self.assertIn('--run-kind local-unattended', result['reason'])
+        self.assertEqual([], self.stored()['comments'])
+        self.assertEqual([], self.stored()['labels'])
+
+    def test_the_kill_switch_refuses_local_assess(self):
+        # Spec 019 FR-015: the posting script gates itself, so a skipped prompt step
+        # can never post.
+        (self.base / 'home' / '.cc-review').mkdir(parents=True)
+        (self.base / 'home' / '.cc-review' / 'config.yml').write_text(
+            'automation:\n  repositories:\n    acme/widget:\n      unattended: never\n')
+        worker = self.worker()
+        context = worker.prepare(self.request())
+        result = worker.finish(context, assess_proposal(body='Thank you. This need fits.'))
+        self.assertEqual('needs_attention', result['state'])
+        self.assertIn('unattended posting is disabled for acme/widget', result['reason'])
+        self.assertEqual([], self.stored()['comments'])
 
 
 class CIHeaderTests(unittest.TestCase):

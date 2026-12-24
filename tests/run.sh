@@ -5572,6 +5572,74 @@ test_inbox_report() {
   fi
 }
 
+test_inbox_auto() {
+  local output
+  if output="$(python3 -B "$ROOT/tests/test_inbox_auto.py" 2>&1)"; then
+    _pass
+  else
+    _fail "inbox auto-modes suite" "$output"
+  fi
+}
+
+test_reply_unattended() {
+  local output
+  if output="$(python3 -B "$ROOT/tests/test_reply_unattended.py" 2>&1)"; then
+    _pass
+  else
+    _fail "unattended reply suite" "$output"
+  fi
+}
+
+test_inbox_mode_contract() {
+  # Spec 019: the inbox first-line mode contract for all three invocations, and the
+  # kill-switch startup checks of every unattended entry point (T005, T015).
+  local body
+  body="$(cat "$ROOT/review/core/commands/inbox.md")"
+  assert_contains "inbox.md resolves the mode from the summary flags" "$body" \
+    'boolean `auto` and `unattended` fields of its summary line'
+  assert_contains "inbox.md states the auto mode first line" "$body" \
+    'Mode: auto (--auto for this run)'
+  assert_contains "inbox.md states the unattended mode first line" "$body" \
+    'Mode: unattended (--unattended for this run)'
+  assert_contains "inbox.md keeps the no-flag tour without a mode line" "$body" \
+    'The no-flag tour prints no mode line'
+  assert_contains "inbox.md keeps steps 1 to 4 identical in all modes" "$body" \
+    'identical in all three modes'
+  assert_contains "inbox.md resolves both flags to unattended" "$body" \
+    'both flags behaves as `--unattended`'
+  assert_contains "inbox.md gates unattended runs before collection" "$body" \
+    'unattended-gate --repo'
+  assert_contains "inbox.md stops on any non-zero gate exit" "$body" \
+    'Any other exit stops the run before any collection or read'
+  assert_contains "inbox.md documents the mapping rules" "$body" \
+    '### 7a. Mapping rules'
+  assert_contains "inbox.md maps both triage roles" "$body" \
+    'The shared assessment says the PR is triage-eligible'
+  assert_contains "inbox.md documents the confirmation options" "$body" \
+    '**Run these**, **Change a choice** and **Cancel**'
+  assert_contains "inbox.md documents the outcomes vocabulary" "$body" \
+    '`posted`, `needs attention`, `skipped`'
+  assert_contains "inbox.md documents the empty-group rule" "$body" \
+    'An empty attention group builds no plan'
+  assert_contains "inbox.md documents the disclosure hand-off to reply" "$body" \
+    'reply <item url> --unattended'
+  body="$(cat "$ROOT/review/core/commands/unattended.md")"
+  assert_contains "unattended.md runs the kill-switch at startup" "$body" \
+    'unattended-gate --repo'
+  assert_contains "unattended.md gates before any collection" "$body" \
+    'before any collection or thread read'
+  assert_contains "unattended.md passes the run kind on finish" "$body" \
+    '--run-kind local-unattended'
+  body="$(cat "$ROOT/review/core/commands/bulk.md")"
+  assert_contains "bulk.md gates unattended runs" "$body" 'unattended-gate --repo'
+  body="$(cat "$ROOT/review/core/commands/issue.md")"
+  assert_contains "issue.md names the startup kill-switch" "$body" 'kill-switch check'
+  body="$(cat "$ROOT/review/core/commands/review.md")"
+  assert_contains "review.md names the startup kill-switch" "$body" 'kill-switch check'
+  body="$(cat "$ROOT/review/core/commands/triage.md")"
+  assert_contains "triage.md names the startup kill-switch" "$body" 'kill-switch check'
+}
+
 test_reply() {
   local output
   if output="$(python3 -B "$ROOT/tests/test_reply.py" 2>&1)"; then
@@ -6075,6 +6143,9 @@ main() {
   run_test test_bulk_state_abandon_removes_worktrees
   run_test test_inbox
   run_test test_inbox_report
+  run_test test_inbox_auto
+  run_test test_reply_unattended
+  run_test test_inbox_mode_contract
   run_test test_posting_mode
   run_test test_local_record
   run_test test_reply

@@ -10,12 +10,18 @@ Settings are read only from ~/.cc-review/config.yml:
 Usage:
   posting_mode.py resolve --repo owner/name --command <name> [--markers|--no-markers] [--config PATH]
   posting_mode.py recorded --mode marker-free|markers --repo owner/name --command <name>
+  posting_mode.py unattended-gate --repo owner/name
 
 <name> is one of review, triage, bulk, issue, issue-bulk, unattended-issue, reply.
 Standard output is one JSON line with mode, source, repository, command,
 still_posts, warnings and header. Precedence: flag, then repository, then global,
 then the default; CI (GITHUB_ACTIONS=true) is always markers.
-Exit codes: 0 resolved, 1 unreadable user config, 2 usage error or unknown value.
+unattended-gate reads only ~/.cc-review/config.yml, key
+automation.repositories.<owner/name>.unattended, where `never` is the only
+accepted value: exit 0 when unattended posting is allowed (no output), exit 3
+when the repository's kill-switch is set, exit 2 on a usage or config error.
+Exit codes: 0 resolved, 1 unreadable user config, 2 usage error or unknown value,
+3 unattended posting disabled by the kill-switch.
 """
 import argparse
 import json
@@ -29,6 +35,50 @@ MODES = ('marker-free', 'markers')
 COMMANDS = ('review', 'triage', 'bulk', 'issue', 'issue-bulk', 'unattended-issue', 'reply')
 USER_CONFIG = '~/.cc-review/config.yml'
 REPO_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]+')
+
+# Disclosure appended to comments a local run posts without a human approving the
+# text (unattended runs only). Fixed wording, never configurable (spec 019 FR-012);
+# the single definition both posting paths (reply.py, ci.py) append.
+DISCLOSURE_LINE = '_Source: cc-review unattended run_'
+
+_FENCE_OPEN = re.compile(r'^( {0,3})(`{3,}|~{3,})')
+
+
+def disclosure_safe(body):
+    """True when appending DISCLOSURE_LINE to body renders it as a visible line.
+
+    False when the body ends inside an unclosed code fence, or carries an
+    unbalanced HTML comment outside code fences: either would swallow the
+    appended line (GitHub drops comment interiors) and hide the disclosure an
+    unattended post depends on. Unattended posting fails closed on False.
+    """
+    if not isinstance(body, str):
+        return False
+    fence_char, fence_len, masked = None, 0, []
+    closer_pattern = None
+    for line in body.split('\n'):
+        if fence_char is None:
+            match = _FENCE_OPEN.match(line)
+            if match:
+                fence_char, fence_len = match.group(2)[0], len(match.group(2))
+                closer_pattern = re.compile(r'^ {0,3}' + re.escape(fence_char) + '{%d,}[ \t]*$' % fence_len)
+                masked.append('')
+                continue
+        elif closer_pattern.match(line):
+            # A closing fence: only the same character, at least the opener's
+            # length, at most trailing whitespace. Anything else stays inside.
+            fence_char = None
+            masked.append('')
+            continue
+        masked.append('' if fence_char is not None else line)
+    if fence_char is not None:
+        return False  # an unclosed fence would keep the appended line inside code
+    text = '\n'.join(masked)
+    # Inline code spans are code too: a literal <!-- inside backticks is text, not a
+    # comment. Indented code blocks remain counted (fail-closed: a spurious refusal
+    # is safe, a hidden disclosure is not).
+    text = re.sub(r'`[^`\n]*`', lambda match: ' ' * len(match.group(0)), text)
+    return text.count('<!--') <= text.count('-->')
 
 # Markers a command that is not converted yet still posts in marker-free mode
 # (FR-025). Phase 2 removes the review entries, phase 3 empties the table.
@@ -232,6 +282,57 @@ def recorded(mode, repository, command):
     return _result(mode, 'recorded', repository, command, still_posts, [])
 
 
+def unattended_gate(repository):
+    """Stop unattended posting when the repository's kill-switch is set.
+
+    Reads only ~/.cc-review/config.yml, key automation.repositories.<owner/name>.unattended;
+    `never` is the only accepted value, and the entry can only ever disable unattended
+    posting. Allowed: returns without output. Kill-switch: raises with exit code 3 and
+    the one-line error naming the repository and the config key. Any invalid repository
+    key or value anywhere under automation.repositories is a config error, exit code 2;
+    an unreadable user config is also a config error (exit code 2) here, not the
+    unreadable-config exit 1 the resolve subcommand uses, so the gate never returns
+    a code its callers leave unspecified. Fail closed: every failure stops the run.
+    """
+    _check_repo(repository)
+    path = Path.home() / '.cc-review' / 'config.yml'
+    if not path.is_file():
+        return
+    try:
+        config = _read_user_config(path)
+    except PostingModeError as error:
+        if error.exit_code == 1:
+            raise PostingModeError(str(error), 2) from error
+        raise
+    automation = config.get('automation') if isinstance(config, dict) else None
+    if automation in (None, {}):
+        return
+    if not isinstance(automation, dict):
+        raise PostingModeError('automation must be a mapping (in ' + USER_CONFIG + ').', 2)
+    repositories = automation.get('repositories')
+    if repositories in (None, {}):
+        return
+    if not isinstance(repositories, dict):
+        raise PostingModeError('automation.repositories must be a mapping (in ' + USER_CONFIG + ').', 2)
+    for key, entry in repositories.items():
+        if (not isinstance(key, str) or not REPO_PATTERN.fullmatch(key)
+                or key.split('/')[1] in ('.', '..')):
+            raise PostingModeError("automation.repositories key '" + _shown(key) + "' is not owner/name (in "
+                                   + USER_CONFIG + ').', 2)
+        if not isinstance(entry, dict):
+            raise PostingModeError("automation.repositories['" + key + "'] must be a mapping (in "
+                                   + USER_CONFIG + ').', 2)
+        if entry.get('unattended') != 'never':
+            raise PostingModeError("unattended must be never (found '" + _shown(entry.get('unattended'))
+                                   + "' in automation.repositories['" + key + "'].unattended of "
+                                   + USER_CONFIG + ').', 2)
+    for key in repositories:
+        if key.lower() == repository.lower():
+            raise PostingModeError('unattended posting is disabled for ' + repository
+                                   + ' (automation.repositories.' + repository + '.unattended in '
+                                   + USER_CONFIG + ').', 3)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='subcommand', required=True)
@@ -245,6 +346,8 @@ def main(argv=None):
     p.add_argument('--mode', required=True)
     p.add_argument('--repo', required=True)
     p.add_argument('--command', required=True)
+    p = sub.add_parser('unattended-gate', help='check the unattended kill-switch for a repository')
+    p.add_argument('--repo', required=True)
     args = parser.parse_args(argv)
     try:
         if args.subcommand == 'resolve':
@@ -252,6 +355,9 @@ def main(argv=None):
                 raise PostingModeError('use either --markers or --no-markers, not both.', 2)
             flag = 'markers' if args.markers else ('marker-free' if args.no_markers else None)
             result = resolve(args.repo, args.command, flag=flag, config=args.config or None)
+        elif args.subcommand == 'unattended-gate':
+            unattended_gate(args.repo)
+            return 0
         else:
             result = recorded(args.mode, args.repo, args.command)
     except PostingModeError as error:

@@ -6,6 +6,28 @@ questions or permission, show an approval menu, or wait for a human. Missing
 context, unavailable tools or a consequential unresolved judgment becomes
 `needs_attention` with a reason and a concrete maintainer action.
 
+## Startup: Kill-Switch
+
+Every single-item execution below (`review --pr N --unattended`,
+`triage --pr N --unattended`, `issue N --unattended`) checks the per-repository
+kill-switch before any collection or thread read. This section does not apply
+to the CI proposal-only mode, which never runs commands. Resolve the explicit
+repository (URL, --repo or current gh context: `gh repo view --json
+nameWithOwner -q .nameWithOwner`, read-only; when that lookup fails, let the
+command's own collection error stop the run), then run the gate as one simple
+command:
+
+~~~bash
+# Substitute the absolute core path and the target owner/name.
+python3 -B '<core>/scripts/posting_mode.py' unattended-gate --repo 'owner/name'
+~~~
+
+Exit 0 prints nothing: continue with the command's own steps. Any other exit
+stops the run before anything is read, posted or changed: show its one
+`Error:` line and stop. The kill-switch is read only from the user config
+(~/.cc-review/config.yml, key `automation.repositories.<owner/name>.unattended`)
+and only ever disables.
+
 ## Fixed policy
 
 - Review: prepare and check the existing review draft; publish COMMENT only.
@@ -39,7 +61,8 @@ not silently resume another run. An explicit PR target is required.
 
 For `issue N --unattended`, use `.cc-review/ci.yml` when present or copy the
 bundled `config/ci.yml` to a fresh private temporary directory. Resolve the explicit
-repository (URL, --repo or current gh context), then resolve the posting mode
+repository (URL, --repo or current gh context), run the [kill-switch gate](#startup-kill-switch)
+on it, then resolve the posting mode
 before anything else: run `python3 -B '<core>/scripts/posting_mode.py' resolve --repo 'owner/name' --command unattended-issue` with the user's `--markers` or
 `--no-markers`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of
 `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop. Keep the resolved `mode` for the
@@ -62,8 +85,12 @@ a classification key from CI config).
 When the invoking checkout is verified to match the target repository, pass its
 path as --project-dir during prepare so project guidance informs fit. Otherwise
 record missing project context in the proposal.
-Run `ci.py finish --result <proposal> --work-dir <same>` even on analysis failure
-(use no --result then). Print the recorded outcome and remove the private files.
+Run `ci.py finish --result <proposal> --work-dir <same> --run-kind local-unattended`
+even on analysis failure (use no --result then; always keep `--run-kind
+local-unattended`, which marks the run as a local unattended run so `finish`
+appends the disclosure line `_Source: cc-review unattended run_` to the posted
+reply; a CI dispatch never carries the flag and CI output is unchanged). Print
+the recorded outcome and remove the private files.
 Never pass --unattended through to the read-only assess_issue.py collector.
 
 ## CI proposal-only mode

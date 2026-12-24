@@ -682,9 +682,27 @@ class Collect(ReplyTestCase):
         self.assertEqual(content, (run_dir / "draft.md").read_bytes())
         self.assertEqual(0o600, stat.S_IMODE((run_dir / "draft.md").stat().st_mode))
 
-    def test_unattended_is_not_an_option(self):
-        result = self.run_cli("collect", "issue#210", "--repo", "acme/widget", "--unattended")
+    def test_unattended_collects(self):
+        # The unattended reply mode accepts --unattended; the kill-switch gate reads
+        # only the user config, so HOME is a clean temporary directory here.
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.base)
+        try:
+            summary, snapshot, run_dir = self.collect("issue#210", "--repo", "acme/widget", "--unattended")
+        finally:
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
+        self.assertTrue(snapshot["unattended"])
+
+    def test_unattended_with_draft_file_is_an_input_error(self):
+        draft = self.base / "draft.md"
+        draft.write_text("handed over\n")
+        result = self.run_cli("collect", "issue#210", "--repo", "acme/widget",
+                              "--unattended", "--draft-file", str(draft))
         self.assertEqual(2, result.returncode)
+        self.assertIn("exclude each other", result.stderr)
         self.assertEqual([], self.calls())
 
     def test_intent_is_not_a_script_option(self):
@@ -1515,9 +1533,10 @@ class ReplyCommandContract(unittest.TestCase):
                             "Abandon")
 
     def test_boundaries(self):
-        self.assert_phrases("it has no unattended mode", "untrusted", "non-interactive",
+        self.assert_phrases("Never post without approval, except the unattended mode", "untrusted",
                             "never post", "no checkout")
-        self.assertIn("reply always needs your approval; it has no unattended mode.", self.text)
+        self.assertIn("The [unattended reply mode](#unattended-reply-mode) is the one exception", self.text)
+        self.assertIn("_Source: cc-review unattended run_", self.text)
 
     def test_ignored_authors_and_quoted_reads(self):
         self.assert_phrases("resolve_config_list pr_posting.ignore_authors", "--ignore-author",
@@ -1529,7 +1548,7 @@ class ReplyCommandContract(unittest.TestCase):
 
     def test_rules_are_bound_to_their_sentences(self):
         # A phrase elsewhere must not satisfy a rule (FR-012, FR-014, FR-016).
-        self.assertRegex(self.text, r"Never post in a non-interactive run\.[^\n]*you never post\.")
+        self.assertRegex(self.text, r"Never post without approval, except the unattended mode\.[^\n]*you never post\.")
         self.assertIn("offer **Retry** or **Abandon**. Never retry on your own.", self.text)
         self.assertIn("Offer the recent comments that address the user", self.text)
         self.assertNotRegex(self.text, r"non-interactive run[^.\n]*\bpost the\b")

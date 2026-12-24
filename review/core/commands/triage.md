@@ -11,6 +11,8 @@ argument-hint: "[--pr <number>] [--spec <path>] [--config <path>] [--profile <na
 Before any interactive steps or bulk-only flag validation, if `--unattended`
 is present without `--bulk`/`--resume`, read and execute
 `commands/unattended.md` from the resolved core directory and return.
+Its startup kill-switch check runs before any collection or read: on refusal
+the run stops with the resolver's one `Error:` line.
 Its fixed policy overrides preview, confirmation and no-publishing boundaries
 for this explicit unattended invocation. An explicit item target is required.
 
