@@ -39,6 +39,11 @@ LINKED_ISSUES_PER_PR = 10
 REPOSITORY_LABELS_PER_PAGE = 100
 REPOSITORY_LABEL_PAGES = 5
 LABEL_FIELDS = ("labels", "labelEvents", "linkedIssues")
+DECISIVE_WINDOW_RULE = (
+    "Texts by people that decide who acts next are kept whole: every comment, reply and review text the user wrote,"
+    " the conversation from the user's latest comment on (all of it, with the description, when the user never"
+    " commented), and unresolved review threads the user wrote in. Bot text and everything else keep the"
+    " character limits, a description the user wrote and then commented on included.")
 PERMISSIONS = ("ADMIN", "MAINTAIN", "WRITE", "TRIAGE", "MODERATE", "READ")
 # GitHub still answers with deprecated aliases on some hosts.
 PERMISSION_ALIASES = {"TRIAGE_PLUS": "MODERATE"}
@@ -322,9 +327,11 @@ def discover(kind, repository, login, since, limit, github):
             continue
         succeeded += 1
         incomplete = page["hasNextPage"] or total > len(nodes)
-        source["queries"].append({"reason": reason, "total": total, "incomplete": incomplete})
+        query = {"reason": reason, "total": total, "incomplete": incomplete, "absence_proven_after": None}
+        source["queries"].append(query)
         if incomplete:
             source["warnings"].append(reason + ": discovery limited to 100 matches; additional matches may be omitted.")
+        readable = len(source["warnings"])
         for node in nodes:
             if not isinstance(node, dict) or node.get("__typename") != TYPENAMES[kind]:
                 source["warnings"].append(reason + ": a missing or unexpected item type was omitted.")
@@ -346,10 +353,17 @@ def discover(kind, repository, login, since, limit, github):
                          "state": node.get("state") or ("CLOSED" if node.get("closed") else "OPEN"),
                          "is_draft": bool(node.get("isDraft")), "updated_at": node.get("updatedAt") or "",
                          "reasons": [], "detail": None, "context_complete": False,
+                         "decisive_complete": False,
+                         "decisive_missing": ["Conversation details have not been collected."],
                          "warnings": ["Conversation details have not been collected."]}
                 candidates[node["id"]] = entry
             if reason not in entry["reasons"]:
                 entry["reasons"].append(reason)
+        if len(source["warnings"]) == readable:
+            # Matches arrive most recently updated first: an item updated after the oldest returned
+            # match (any item, when nothing was cut) would be here if the search matched it.
+            query["absence_proven_after"] = "" if not incomplete else min(
+                (node["updatedAt"] for node in nodes), default=None)
     if not succeeded:
         return source, []
     entries = sorted(candidates.values(), key=lambda e: (e["updated_at"], e["number"]), reverse=True)
@@ -376,7 +390,7 @@ def detail_query(kind):
                   + " reviewRequests(first: 100) { " + page
                   + " nodes { requestedReviewer { __typename ... on User { login } ... on Team { name slug } } } }"
                   + " reviews(last: 20) { " + page + " nodes { body url submittedAt " + actor
-                  + " state commit { oid committedDate } } }"
+                  + " state commit { oid committedDate } inlineComments: comments { totalCount } } }"
                   + " reviewThreads(last: 20) { " + page
                   + " nodes { id isResolved isOutdated path line"
                   + " rootComment: comments(first: 1) { nodes { " + comment
@@ -416,8 +430,167 @@ def connection_total(value):
     return filtered if isinstance(filtered, int) and not isinstance(filtered, bool) else value.get("totalCount")
 
 
-def normalize_detail(value):
+def is_bot(actor):
+    """The same test as reply.py: GitHub calls the account a Bot, or its login ends in [bot]."""
+    login = actor.get("login") if isinstance(actor, dict) else None
+    return isinstance(actor, dict) and (actor.get("__typename") == "Bot"
+                                        or isinstance(login, str) and login.lower().endswith("[bot]"))
+
+
+def written_by(entry, login):
+    author = entry.get("author")
+    name = author.get("login") if isinstance(author, dict) else None
+    return isinstance(name, str) and name.lower() == login.lower()
+
+
+def read_nodes(connection, needs_body=True):
+    """(usable nodes, nodes were lost, more nodes exist), or None when the connection is unreadable."""
+    nodes = connection.get("nodes") if isinstance(connection, dict) else None
+    if not isinstance(nodes, list):
+        return None
+    usable = [entry for entry in nodes if isinstance(entry, dict)
+              and (not needs_body or isinstance(entry.get("body"), str))]
+    page, total = connection.get("pageInfo"), connection.get("totalCount")
+    more = (not isinstance(page, dict) or bool(page.get("hasPreviousPage") or page.get("hasNextPage"))
+            or not isinstance(total, int) or total > len(nodes))
+    return usable, len(usable) < len(nodes), more
+
+
+def decisive_window(node, kind, viewer, reasons, searched):
+    """Select the texts that decide who acts next (spec 022).
+
+    node is the raw conversation answer, reasons are the item's discovery reasons, and searched
+    the reasons whose search would have returned this item. Returns the nodes whose body stays
+    whole and plain sentences naming what the window needs but the collector did not read. Decided
+    from authors, times and the resolved state only, never from text or cc-review markers.
+    """
+    missing, conversation, gaps = [], [], []
+
+    def may_have(*names):
+        return any(name in reasons or name not in searched for name in names)
+
+    def converse(connection, what, time_field="createdAt"):
+        """Add a connection to the conversation; return its nodes and whether more exist (None: unreadable)."""
+        found = read_nodes(connection)
+        if found is None:
+            missing.append("The " + what + " could not be read.")
+            return [], None
+        entries, lost, more = found
+        if lost:
+            missing.append("Some " + what + " could not be read.")
+        timed = [(entry.get(time_field) or "", entry) for entry in entries]
+        conversation.extend(timed)
+        if more:
+            # Collected with last: N, so only nodes older than the oldest collected one are unread.
+            # A pending review has no time and says nothing about that age.
+            gaps.append((what, min((at for at, _ in timed if at), default=None)))
+        return entries, more
+
+    comments, more = converse(node.get("comments"), "comments")
+    unread_comments = bool(more)
+    if kind == "discussion":
+        for entry in comments:
+            _, more = converse(entry.get("replies"), "replies to " + link_of([entry]))
+            unread_comments = unread_comments or bool(more)
+        answer = node.get("answer")
+        if isinstance(answer, dict) and isinstance(answer.get("body"), str):
+            conversation.append((answer.get("createdAt") or "", answer))
+        elif answer is not None or node.get("isAnswered") is True:
+            missing.append("The accepted answer could not be read.")
+    own_comments = [at for at, entry in conversation if written_by(entry, viewer)]
+    collected = len(conversation)
+    reviews, unread_reviews = [], False
+    if kind == "pr":
+        reviews, unread_reviews = converse(node.get("reviews"), "review summaries", "submittedAt")
+
+    whole = [entry for _, entry in conversation if written_by(entry, viewer)]
+    if own_comments:
+        anchor = max(own_comments)
+        # An entry without a time cannot be ruled out, so it belongs to the window.
+        whole.extend(entry for at, entry in conversation if not at or at >= anchor)
+        missing.extend("Some " + what + " after your latest comment may not have been collected."
+                       for what, oldest in gaps if oldest is None or oldest > anchor)
+    else:
+        whole.extend(entry for _, entry in conversation)
+        if not unread_comments or not may_have("commented"):
+            whole.append(node)  # Never commented: the description is part of the window.
+            if not isinstance(node.get("body"), str):
+                missing.append("The description could not be read.")
+        elif "commented" in reasons:
+            missing.append("GitHub lists you as a commenter, but none of the collected comments ("
+                           + str(collected) + ") is yours: your latest comment may be missing.")
+        else:
+            missing.append("Earlier comments were not collected, and whether you wrote one of them"
+                           " could not be checked.")
+    if kind == "pr":
+        if unread_reviews and may_have("reviewed") and not any(written_by(entry, viewer) for entry in reviews):
+            missing.append("Earlier review summaries were not collected, and one of them may be yours.")
+        whole.extend(decisive_thread_texts(node.get("reviewThreads"), viewer, reviews, unread_reviews,
+                                           may_have("reviewed", "commented"), missing))
+    return [entry for entry in whole if not is_bot(entry.get("author"))], list(dict.fromkeys(missing))
+
+
+def link_of(entries):
+    return next((clean_text(entry["url"]) for entry in entries if isinstance(entry.get("url"), str)),
+                "an entry without a link")
+
+
+def decisive_thread_texts(connection, viewer, reviews, unread_reviews, may_have_reviewed, missing):
+    """The decisive nodes of a pull request's review threads; adds what is unread to missing.
+
+    unread_reviews is None when the reviews could not be read at all.
+    """
+    found = read_nodes(connection, needs_body=False)
+    if found is None:
+        missing.append("The review threads could not be read.")
+        return []
+    threads, lost, more_threads = found
+    if lost:
+        missing.append("Some review threads could not be read.")
+    parts, own = [], set()
+    for thread in threads:
+        root, comments = (thread.get(name) if isinstance(thread.get(name), dict) else {}
+                          for name in ("rootComment", "comments"))
+        roots, nodes = ([entry for entry in part.get("nodes") or [] if isinstance(entry, dict)]
+                        for part in (root, comments))
+        total = comments.get("totalCount")
+        seen = len(nodes) + bool(roots and roots[0].get("id") not in [entry.get("id") for entry in nodes])
+        unread = (not isinstance(total, int) or total > seen
+                  or any(not isinstance(entry.get("body"), str) for entry in roots + nodes))
+        own.update(entry.get("id") for entry in roots + nodes if written_by(entry, viewer))
+        parts.append((thread, roots + nodes, unread))
+    # Every inline comment belongs to a review by its author. With all reviews read, their counts
+    # say how many inline comments the user wrote; otherwise any unread one may be the user's.
+    if unread_reviews is False:
+        counts = [entry["inlineComments"].get("totalCount") if isinstance(entry.get("inlineComments"), dict) else None
+                  for entry in reviews if written_by(entry, viewer)]
+        own_unread = any(not isinstance(count, int) for count in counts) or sum(counts) > len(own)
+    else:
+        own_unread = bool(own) or may_have_reviewed or any(written_by(entry, viewer) for entry in reviews)
+    if more_threads and own_unread:
+        missing.append("Some review threads were not collected, and you may have written in one of them.")
+    whole, summaries = [], {entry["body"] for entry in reviews if written_by(entry, viewer)}
+    for thread, entries, unread in parts:
+        joined = any(written_by(entry, viewer) for entry in entries)
+        resolved = thread.get("isResolved") is True
+        whole.extend(entry for entry in entries if written_by(entry, viewer) or joined and not resolved)
+        if unread and not resolved and (joined or own_unread):
+            missing.append("Some comments of the review thread " + link_of(entries) + " were not collected"
+                           + ("." if joined else ", and you may have written one of them."))
+        for entry in entries:
+            # The same summary is repeated in every comment of its review: keep one copy whole.
+            summary = entry.get("pullRequestReview")
+            if (isinstance(summary, dict) and written_by(summary, viewer) and isinstance(summary.get("body"), str)
+                    and summary["body"] not in summaries):
+                summaries.add(summary["body"])
+                whole.append(summary)
+    return whole
+
+
+def normalize_detail(value, whole=()):
+    """Sanitize and shorten a raw answer; the body of each node in whole is kept and flagged decisive."""
     warnings = []
+    decisive, kept = {id(entry) for entry in whole}, set()
 
     def visit(current, path):
         connection_name = path.rsplit(".", 1)[-1]
@@ -439,14 +612,18 @@ def normalize_detail(value):
                 if (page.get("hasNextPage") or page.get("hasPreviousPage")
                         or (isinstance(total, int) and total > len(current["nodes"]))):
                     warnings.append(path + ": activity is truncated; earlier or later entries were not inspected.")
-            return {key: visit(val, path + "." + key) for key, val in current.items()}
+            keep = id(current) in decisive and isinstance(current.get("body"), str)
+            if keep:
+                kept.add(path + ".body")
+            result = {key: visit(val, path + "." + key) for key, val in current.items()}
+            return dict(result, decisive=True) if keep else result
         if isinstance(current, list):
             if path.endswith(".nodes") and any(val is None for val in current):
                 warnings.append(path + ": some activity is unavailable.")
             return [visit(val, path + "[" + str(i) + "]") for i, val in enumerate(current)]
         if isinstance(current, str):
             text = clean_text(current)
-            if path.rsplit(".", 1)[-1] in ("body", "messageHeadline", "title", "path"):
+            if path not in kept and path.rsplit(".", 1)[-1] in ("body", "messageHeadline", "title", "path"):
                 cap = 2000 if path == "detail.body" else 1000
                 if len(text) > cap:
                     warnings.append(path + ": text truncated to " + str(cap) + " characters.")
@@ -566,7 +743,7 @@ def attach_assessment(entry, raw, context):
     entry["assessment"] = assess_pr(evidence, context["handled"])
 
 
-def hydrate(entry, github, repository, deadline=None, action_context=None):
+def hydrate(entry, github, repository, viewer, deadline=None, action_context=None, searched=()):
     try:
         response = github.graphql(detail_query(entry["type"]), {"id": entry["id"]}, deadline=deadline)
         data = response.get("data") or {}
@@ -581,7 +758,9 @@ def hydrate(entry, github, repository, deadline=None, action_context=None):
             # Fingerprints must use original bodies and exact identities,
             # before display sanitization or the 1000-character body cap.
             attach_assessment(entry, node, action_context)
-        detail, warnings = normalize_detail(node)
+        whole, missing = decisive_window(node, entry["type"], viewer, entry["reasons"], searched)
+        detail, warnings = normalize_detail(node, whole)
+        warnings.extend("decisive text: " + sentence for sentence in missing)
         required = {"body": str, "comments": dict}
         if entry["type"] == "pr":
             required.update(headRefOid=str, reviews=dict, reviewThreads=dict, commits=dict, reviewRequests=dict)
@@ -610,11 +789,16 @@ def hydrate(entry, github, repository, deadline=None, action_context=None):
             facts = {}  # attach_label_facts reports each label connection as unavailable.
         # Label gaps do not make the conversation context incomplete: they are reported per
         # path and through the *_complete flags, which inbox.md uses to qualify label rules.
-        entry.update(detail=detail, context_complete=not warnings)
+        entry.update(detail=detail, context_complete=not warnings,
+                     decisive_complete=not missing, decisive_missing=missing)
         attach_label_facts(entry, facts, repository, label_warnings)
         entry["warnings"] = warnings + label_warnings
     except InboxError as exc:
-        entry.update(detail=None, context_complete=False, warnings=["Could not read conversation: " + str(exc)])
+        # The raw error stays in the warnings; decisive_missing is quoted in one-line plan entries.
+        late = "deadline" in str(exc)
+        entry.update(detail=None, context_complete=False, warnings=["Could not read conversation: " + str(exc)],
+                     decisive_complete=False, decisive_missing=["The conversation " + (
+                         "was not read before the time limit." if late else "could not be read.")])
         if entry["type"] == "pr" and action_context:
             attach_assessment(entry, None, action_context)
     if entry.get("assessment"):
@@ -746,7 +930,8 @@ def collect(args, github, now=None):
                   "detail_collection_timeout_seconds": DETAIL_COLLECTION_TIMEOUT_SECONDS,
                   "known_limits": [KNOWN_LIMITS[kind] for kind in args.types if kind in KNOWN_LIMITS],
                   "detail_bounds": {"activity": 20, "replies": 10, "body_characters": 2000,
-                                    "activity_body_characters": 1000, "people": 100,
+                                    "activity_body_characters": 1000,
+                                    "decisive_window": DECISIVE_WINDOW_RULE, "people": 100,
                                     "labels": LABELS_PER_ITEM, "label_events": LABEL_EVENTS_PER_ITEM,
                                     "linked_issues": LINKED_ISSUES_PER_PR,
                                     "repository_labels": REPOSITORY_LABELS_PER_PAGE * REPOSITORY_LABEL_PAGES}},
@@ -763,9 +948,13 @@ def collect(args, github, now=None):
             since = discussion_since if kind == "discussion" else args.since
             source, entries = discover(kind, repository, login, since, args.limit, github)
         for entry in entries:
+            searched = {query["reason"] for query in source["queries"]
+                        if query["absence_proven_after"] is not None
+                        and entry["updated_at"] > query["absence_proven_after"]}
             if detail_deadline is None:
                 detail_deadline = time.monotonic() + DETAIL_COLLECTION_TIMEOUT_SECONDS
-            hydrate(entry, github, deadline=detail_deadline, action_context=action_context, repository=repository)
+            hydrate(entry, github, repository, login, deadline=detail_deadline,
+                    action_context=action_context, searched=searched)
             snapshot["warnings"].extend(kind + " #" + str(entry["number"]) + ": " + warning
                                         for warning in entry["warnings"])
         snapshot["sources"].append(source)

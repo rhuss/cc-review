@@ -56,6 +56,8 @@ The report has a fixed shape:
 
 The inbox keeps relevance apart from responsibility. It does not decide that you owe a reply because you authored an item, took part in it once, or someone posted after you. For each item it works out why the item appears, the current state, any outstanding request and who that request falls to, and the step you would take next. When the evidence does not settle who acts next, the item is marked uncertain and asks you to check the context, which is not a claim that you owe an answer.
 
+Long texts are shortened, except the ones that decide who acts next. Your own comments and reviews stay complete, and so does what people wrote after your latest comment and in the unresolved review threads you took part in. If you never commented on an item, its description and all collected comments by people stay complete. Bot comments are always shortened. When a part of these texts could not be collected, for example because your latest comment is older than the 20 collected ones, the item is marked **Uncertain**, the report names what is missing and links the item, and My take recommends nothing. An `--auto` plan skips such an item, and an `--unattended` run posts nothing for it and lists it as needing attention.
+
 Producing the report writes nothing: no comment is posted, no thread is resolved, no branch is pushed, no review or triage agent is launched, and the working tree does not change. Acting on an item is always a separate, explicit step.
 
 ## Narrow the inbox

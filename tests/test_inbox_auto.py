@@ -298,6 +298,20 @@ class MappingFixture(unittest.TestCase):
         self.assertFalse(item["context_complete"])
         self.assertIsNone(item["detail"])
 
+    def test_incomplete_decisive_text_row(self):
+        # Spec 022: a direct question that would be an Explicit reply, if the user's own
+        # latest comment were not missing; and an eligible review with unread threads.
+        item = self.by_number[215]
+        self.assertIn("@me", item["detail"]["comments"]["nodes"][0]["body"])
+        self.assertTrue(self.by_number[204]["assessment"]["review"]["eligible"])
+        for number in (204, 214, 215):
+            self.assertIs(False, self.by_number[number]["decisive_complete"])
+            self.assertTrue(self.by_number[number]["decisive_missing"])
+
+    def test_every_item_states_decisive_completeness(self):
+        for item in self.snap["items"]:
+            self.assertEqual(not item["decisive_missing"], item["decisive_complete"], item["number"])
+
     def test_discussion_comment_target_row(self):
         item = self.by_number[230]
         comments = item["detail"]["comments"]["nodes"]
@@ -381,6 +395,21 @@ class CommandContract(unittest.TestCase):
 
     def test_triage_gate_reason_is_fixed(self):
         self.assertIn('"triage replies carry no visible disclosure yet"', self.body)
+
+    def test_incomplete_decisive_text_is_the_first_mapping_row(self):
+        # Spec 022 FR-013: no reply in either mode, and the reason names what is missing.
+        section = self.body.split("### 7a. Mapping rules", 1)[1].split("### 7b.", 1)[0]
+        rows = [line for line in section.splitlines() if line.startswith("|")][2:]
+        self.assertIn("`decisive_complete` is false", rows[0])
+        self.assertIn("no other row applies", rows[0])
+        self.assertIn("no reply, review, triage or assessment is recorded for it in either mode", section)
+        self.assertIn("`Skip (decisive text incomplete: <what is missing>)`", section)
+        self.assertIn("lists it as `needs attention` with the same reason", section)
+
+    def test_outcomes_name_the_missing_decisive_text(self):
+        outcomes = self.body.split("### 7g.", 1)[1]
+        self.assertIn("needs attention (decisive text incomplete: ", outcomes)
+        self.assertIn("incomplete decisive text with what is missing", outcomes)
 
 
 if __name__ == "__main__":
