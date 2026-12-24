@@ -361,6 +361,228 @@ class LocalRecordTest(unittest.TestCase):
                               capture_output=True, text=True, env=env)
         self.assertEqual(2, proc.returncode)
 
+    # ------------------------------------------------------------------ reviews (phase 2)
+
+    @staticmethod
+    def review(**changes):
+        value = dict(review_id='11', run_id='run-1', root_run_id='run-1', parent_run_id=None,
+                     base_oid='b' * 40, head_oid='a' * 40, coverage_key='c' * 64, complete=True,
+                     submitted_at='2026-12-01T10:00:00Z', mode='marker-free')
+        value.update(changes)
+        return value
+
+    def test_put_review_round_trip_and_latest(self):
+        record = self.open()
+        self.assertEqual([], record.reviews(7))
+        self.assertIsNone(record.latest_review(7))
+        stored = record.put_review(7, self.review())
+        self.assertEqual(self.review(), stored)
+        record.put_review(7, self.review(review_id='12', run_id='run-2', parent_run_id='run-1',
+                                         submitted_at='2026-12-02T10:00:00Z'))
+        record.put_review(8, self.review(review_id='13', run_id='run-3', root_run_id='run-3',
+                                         submitted_at='2026-12-03T10:00:00Z'))
+        again = self.open()
+        self.assertEqual('12', again.latest_review(7)['review_id'])
+        self.assertEqual(['11', '12'], [r['review_id'] for r in again.reviews('7')])
+        self.assertEqual('13', again.latest_review(8)['review_id'])
+
+    def test_latest_review_goes_by_time_not_by_order(self):
+        record = self.open()
+        record.put_review(7, self.review(review_id='12', run_id='run-2', submitted_at='2026-12-02T10:00:00Z'))
+        record.put_review(7, self.review())
+        self.assertEqual('12', record.latest_review(7)['review_id'])
+
+    def test_put_review_replaces_the_same_review(self):
+        record = self.open()
+        record.put_review(7, self.review(complete=False))
+        record.put_review(7, self.review(review_id=11))
+        self.assertEqual([self.review()], record.reviews(7))
+
+    def test_put_review_validates(self):
+        record = self.open()
+        for change in (dict(review_id=''), dict(run_id='two words'), dict(head_oid='abc'), dict(base_oid=None),
+                       dict(coverage_key='x'), dict(mode='other'), dict(complete='yes'),
+                       dict(submitted_at='yesterday'), dict(parent_run_id='')):
+            with self.subTest(change=change), self.assertRaises(self.lr.RecordError):
+                record.put_review(7, self.review(**change))
+        with self.assertRaises(self.lr.RecordError):
+            record.put_review(0, self.review())
+        # An incomplete review may lack the evidence that a baseline needs.
+        record.put_review(7, self.review(complete=False, base_oid=None, coverage_key=None, root_run_id=None))
+        self.assertFalse(record.latest_review(7)['complete'])
+
+    def test_a_phase_one_record_without_reviews_stays_readable(self):
+        self.record_file.write_text(json.dumps({'schema_version': 1, 'host': 'github.com',
+                                                'repository': 'rhuss/cc-review', 'user': 'me',
+                                                'attempts': {}, 'posts': {}, 'assessments': {}}))
+        record = self.open()
+        self.assertIsNone(record.warning)
+        self.assertEqual([], record.reviews(7))
+        record.put_review(7, self.review())
+        self.assertEqual(1, len(self.open().reviews(7)))
+
+    def test_a_malformed_review_entry_is_ignored(self):
+        self.open().put_review(7, self.review())
+        data = json.loads(self.record_file.read_text())
+        data['reviews']['7'] += ['junk', dict(self.review(), head_oid=5)]
+        data['reviews']['8'] = 'junk'
+        self.record_file.write_text(json.dumps(data))
+        record = self.open()
+        self.assertEqual(['11'], [r['review_id'] for r in record.reviews(7)])
+        self.assertEqual([], record.reviews(8))
+
+    def test_the_same_text_on_two_targets_is_not_busy(self):
+        record = self.open()
+        for target in ('100', '200'):
+            record.begin('pr/7', 'thread-reply', 'Fixed.', target=target, command='triage',
+                         run_id='run-1', mode='marker-free')
+        self.assertEqual(2, len(record.open_attempts('pr/7', 'thread-reply')))
+        with self.assertRaises(self.lr.RecordBusy):
+            record.begin('pr/7', 'thread-reply', 'Fixed.', target='100', command='triage',
+                         run_id='run-2', mode='marker-free')
+
+    # ------------------------------------------------------------------ CLI (phase 2)
+
+    def cli(self, *args, code=0):
+        proc = subprocess.run([sys.executable, '-B', str(SCRIPT), args[0], '--repo', 'rhuss/cc-review',
+                               '--user', 'me'] + [str(a) for a in args[1:]],
+                              capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual(code, proc.returncode, proc.stdout + proc.stderr)
+        if code:
+            return proc.stderr
+        self.assertEqual(1, proc.stdout.count('\n'))
+        return json.loads(proc.stdout)
+
+    def body(self, text):
+        path = Path(self._tmp.name) / 'body.md'
+        path.write_text(text)
+        return path
+
+    def comments(self, *rows):
+        path = Path(self._tmp.name) / 'comments.json'
+        path.write_text(json.dumps(list(rows)))
+        return path
+
+    def claim_args(self, body='Review text', run='run-1', *more):
+        return ('claim', '--item', 'pr/7', '--surface', 'review', '--target', 'a' * 40, '--body-file',
+                self.body(body), '--command', 'review', '--run-id', run, '--mode', 'marker-free') + more
+
+    def node(self, body, delta=0, author='me', number=501, oid='a' * 40):
+        """A review as fetch_reviews returns it."""
+        moment = datetime.now(timezone.utc) + timedelta(seconds=delta)
+        return {'databaseId': number, 'body': body, 'author': {'login': author}, 'commit': {'oid': oid},
+                'submittedAt': moment.strftime('%Y-%m-%dT%H:%M:%SZ')}
+
+    def test_cli_begin_finish_and_open_attempts(self):
+        attempt = self.cli('begin', '--item', 'pr/7', '--surface', 'review', '--body-file', self.body('Text'),
+                           '--command', 'review', '--run-id', 'run-1', '--mode', 'markers')
+        self.assertEqual('pr/7', attempt['item'])
+        listed = self.cli('open-attempts', '--item', 'pr/7', '--surface', 'review')
+        self.assertEqual([attempt['attempt_id']], [a['attempt_id'] for a in listed['attempts']])
+        self.assertEqual([], self.cli('open-attempts', '--item', 'pr/8')['attempts'])
+        self.cli('begin', '--item', 'pr/7', '--surface', 'review', '--body-file', self.body('Text'),
+                 '--command', 'review', '--run-id', 'run-2', '--mode', 'markers', code=4)
+        post = self.cli('finish', '--attempt-id', attempt['attempt_id'], '--post-id', '55', '--url', 'https://x/55',
+                        '--posted-at', '2026-12-01T10:00:00Z')
+        self.assertEqual(('55', '2026-12-01T10:00:00Z', 'response'),
+                         (post['post_id'], post['posted_at'], post['settled_by']))
+        self.assertIn('Error: ', self.cli('finish', '--attempt-id', attempt['attempt_id'], '--post-id', '55',
+                                          '--url', 'https://x/55', code=1))
+
+    def test_cli_settle_and_abandon(self):
+        attempt = self.cli('begin', '--item', 'pr/7', '--surface', 'pr-comment', '--body-file', self.body('Text'),
+                           '--command', 'review', '--run-id', 'run-1', '--mode', 'markers')
+        self.assertIsNone(self.cli('settle', '--attempt-id', attempt['attempt_id'], '--comments-file',
+                                   self.comments())['post'])
+        node = self.comment('me', self.stamp(attempt, timedelta(seconds=5)), 'Text', '77')
+        self.assertEqual('77', self.cli('settle', '--attempt-id', attempt['attempt_id'], '--comments-file',
+                                        self.comments(node))['post']['post_id'])
+        self.assertIn('not open', self.cli('abandon', '--attempt-id', attempt['attempt_id'], code=1))
+        attempt = self.cli('begin', '--item', 'pr/7', '--surface', 'pr-comment', '--body-file', self.body('Other'),
+                           '--command', 'review', '--run-id', 'run-1', '--mode', 'markers')
+        self.cli('abandon', '--attempt-id', attempt['attempt_id'])
+        self.assertEqual([], self.cli('open-attempts')['attempts'])
+
+    def test_cli_reviews(self):
+        path = Path(self._tmp.name) / 'review.json'
+        path.write_text(json.dumps(self.review()))
+        self.cli('put-review', '--pr', '7', '--review-file', path)
+        self.assertEqual(self.review(), self.cli('latest-review', '--pr', '7')['review'])
+        self.assertIsNone(self.cli('latest-review', '--pr', '8')['review'])
+        path.write_text('{}')
+        self.cli('put-review', '--pr', '7', '--review-file', path, code=1)
+
+    def test_cli_usage_and_damage(self):
+        self.cli('begin', '--item', 'pr/7', code=2)
+        self.cli('nothing', code=2)
+        self.record_file.write_text('{broken')
+        self.assertEqual(WARNING, self.cli('open-attempts')['warning'])
+        attempt = self.cli('begin', '--item', 'pr/7', '--surface', 'review', '--body-file', self.body('Text'),
+                           '--command', 'review', '--run-id', 'run-1', '--mode', 'markers')
+        self.assertEqual(WARNING, attempt['warning'])
+
+    def test_claim_opens_an_attempt_and_finds_the_post_again(self):
+        claimed = self.cli(*self.claim_args('Review text', 'run-1', '--comments-file', self.comments()))
+        self.assertEqual('claimed', claimed['result'])
+        self.cli('finish', '--attempt-id', claimed['attempt_id'], '--post-id', '501', '--url', 'https://x/501')
+        # The same run is done, also with another text; another run with the same text on the same head too.
+        for args in (self.claim_args(), self.claim_args('Edited text'), self.claim_args('Review text', 'run-2')):
+            found = self.cli(*args)
+            self.assertEqual(('posted', '501'), (found['result'], found['post_id']))
+        other_head = list(self.claim_args('Review text', 'run-3'))
+        other_head[other_head.index('a' * 40)] = 'd' * 40
+        self.assertEqual('claimed', self.cli(*other_head)['result'])
+
+    def test_claim_settles_a_timed_out_attempt_by_its_text(self):
+        self.cli(*self.claim_args())
+        found = self.cli(*self.claim_args('Edited since', 'run-1', '--comments-file',
+                                          self.comments(self.node('Someone', author='you'), self.node('Review text'))))
+        self.assertEqual(('posted', '501'), (found['result'], found['post_id']))
+
+    def test_claim_does_not_settle_with_a_review_of_another_commit(self):
+        self.cli(*self.claim_args())
+        found = self.cli(*self.claim_args('Review text', 'run-1', '--comments-file',
+                                          self.comments(self.node('Review text', oid='e' * 40))))
+        self.assertEqual('unsettled', found['result'])
+
+    def test_claim_reports_an_unsettled_attempt_and_takes_the_answer(self):
+        first = self.cli(*self.claim_args())
+        unsettled = self.cli(*self.claim_args('Review text', 'run-1', '--comments-file', self.comments()))
+        self.assertEqual(('unsettled', first['attempt_id']), (unsettled['result'], unsettled['attempt_id']))
+        self.assertTrue(unsettled['started_at'])
+        # The check alone changes nothing.
+        free = self.cli(*self.claim_args('Review text', 'run-1', '--comments-file', self.comments(),
+                                         '--earlier-attempt', 'retry', '--check'))
+        self.assertEqual('free', free['result'])
+        self.assertEqual(1, len(self.cli('open-attempts')['attempts']))
+        # Post it now: one new attempt, also when the text was edited in between.
+        retried = self.cli(*self.claim_args('Edited', 'run-1', '--comments-file', self.comments(),
+                                            '--earlier-attempt', 'retry'))
+        self.assertEqual('claimed', retried['result'])
+        self.assertEqual(1, len(self.cli('open-attempts')['attempts']))
+        # It is already there.
+        confirmed = self.cli(*self.claim_args('Edited', 'run-1', '--comments-file', self.comments(),
+                                              '--earlier-attempt', 'posted'))
+        self.assertEqual('confirmed', confirmed['result'])
+        self.assertEqual([], self.cli('open-attempts')['attempts'])
+        self.assertEqual('confirmed', self.cli(*self.claim_args('Edited'))['result'])
+
+    def test_claim_of_another_run_is_busy_inside_the_lease_and_unsettled_after_it(self):
+        self.cli(*self.claim_args())
+        self.cli(*self.claim_args('Review text', 'run-2', '--comments-file', self.comments()), code=4)
+        self.cli(*self.claim_args('Review text', 'run-2', '--comments-file', self.comments(),
+                                  '--earlier-attempt', 'retry'), code=4)
+        data = json.loads(self.record_file.read_text())
+        for attempt in data['attempts'].values():
+            attempt['started_at'] = '2026-12-01T10:00:00Z'
+        self.record_file.write_text(json.dumps(data))
+        found = self.cli(*self.claim_args('Review text', 'run-2', '--comments-file', self.comments()))
+        self.assertEqual('unsettled', found['result'])
+
+    def test_claim_check_opens_nothing(self):
+        self.assertEqual('free', self.cli(*self.claim_args('Review text', 'run-1', '--check'))['result'])
+        self.assertEqual([], self.cli('open-attempts')['attempts'])
+
     def test_constants(self):
         self.assertEqual(120, self.lr.CLOCK_ALLOWANCE)
         self.assertEqual(SURFACES, self.lr.SURFACES)

@@ -4,19 +4,36 @@
 Path: ${XDG_STATE_HOME:-~/.local/state}/cc-review/records/<host>/<owner>/<name>/<login>.json
 (CC_REVIEW_RECORD_FILE overrides the full path, for tests). Directories are 0700,
 the file is 0600, and nothing is pruned: the record stays until the user deletes it.
-It keeps attempts in progress, posted items, assessments and, from phase 2 on,
-reviews, threads and summaries. A damaged or unreadable file is treated as missing
+It keeps attempts in progress, posted items, assessments and reviews. A damaged or unreadable file is treated as missing
 with a warning, and the next write moves it to <file>.damaged-<UTC timestamp>.
 
 Every write takes flock on <file>.lock for one read-modify-write and replaces the
 file atomically (mkstemp, fsync, os.replace, fsync of the directory), the same
 pattern as run_state.py and reviewer_activity.py.
 
-Usage:
-  local_record.py show --repo owner/name --user <login> [--host github.com]
+Usage: local_record.py <subcommand> --repo owner/name --user <login> [--host github.com] ...
+  show
+  begin  --item pr/12 --surface review --body-file F --command review --run-id R --mode markers [--target T]
+  finish --attempt-id A --post-id P --url U [--posted-at T]
+  settle --attempt-id A --comments-file F
+  abandon --attempt-id A
+  open-attempts [--item I] [--surface S]
+  claim  <the options of begin> [--comments-file F] [--earlier-attempt posted|retry] [--check]
+  put-review --pr N --review-file F
+  latest-review --pr N
 
-Exit codes: 0 ok, 1 error, 2 usage, 4 busy (another process holds the lock past
-10 seconds, for the writing subcommands).
+Every subcommand prints one JSON line; a damaged record adds a "warning" to it.
+
+claim is the question "may this be posted now?" in one step. Its "result" is
+  posted     the record or the comments show the post: never post it again (post_id, url)
+  confirmed  the user said that an earlier attempt is on GitHub, its id is unknown
+  unsettled  an earlier attempt may have gone through (started_at): ask, or skip and report,
+             and call again with the answer as --earlier-attempt
+  claimed    an attempt was opened (attempt_id): post, then finish or abandon it
+  free       only with --check, which opens no attempt: nothing speaks against posting
+
+Exit codes: 0 ok, 1 error, 2 usage, 4 busy (another run opened an attempt for the
+same post less than 30 minutes ago, or another process holds the lock past 10 seconds).
 """
 import argparse
 import fcntl
@@ -39,6 +56,11 @@ LEASE = 30 * 60                # a busy attempt blocks the same post for this lo
 LOCK_WAIT = 10                 # seconds the CLI waits for the record lock.
 SURFACES = ('issue-comment', 'pr-comment', 'discussion-comment', 'review', 'thread-reply')
 MODES = ('marker-free', 'markers')
+OID_PATTERN = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+KEY_PATTERN = re.compile(r'[0-9a-f]{64}')
+RUN_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,255}')
+REVIEW_FIELDS = ('review_id', 'run_id', 'root_run_id', 'parent_run_id', 'base_oid', 'head_oid',
+                 'coverage_key', 'complete', 'submitted_at', 'mode')
 ITEM_PATTERN = re.compile(r'(issue|pr|discussion)/[1-9][0-9]*')
 
 
@@ -85,6 +107,54 @@ def normalize(body):
         raise RecordError('body must be text')
     text = body.replace('\r\n', '\n').replace('\r', '\n')
     return re.sub(r'\A(?:[ \t]*\n)+', '', text).rstrip()
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def check_review(value):
+    """A ReviewRecord with exactly its fields; raises RecordError when it is not usable.
+
+    A complete review is evidence for a later follow-up range, so it needs its base,
+    head and coverage key. An incomplete one may lack what could not be determined.
+    """
+    if not isinstance(value, dict):
+        raise RecordError('a review record must be an object.')
+    review = {name: value.get(name) for name in REVIEW_FIELDS}
+    review['review_id'] = '' if review['review_id'] is None else str(review['review_id'])
+    if not review['review_id']:
+        raise RecordError('review_id must be a nonempty string or number.')
+    if type(review['complete']) is not bool:
+        raise RecordError('complete must be true or false.')
+    if review['mode'] not in MODES:
+        raise RecordError('mode must be marker-free or markers.')
+    if _parse_time(review['submitted_at']) is None:
+        raise RecordError('submitted_at must be an RFC 3339 time.')
+    for name, pattern, optional in (
+            ('run_id', RUN_PATTERN, False), ('head_oid', OID_PATTERN, False),
+            ('base_oid', OID_PATTERN, not review['complete']),
+            ('coverage_key', KEY_PATTERN, not review['complete']),
+            ('parent_run_id', RUN_PATTERN, True), ('root_run_id', RUN_PATTERN, True)):
+        if not _matches(pattern, review[name]) and not (optional and review[name] is None):
+            raise RecordError(name + ' is missing or malformed.')
+    return review
+
+
+def comment_rows(nodes):
+    """Comments as settle reads them, also from the nodes the fetch functions of platform.sh return."""
+    if not isinstance(nodes, list):
+        raise RecordError('comments must be a JSON array.')
+    rows = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        author = node.get('author')
+        rows.append({'id': node.get('databaseId') or node.get('id'), 'url': node.get('url'),
+                     'author': author.get('login') if isinstance(author, dict) else author,
+                     'createdAt': node.get('createdAt') or node.get('submittedAt'),
+                     'body': node.get('body'), 'head_oid': (node.get('commit') or {}).get('oid')})
+    return rows
 
 
 def _hash(text):
@@ -173,7 +243,7 @@ class Record:
     def _empty(self):
         state = {'schema_version': SCHEMA_VERSION, 'host': self.host,
                  'repository': self.repository, 'user': self.user,
-                 'attempts': {}, 'posts': {}, 'assessments': {}}
+                 'attempts': {}, 'posts': {}, 'assessments': {}, 'reviews': {}}
         return state
 
     def _valid(self, state):
@@ -294,6 +364,7 @@ class Record:
         def change(state):
             for existing in state['attempts'].values():
                 if (existing.get('item') == item and existing.get('surface') == surface
+                        and existing.get('target') == target
                         and existing.get('body_sha256') == digest):
                     started = _parse_time(existing.get('started_at'))
                     if started is not None and 0 <= (now - started).total_seconds() < LEASE:
@@ -412,6 +483,95 @@ class Record:
                 return dict(post)
         return None
 
+    def claim(self, item, surface, body, *, target=None, command, run_id, mode, comments=None,
+              earlier_attempt=None, check=False):
+        """May body be posted now? One answer from the record and the comments already fetched.
+
+        Returns (result, detail); the module documentation lists the results. A post counts as
+        done when this run already made it (with whatever text), or when the same text is
+        recorded for the same target; the target of a review is the reviewed commit. An open
+        attempt is first looked for among the comments. Only the user can settle what stays
+        open, and nothing is posted until then.
+        """
+        self._check_new_attempt(item, surface, body, target, command, run_id, mode)
+        if earlier_attempt not in (None, 'posted', 'retry'):
+            raise RecordError('the answer about an earlier attempt must be posted or retry.')
+        digest = _hash(normalize(body))
+
+        def same(entry):
+            if entry.get('item') != item or entry.get('surface') != surface:
+                return False
+            if entry.get('run_id') == run_id and (surface == 'review' or entry.get('target') == target):
+                return True
+            return entry.get('target') == target and entry.get('body_sha256') == digest
+
+        def done(post):
+            user_only = str(post.get('post_id', '')).startswith('user-confirmed:')
+            return ('confirmed' if user_only else 'posted'), post
+
+        for post in self._state['posts'].values():
+            if same(post):
+                return done(dict(post))
+        rows = comments or []
+        for attempt in [a for a in self.open_attempts(item, surface) if same(a)]:
+            candidates = rows
+            if surface == 'review':
+                candidates = [row for row in rows if row.get('head_oid') == attempt.get('target')]
+            post = self.settle(attempt, candidates)
+            if post is not None:
+                return done(post)
+            started = _parse_time(attempt.get('started_at'))
+            fresh = started is not None and 0 <= (_now() - started).total_seconds() < LEASE
+            if fresh and attempt.get('run_id') != run_id:
+                raise RecordBusy('another run opened an attempt for ' + item + ' on ' + surface
+                                 + ' less than 30 minutes ago; it may still be posting.')
+            if earlier_attempt is None:
+                return 'unsettled', attempt
+            if check:
+                continue
+            if earlier_attempt == 'posted':
+                return done(self.settle_by_user(attempt))
+            self.abandon(attempt)
+        if check:
+            return 'free', {}
+        return 'claimed', self.begin(item, surface, body, target=target, command=command,
+                                     run_id=run_id, mode=mode)
+
+    # ------------------------------------------------------------------ reviews
+
+    def put_review(self, pr, review):
+        """Store one posted review of a pull request; the same review id replaces its entry."""
+        number = str(pr)
+        if not re.fullmatch(r'[1-9][0-9]*', number):
+            raise RecordError('pr must be a positive integer.')
+        entry = check_review(review)
+
+        def change(state):
+            if not isinstance(state.get('reviews'), dict):
+                state['reviews'] = {}
+            stored = state['reviews'].get(number)
+            state['reviews'][number] = [r for r in (stored if isinstance(stored, list) else [])
+                                        if not isinstance(r, dict) or r.get('review_id') != entry['review_id']] + [entry]
+            return dict(entry)
+
+        return self._mutate(change)
+
+    def reviews(self, pr):
+        """The usable recorded reviews of a pull request, in the order they were recorded."""
+        section = self._state.get('reviews')
+        stored = section.get(str(pr)) if isinstance(section, dict) else None
+        result = []
+        for value in stored if isinstance(stored, list) else []:
+            try:
+                result.append(check_review(value))
+            except RecordError:
+                continue
+        return result
+
+    def latest_review(self, pr):
+        """The most recently submitted recorded review of a pull request, or None."""
+        return max(self.reviews(pr), key=lambda review: _parse_time(review['submitted_at']), default=None)
+
     # ------------------------------------------------------------------ assessments
 
     def put_assessment(self, number, assessment, *, label, fingerprint, comment_url,
@@ -435,25 +595,118 @@ class Record:
         return dict(entry) if entry is not None else None
 
 
-def main(argv=None):
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise RecordError('cannot read ' + str(path) + ': ' + str(error))
+
+
+def _read_body(path):
+    try:
+        return Path(path).read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as error:
+        raise RecordError('cannot read ' + str(path) + ': ' + str(error))
+
+
+def _open_attempt(record, attempt_id):
+    for attempt in record.open_attempts():
+        if attempt.get('attempt_id') == attempt_id:
+            return attempt
+    raise RecordError('attempt ' + attempt_id + ' is not open.')
+
+
+def _run(record, args):
+    """The JSON object one subcommand prints."""
+    if args.subcommand == 'show':
+        return dict(record._state)
+    if args.subcommand == 'begin':
+        return record.begin(args.item, args.surface, _read_body(args.body_file), target=args.target,
+                            command=args.command, run_id=args.run_id, mode=args.mode)
+    if args.subcommand == 'claim':
+        comments = comment_rows(_read_json(args.comments_file)) if args.comments_file else []
+        result, detail = record.claim(args.item, args.surface, _read_body(args.body_file), target=args.target,
+                                      command=args.command, run_id=args.run_id, mode=args.mode, comments=comments,
+                                      earlier_attempt=args.earlier_attempt, check=args.check)
+        return dict(detail, result=result)
+    if args.subcommand == 'finish':
+        return record.finish(_open_attempt(record, args.attempt_id), post_id=args.post_id, url=args.url,
+                             posted_at=args.posted_at)
+    if args.subcommand == 'settle':
+        return {'post': record.settle(_open_attempt(record, args.attempt_id),
+                                      comment_rows(_read_json(args.comments_file)))}
+    if args.subcommand == 'abandon':
+        record.abandon(_open_attempt(record, args.attempt_id))
+        return {'abandoned': args.attempt_id}
+    if args.subcommand == 'open-attempts':
+        return {'attempts': record.open_attempts(args.item, args.surface)}
+    if args.subcommand == 'put-review':
+        return record.put_review(args.pr, _read_json(args.review_file))
+    return {'review': record.latest_review(args.pr)}
+
+
+def _parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='subcommand', required=True)
-    p = sub.add_parser('show', help='print the record as one JSON line')
-    p.add_argument('--repo', required=True)
-    p.add_argument('--user', required=True)
-    p.add_argument('--host', default='github.com')
-    args = parser.parse_args(argv)
+
+    def add(name, summary):
+        p = sub.add_parser(name, help=summary)
+        p.add_argument('--repo', required=True)
+        p.add_argument('--user', required=True)
+        p.add_argument('--host', default='github.com')
+        return p
+
+    add('show', 'print the record as one JSON line')
+    for name, summary in (('begin', 'open an attempt before the network call'),
+                          ('claim', 'answer whether this may be posted now')):
+        p = add(name, summary)
+        p.add_argument('--item', required=True)
+        p.add_argument('--surface', required=True, choices=SURFACES)
+        p.add_argument('--target')
+        p.add_argument('--body-file', required=True)
+        p.add_argument('--command', required=True)
+        p.add_argument('--run-id', required=True)
+        p.add_argument('--mode', required=True, choices=MODES)
+        if name == 'claim':
+            p.add_argument('--comments-file')
+            p.add_argument('--earlier-attempt', choices=('posted', 'retry'))
+            p.add_argument('--check', action='store_true')
+    p = add('finish', 'turn an attempt into a post')
+    p.add_argument('--attempt-id', required=True)
+    p.add_argument('--post-id', required=True)
+    p.add_argument('--url', required=True)
+    p.add_argument('--posted-at')
+    p = add('settle', 'look for an attempt among fetched comments')
+    p.add_argument('--attempt-id', required=True)
+    p.add_argument('--comments-file', required=True)
+    p = add('abandon', 'drop an attempt that provably never posted')
+    p.add_argument('--attempt-id', required=True)
+    p = add('open-attempts', 'attempts that no run has settled')
+    p.add_argument('--item')
+    p.add_argument('--surface', choices=SURFACES)
+    p = add('put-review', 'store a posted review')
+    p.add_argument('--pr', required=True)
+    p.add_argument('--review-file', required=True)
+    p = add('latest-review', 'the most recent recorded review of a pull request')
+    p.add_argument('--pr', required=True)
+    return parser
+
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
     try:
         record = open_record(args.host, args.repo, args.user)
         record.lock_wait = LOCK_WAIT
-        data = dict(record._state)
-        data['warning'] = record.warning
+        warning = record.warning
+        data = _run(record, args)
+        if warning or args.subcommand == 'show':
+            data = dict(data, warning=warning)
         print(json.dumps(data))
         return 0
     except RecordBusy as error:
         print('Error: ' + str(error), file=sys.stderr)
         return 4
-    except RecordError as error:
+    except (RecordError, OSError) as error:
         print('Error: ' + str(error), file=sys.stderr)
         return 1
 

@@ -33,7 +33,7 @@ Record.put_assessment(number, assessment, *, label, fingerprint, comment_url, co
 Record.assessment(number) -> Assessment | None
 ```
 
-Phase 2 adds `put_review(pr, ReviewRecord)` and `latest_review(pr)`; phase 3 adds `thread_state(pr)`, `put_thread(pr, root_id, ...)` and `summary(pr)`, `put_summary(pr, ...)`.
+Phase 2 adds `put_review(pr, ReviewRecord)`, `reviews(pr)`, `latest_review(pr)` and `claim(...)` (see CLI); phase 3 adds `thread_state(pr)`, `put_thread(pr, root_id, ...)` and `summary(pr)`, `put_summary(pr, ...)`.
 
 `settle` and `posted` never call GitHub; callers pass the comments they already fetched. The normalization is the one `reply.py prepare_body` applies before posting (CRLF to LF, leading blank lines and trailing whitespace stripped).
 
@@ -46,9 +46,15 @@ python3 -B <core>/scripts/local_record.py <subcommand> --repo owner/name --user 
   finish --attempt-id A --post-id P --url U [--posted-at T]
   settle --attempt-id A --comments-file F       comments JSON as in the API
   open-attempts [--item I] [--surface S]
+  abandon --attempt-id A                        the post provably never happened (GitHub refused it)
+  claim  <options of begin> [--target T] [--comments-file F] [--earlier-attempt posted|retry] [--check]
+  put-review --pr N --review-file F             F holds one ReviewRecord
+  latest-review --pr N
 ```
 
-Each subcommand prints one JSON line. Exit codes: 0 ok; 1 error; 2 usage; 4 busy (another process holds the lock past 10 seconds). A damaged record adds `"warning": "..."` to the line and continues.
+`claim` answers "may this be posted now?" in one step, so every Bash caller follows the same protocol. Its `result` is `posted` (the record or the comments show the post), `confirmed` (the user said an earlier attempt is on GitHub), `unsettled` (an earlier attempt may have gone through: ask, or skip and report, FR-010), `claimed` (an attempt was opened) or, with `--check`, `free`. A post counts as done when the same run made it, or when the same text is recorded for the same target; the target of a review is the reviewed commit. Comments files take the rows of the API or the nodes that the fetch functions of `platform.sh` return.
+
+Each subcommand prints one JSON line. Exit codes: 0 ok; 1 error; 2 usage; 4 busy (another run opened an attempt for the same post less than 30 minutes ago, or another process holds the lock past 10 seconds). A damaged record adds `"warning": "..."` to the line and continues.
 
 ## Callers
 
