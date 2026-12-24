@@ -529,10 +529,10 @@ class Record:
                                  + ' less than 30 minutes ago; it may still be posting.')
             if earlier_attempt is None:
                 return 'unsettled', attempt
-            if check:
-                continue
             if earlier_attempt == 'posted':
                 return done(self.settle_by_user(attempt))
+            if check:
+                continue
             self.abandon(attempt)
         if check:
             return 'free', {}

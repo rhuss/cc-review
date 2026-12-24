@@ -4497,7 +4497,7 @@ DRAFT_MARKER=20261102-120000-review/pr-7
 draft_setup() {
   local f="$DRAFT_FIXTURES"
   if [ -d "$TEST_TMP/repo" ]; then BULK_REPO="$TEST_TMP/repo"; else make_bulk_repo; fi
-  rm -rf "$TEST_TMP/scope" "$TEST_TMP/gh" "$TEST_TMP/draft" "$TEST_TMP/gh-state" "$TEST_TMP/gh.log"
+  rm -rf "$TEST_TMP/scope" "$TEST_TMP/gh" "$TEST_TMP/draft" "$TEST_TMP/gh-state" "$TEST_TMP/gh.log" "$TEST_TMP/record.json"
   mkdir -p "$TEST_TMP/scope" "$TEST_TMP/gh" "$TEST_TMP/draft"
   cp "$f"/scope/*.json "$TEST_TMP/scope/"
   printf '{"state":"OPEN","headRefOid":"%s"}\n' "$DRAFT_HEAD" > "$TEST_TMP/gh/pr-view-7.json"
@@ -4513,9 +4513,12 @@ draft_setup() {
       reviews_complete:true,threads_complete:true,comments_complete:true}' > "$TEST_TMP/scope/history-input.json"
   jq '. + {review_comment_ids:[]}' "$TEST_TMP/scope/history-input.json" > "$TEST_TMP/history-selected.json"
   python3 -B "$SCRIPTS/review_continuity.py" prepare --input "$TEST_TMP/history-selected.json" > "$TEST_TMP/scope/history.json"
+  jq -n --arg h "$DRAFT_HEAD" --arg r "$DRAFT_MARKER" --slurpfile s "$TEST_TMP/scope/scope.json" \
+    '{complete:true,reasons:[],evidence:{identity:$s[0].identity,run_id:$r,head_oid:$h,base_oid:("b"*40),
+      coverage_key:("c"*64),complete:true,mode:"full",parent_run_id:null,root_run_id:$r}}' > "$TEST_TMP/scope/completion.json"
   cp "$f/slots-basic.json" "$TEST_TMP/draft/slots.json"
   python3 -B "$REVIEW_DRAFT" assemble --slots "$TEST_TMP/draft/slots.json" --facts "$f/facts-uncurated.json" \
-    --out "$TEST_TMP/draft" --inputs-key k >/dev/null
+    --out "$TEST_TMP/draft" --inputs-key k --mode "${DRAFT_MODE:-markers}" --completion "$TEST_TMP/scope/completion.json" >/dev/null
   DRAFT_FP="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")"
 }
 
@@ -4539,7 +4542,21 @@ draft_reviews() {
 post_draft() {
   (cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" CC_REVIEW_POST_RETRY_DELAY=0 CC_REVIEW_POST_RECHECK_DELAY=0 \
     with_fake_gh bash "$POST_REVIEW" --draft "$TEST_TMP/draft" --owner acme --repo widget --pr 7 --user me \
-    --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" "$@")
+    --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" --mode "${DRAFT_MODE:-markers}" "$@")
+}
+
+# own_review_after_post <id> [<seconds from now>]: once a request was recorded, GitHub
+# shows the drafted review as posted by the user, whatever the POST answered
+own_review_after_post() {
+  jq --argjson id "$1" --argjson delta "${2:-0}" --arg h "$DRAFT_HEAD" --slurpfile p "$TEST_TMP/draft/payload.json" \
+    '.data.repository.pullRequest.reviews.nodes += [{databaseId:$id,body:$p[0].body,author:{login:"me"},state:"COMMENTED",
+      commit:{oid:$h},submittedAt:((now + $delta) | floor | todate),comments:{nodes:[]}}]' \
+    "$TEST_TMP/gh/graphql-reviews-7.json" > "$TEST_TMP/gh/graphql-reviews-7-after-post.json"
+}
+
+# record_json <jq filter>: a value of the test's local record
+record_json() {
+  jq -c "$1" "$TEST_TMP/record.json"
 }
 
 # posted_count: number of request bodies the fake gh recorded
@@ -4596,7 +4613,7 @@ test_post_review_guards() {
   out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
   assert_eq "an approving review is refused" "REFUSED payload|1" "$out|$rc"
   draft_setup
-  jq --arg m "$DRAFT_MARKER" '.body |= sub("<!-- cc-review:run-id:" + $m + " -->"; "")' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" \
+  jq '.body |= sub("<!-- cc-review:run-id:[^\n]*-->"; "")' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" \
     && mv "$TEST_TMP/p.json" "$TEST_TMP/draft/payload.json"
   out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
   assert_eq "a payload without the run marker is refused" "REFUSED payload|1" "$out|$rc"
@@ -4690,6 +4707,138 @@ test_post_review_posts_exact_bytes() {
   assert_eq "a timeout without the review writes the recovery file" "yes" "$([ -e "$TEST_TMP/draft/recovery.json" ] && echo yes)"
 }
 
+test_post_review_marker_free() {
+  local out rc DRAFT_MODE=marker-free
+  draft_setup
+  assert_not_contains "the marker-free draft has no hidden line" "$(cat "$TEST_TMP/draft/payload.json")" "<!--"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a marker-free review is posted" "POSTED 1001 https://github.com/acme/widget/pull/7#pullrequestreview-1001|0" "$out|$rc"
+  assert_eq "the post is recorded" '["1001","pr/7","review","response","marker-free"]' \
+    "$(record_json '.posts["1001"] | [.post_id,.item,.surface,.settled_by,.mode]')"
+  assert_eq "the reviewed range is recorded" "[\"1001\",\"$DRAFT_MARKER\",\"$DRAFT_HEAD\",true,\"marker-free\"]" \
+    "$(record_json '.reviews["7"][0] | [.review_id,.run_id,.head_oid,.complete,.mode]')"
+  assert_eq "no attempt stays open" "0" "$(record_json '.attempts | length')"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a repeated post is found through the record" "FOUND 1001|0" "$out|$rc"
+  assert_eq "one POST in all" "1" "$(posted_count)"
+  # A hidden line never goes out in marker-free mode
+  draft_setup
+  jq --arg m "$DRAFT_MARKER" '.body += "\n<!-- cc-review:run-id:" + $m + " -->"' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" \
+    && mv "$TEST_TMP/p.json" "$TEST_TMP/draft/payload.json"
+  out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
+  assert_eq "a payload with a hidden line is refused" "REFUSED payload|1" "$out|$rc"
+  # A timeout although GitHub created the review: found by its text
+  draft_setup
+  own_review_after_post 5151
+  out="$(FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a timeout with the review created is found by its text" "FOUND 5151|0" "$out|$rc"
+  assert_eq "the found review is recorded" '["5151","text-match"]' "$(record_json '.posts["5151"] | [.post_id,.settled_by]')"
+  assert_eq "the found review has its range recorded" '"5151"' "$(record_json '.reviews["7"][0].review_id')"
+  assert_eq "no second POST" "1" "$(posted_count)"
+  # A review that only a later run sees: the retry finds it and does not post
+  draft_setup
+  out="$(FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_contains "a timeout without the review fails" "$out" "FAILED other "
+  assert_eq "the attempt stays open" "1" "$(record_json '.attempts | length')"
+  own_review_after_post 5252
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "the retry finds the late review" "FOUND 5252|0" "$out|$rc"
+  assert_eq "the retry posts nothing" "1" "$(posted_count)"
+}
+
+test_post_review_unsettled_attempt() {
+  local out rc started DRAFT_MODE=marker-free
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  started="$(record_json '.attempts | to_entries[0].value.started_at' | tr -d '"')"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "an earlier attempt without a trace is unsettled" "UNSETTLED $started|1" "$out|$rc"
+  assert_eq "an unsettled attempt posts nothing" "1" "$(posted_count)"
+  # The user says it is there
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" --earlier-attempt posted 2>&1)"; rc=$?
+  assert_eq "the user confirms the post" "CONFIRMED $started|0" "$out|$rc"
+  assert_eq "a confirmed review has its range recorded" "true" "$(record_json '.reviews["7"][0].complete')"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a confirmed review stays confirmed" "CONFIRMED $started|0" "$out|$rc"
+  assert_eq "nothing was posted again" "1" "$(posted_count)"
+  # The user wants it posted now
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" --earlier-attempt retry 2>&1)"; rc=$?
+  assert_contains "post it now posts" "$out" "POSTED 1001"
+  assert_eq "post it now closes the attempt" "0" "$(record_json '.attempts | length')"
+  # A refusal by GitHub proves that nothing was posted: no attempt stays open
+  for refusal in 'HTTP 422: commit_id is not part of the pull request' 'HTTP 401: Bad credentials' \
+      'HTTP 403: API rate limit exceeded' 'HTTP 404: Not Found'; do
+    draft_setup
+    FAKE_GH_FAIL='api repos/acme/widget/pulls/7/reviews*' FAKE_GH_FAIL_MSG="$refusal" \
+      post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+    assert_eq "refused post, no open attempt: $refusal" "0" "$(record_json '.attempts | length')"
+  done
+  # Anything else is unclear, so the attempt stays open
+  draft_setup
+  out="$(FAKE_GH_FAIL='api repos/acme/widget/pulls/7/reviews*' FAKE_GH_FAIL_MSG='connection reset by peer' \
+    post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"
+  assert_contains "a lost connection fails" "$out" "FAILED other "
+  assert_eq "a lost connection leaves the attempt open" "1" "$(record_json '.attempts | length')"
+  # Another run that is posting the same review right now
+  draft_setup
+  jq -j .body "$TEST_TMP/draft/payload.json" > "$TEST_TMP/body.md"
+  python3 -B "$SCRIPTS/local_record.py" begin --repo acme/widget --user me --item pr/7 --surface review --target "$DRAFT_HEAD" \
+    --body-file "$TEST_TMP/body.md" --command review --run-id other --mode marker-free >/dev/null
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a busy post is not repeated" "1" "$rc"
+  assert_contains "a busy post says why" "$out" "FAILED other another run opened an attempt"
+  assert_eq "a busy post sends nothing" "0" "$(posted_count)"
+}
+
+# once <kind> <body> [args...]: post-once.sh for PR 7 with the fake gh
+once() {
+  local kind="$1"
+  printf '%s' "$2" > "$TEST_TMP/once.md"
+  shift 2
+  (cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" CC_REVIEW_POST_RECHECK_DELAY=0 with_fake_gh \
+    bash "$SCRIPTS/post-once.sh" "$kind" --owner acme --repo widget --pr 7 --user me --command review \
+    --run-id "$DRAFT_MARKER" --mode marker-free --body-file "$TEST_TMP/once.md" "$@" 2>"$TEST_TMP/once.err")
+}
+
+test_post_once() {
+  local out rc started
+  draft_setup
+  out="$(once pr-comment 'Still open.' --source review:9001)"; rc=$?
+  assert_eq "a PR comment is posted" "POSTED 1001|0" "$out|$rc"
+  assert_eq "the comment is exactly the body" "Still open." "$(jq -r .body "$TEST_TMP/gh-state/requests/001.json")"
+  assert_eq "a repeated PR comment is found" "FOUND 1001|0" "$(once pr-comment 'Still open.' --source review:9001)|$?"
+  assert_eq "the same run does not comment twice on one source" "FOUND 1001" "$(once pr-comment 'Other words.' --source review:9001)"
+  assert_eq "another source gets its own comment" "POSTED 1002" "$(once pr-comment 'Still open.' --source review:9002)"
+  out="$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)"; rc=$?
+  assert_eq "a reply is posted in the thread" "POSTED 1003 101|0" "$out|$rc"
+  assert_eq "a repeated reply is found" "FOUND 1003 101|0" "$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)|$?"
+  assert_eq "the reply is recorded for its thread" '["101","thread-reply"]' "$(record_json '.posts["1003"] | [.target,.surface]')"
+  assert_contains "an unknown thread fails" "$(once thread-reply x --thread PRRT_none)" "FAILED thread PRRT_none is not on the PR"
+  # An answer that never arrived: found by its text, or unsettled
+  draft_setup
+  out="$(FAKE_GH_FAIL='api repos/*/pulls/7/comments/101/replies*' FAKE_GH_FAIL_MSG='HTTP 502' \
+    once thread-reply 'Still open.' --thread PRRT_kwDOA1)"; rc=$?
+  assert_contains "a timeout without the reply fails" "$out" "FAILED "
+  started="$(record_json '.attempts | to_entries[0].value.started_at' | tr -d '"')"
+  assert_eq "the retry is unsettled" "UNSETTLED $started|1" "$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)|$?"
+  draft_threads "$(jq -c '.[0].comments.nodes += [{id:"PRRC_mine",databaseId:1002,body:"Still open.",
+    createdAt:(now | floor | todate),author:{login:"me",__typename:"User"}}]' "$DRAFT_FIXTURES/scope/threads.json")"
+  assert_eq "the late reply is found by its text" "FOUND 1002 101" "$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)"
+  # A post of an earlier version is recognized by its marker
+  draft_setup
+  draft_comments "$(jq -c '. + [{id:"IC_mine",databaseId:77,body:"Old\n\n<!-- cc-review-continuation:v1 r review:9001 -->",
+    author:{login:"me",__typename:"User"}}]' "$DRAFT_FIXTURES/scope/comments.json")"
+  assert_eq "an old marker is recognized" "FOUND 77" \
+    "$(once pr-comment 'New words.' --source review:9001 --old-marker '<!-- cc-review-continuation:v1 r review:9001 -->')"
+  # A refusal leaves nothing open; a rate limit pauses
+  out="$(FAKE_GH_FAIL='api repos/*/issues/7/comments*' FAKE_GH_FAIL_MSG='HTTP 403: secondary rate limit' once pr-comment 'Hi.')"; rc=$?
+  assert_eq "a rate limit exits 75" "75" "$rc"
+  assert_eq "a rate limit leaves no attempt" "0" "$(record_json '.attempts // {} | length')"
+  assert_eq "missing arguments are a usage error" "2" "$(bash "$SCRIPTS/post-once.sh" pr-comment >/dev/null 2>&1; echo $?)"
+}
+
 test_post_review_check_only() {
   local out rc fp reviews
   draft_setup
@@ -4753,7 +4902,7 @@ test_post_review_outside_repo() {
     (cd "$elsewhere" && FAKE_GH_DIR="$TEST_TMP/gh" FAKE_GH_EXPECT_REPO=acme/widget \
       CC_REVIEW_POST_RETRY_DELAY=0 CC_REVIEW_POST_RECHECK_DELAY=0 \
       with_fake_gh bash "$POST_REVIEW" --draft "$TEST_TMP/draft" --owner acme --repo widget --pr 7 --user me \
-      --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" "$@")
+      --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" --mode markers "$@")
   }
   # The fake really rejects a read that resolves the repository from the directory
   out="$(cd "$elsewhere" && FAKE_GH_DIR="$TEST_TMP/gh" FAKE_GH_EXPECT_REPO=acme/widget CC_REVIEW_PLATFORM=github \
@@ -6221,6 +6370,9 @@ main() {
   run_test test_review_draft
   run_test test_post_review_guards
   run_test test_post_review_posts_exact_bytes
+  run_test test_post_review_marker_free
+  run_test test_post_review_unsettled_attempt
+  run_test test_post_once
   run_test test_post_review_check_only
   run_test test_post_review_ignored_authors
   run_test test_post_review_outside_repo
