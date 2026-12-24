@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Personal review coverage, contribution scope and evidence-backed verification.
 
-No network or hosting mutations. Git comparisons use a disposable index and
+No network or hosting mutations; only the record command writes, to the local
+record. Git comparisons use a disposable index and
 never change the invoking checkout, index, refs or branch.
 """
 import argparse
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 
+import local_record
 import reviewer_activity as activity
 
 OID = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?\Z')
@@ -55,6 +57,25 @@ def coverage_key(reviewers, settings, context_files):
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
+def _evidence(identity, run_id, head, base, coverage, parent, root=None):
+    """Completion evidence; the root of a follow-up stays None until its chain is followed."""
+    return dict(identity=identity, run_id=run_id, head_oid=head, base_oid=base, coverage_key=coverage,
+                complete=True, parent_run_id=parent, root_run_id=root or (None if parent else run_id),
+                mode='incremental' if parent else 'full')
+
+
+def local_completion(review, identity):
+    """Completion evidence of one ReviewRecord of the local record, or None."""
+    try:
+        review = local_record.check_review(review)
+    except local_record.RecordError:
+        return None
+    if not review['complete']:
+        return None
+    return _evidence(identity, review['run_id'], review['head_oid'], review['base_oid'], review['coverage_key'],
+                     review['parent_run_id'], review['root_run_id'])
+
+
 def parse_completion(review, identity):
     """A marker is evidence only in its owner's submitted review at that head."""
     if not isinstance(review, dict) or activity.author(review) != identity['user']:
@@ -62,8 +83,16 @@ def parse_completion(review, identity):
     if review.get('state') not in ('COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
         return None
     body = activity._without_fenced_code(review.get('body') or '')
-    if re.search(r'^<!-- cc-review-incomplete:v1 -->$', body, re.M):
+    line = activity.review_marker(review.get('body') or '')
+    if line is None or line['incomplete'] or line['count'] != 1:
         return None
+    if line['base_oid']:
+        # The one-line form: everything else follows from the review itself
+        head, parent = (review.get('commit') or {}).get('oid'), line['parent_run_id']
+        if (not isinstance(head, str) or not OID.fullmatch(head) or not RUN.fullmatch(line['run_id'])
+                or parent is not None and not RUN.fullmatch(parent)):
+            return None
+        return _evidence(identity, line['run_id'], head, line['base_oid'], line['coverage_key'], parent)
     markers = re.findall(r'^<!-- cc-review-scope:v1 (\{[^\n]{1,8192}\}) -->$', body, re.M)
     runs = re.findall(r'^<!-- cc-review:run-id:([^\s<>]{1,256}) -->$', body, re.M)
     if len(markers) != 1 or len(runs) != 1:
@@ -91,41 +120,69 @@ def parse_completion(review, identity):
         return None
 
 
+def _no_baseline_reason(reviews, local, user):
+    own = [r for r in reviews if isinstance(r, dict) and activity.author(r) == user and r.get('state') != 'PENDING']
+    if local or any(activity.review_marker(r.get('body')) for r in own):
+        return 'Your earlier cc-review reviews here are incomplete or carry no usable completion evidence'
+    if own:
+        return ('Reviewing the whole pull request: neither the local record nor a marker says '
+                'what your earlier reviews covered')
+    return 'No earlier review of yours on this pull request'
+
+
 def select_baseline(snapshot):
     if snapshot.get('reviews_complete') is not True:
         return None, 'Review history is incomplete'
+    identity = snapshot['identity']
     entries, duplicate = {}, set()
-    for index, review in enumerate(snapshot.get('reviews', [])):
-        value = parse_completion(review, snapshot['identity'])
+    reviews = snapshot.get('reviews', [])
+    for index, review in enumerate(reviews):
+        value = parse_completion(review, identity)
         if value:
             run = value['run_id']
             if run in entries:
                 duplicate.add(run)
             entries[run] = (value, review.get('submittedAt') or '', index)
-    def rooted(value):
-        seen = set()
-        root = value['root_run_id']
+    # A review known from both sources counts once; when they disagree about it,
+    # neither is trusted.
+    local = snapshot.get('local_reviews') or []
+    for index, review in enumerate(local, len(reviews)):
+        value = local_completion(review, identity)
+        if not value:
+            continue
+        run = value['run_id']
+        known = entries.get(run)
+        if known is None:
+            entries[run] = (value, review['submitted_at'], index)
+        elif any(known[0][key] != value[key] for key in ('head_oid', 'base_oid', 'coverage_key', 'parent_run_id')):
+            duplicate.add(run)
+    def root_of(value):
+        """The first run of the chain, found through the parents; None when it cannot be followed."""
+        seen, roots = set(), set()
         while value['run_id'] not in seen:
             run = value['run_id']
             if run in duplicate or value['coverage_key'] != snapshot['coverage_key']:
-                return False
+                return None
             seen.add(run)
+            if value['root_run_id']:
+                roots.add(value['root_run_id'])
             if value['mode'] == 'full':
-                return run == root
+                return run if roots == {run} else None
             parent = entries.get(value['parent_run_id'])
-            if not parent or parent[0]['root_run_id'] != root:
-                return False
+            if not parent:
+                return None
             value = parent[0]
-        return False
+        return None
     candidates = sorted(entries.values(), key=lambda e: (e[1], e[2]), reverse=True)
     if not candidates:
-        return None, 'No trustworthy completed personal review baseline'
+        return None, _no_baseline_reason(reviews, local, identity['user'])
     latest = candidates[0][0]
     if latest['coverage_key'] != snapshot['coverage_key']:
         return None, 'Effective reviewer coverage or settings changed'
-    if not rooted(latest):
+    root = root_of(latest)
+    if root is None:
         return None, 'Completed coverage chain is missing, incompatible or cyclic'
-    return latest, 'Latest completed personal review'
+    return dict(latest, root_run_id=root), 'Latest completed personal review'
 
 
 def _git(repo, *args, data=None, env=None):
@@ -375,25 +432,37 @@ def completion_marker(scope, run_id, reviewers, verification):
     baseline = scope.get('baseline')
     if mode not in ('full', 'incremental', 'unchanged') or (mode != 'full' and not baseline):
         reasons.append('Completed baseline chain unavailable')
+    follows = mode != 'full' and bool(baseline)
+    evidence = {key: scope.get(key) for key in ('identity', 'head_oid', 'base_oid', 'coverage_key')}
+    evidence.update(run_id=run_id, mode=mode, complete=not reasons,
+                    parent_run_id=baseline['run_id'] if follows else None,
+                    root_run_id=baseline['root_run_id'] if follows else run_id)
     if reasons:
-        return dict(complete=False, marker='', reasons=reasons)
-    evidence = {key: scope[key] for key in ('identity', 'head_oid', 'base_oid', 'coverage_key')}
-    evidence.update(run_id=run_id, mode=mode, complete=True,
-                    parent_run_id=baseline['run_id'] if mode != 'full' else None,
-                    root_run_id=baseline['root_run_id'] if mode != 'full' else run_id)
-    review = dict(author={'login': scope['identity']['user']}, state='COMMENTED',
-                  commit={'oid': scope['head_oid']},
-                  body='<!-- cc-review:run-id:' + run_id + ' -->\n<!-- cc-review-scope:v1 ' + _json(evidence) + ' -->')
-    if parse_completion(review, scope['identity']) is None:
+        # The range of an incomplete review is reported, but never a baseline
+        for key, pattern in (('base_oid', OID), ('coverage_key', KEY)):
+            if not isinstance(evidence[key], str) or not pattern.fullmatch(evidence[key]):
+                evidence[key] = None
+        return dict(complete=False, evidence=evidence, marker=activity.review_line(run_id, evidence), reasons=reasons)
+    line = activity.review_line(run_id, evidence, complete=True)
+    if not _proves(line, evidence):
         raise ValueError('Invalid completion evidence')
-    return dict(complete=True, evidence=evidence, marker='<!-- cc-review-scope:v1 ' + _json(evidence) + ' -->', reasons=[])
+    return dict(complete=True, evidence=evidence, marker=line, reasons=[])
+
+
+def _proves(line, evidence):
+    """True when a review with this line at the evidence's head parses back to the evidence."""
+    review = dict(author={'login': evidence['identity']['user']}, state='COMMENTED',
+                  commit={'oid': evidence['head_oid']}, body=line)
+    parsed = parse_completion(review, evidence['identity'])
+    return parsed is not None and all(parsed[key] == evidence.get(key) for key in (
+        'run_id', 'head_oid', 'base_oid', 'coverage_key', 'parent_run_id'))
 
 
 def refresh_completion(candidate, snapshot, outcomes):
     """Recheck prepared verification against freshly collected conversations."""
     scope = candidate['scope']
     if snapshot.get('identity') != scope.get('identity') or snapshot.get('head_oid') != scope.get('head_oid'):
-        return dict(complete=False, marker='', reasons=['Publication identity or head changed'])
+        return dict(complete=False, reasons=['Publication identity or head changed'])
     targets = verification_targets(snapshot)
     resolved = {t.get('id') for t in snapshot['threads'] if t.get('isResolved') is True
                 and activity.owned_root(activity.root_comment(t), scope['identity']['user'])}
@@ -402,25 +471,53 @@ def refresh_completion(candidate, snapshot, outcomes):
     return completion_marker(scope, candidate['run_id'], candidate['reviewers'], verification)
 
 
+def _belongs(evidence, identity, run_id, head_oid):
+    return (isinstance(evidence, dict) and evidence.get('identity') == identity
+            and evidence.get('run_id') == run_id and evidence.get('head_oid') == head_oid)
+
+
 def publication_marker(completion, identity, run_id, head_oid):
     """Validate a saved completion artifact against the actual posted identity."""
     _identity(identity)
+    evidence = completion.get('evidence')
     if completion.get('complete') is not True:
-        return dict(complete=False, marker='<!-- cc-review-incomplete:v1 -->')
-    marker = completion.get('marker')
-    if not isinstance(marker, str):
-        raise ValueError('Completion marker is missing')
-    review = dict(author={'login': identity['user']}, state='COMMENTED', commit={'oid': head_oid},
-                  body='<!-- cc-review:run-id:' + run_id + ' -->\n' + marker)
-    evidence = parse_completion(review, identity)
-    if evidence is None or evidence != completion.get('evidence'):
+        usable = evidence if _belongs(evidence, identity, run_id, head_oid) else None
+        return dict(complete=False, marker=activity.review_line(run_id, usable))
+    if not _belongs(evidence, identity, run_id, head_oid):
         raise ValueError('Completion artifact does not match the published PR, run or head')
-    return dict(complete=True, marker=marker)
+    line = activity.review_line(run_id, evidence, complete=True)
+    if not _proves(line, evidence):
+        raise ValueError('Completion artifact holds no valid evidence')
+    return dict(complete=True, marker=line)
+
+
+def review_record(value):
+    """The ReviewRecord of a posted review. Evidence that does not belong to exactly this
+    pull request, run and head is not trusted: the review is then recorded as incomplete."""
+    identity, run_id, head = _identity(value['identity']), value['run_id'], value['head_oid']
+    completion = value.get('completion') or {}
+    evidence = completion.get('evidence')
+    usable = evidence if _belongs(evidence, identity, run_id, head) else {}
+    complete = (completion.get('complete') is True and bool(usable)
+                and _proves(activity.review_line(run_id, usable, complete=True), usable))
+    return dict(review_id=str(value['review_id']), run_id=run_id, root_run_id=usable.get('root_run_id'),
+                parent_run_id=usable.get('parent_run_id'), base_oid=usable.get('base_oid'), head_oid=head,
+                coverage_key=usable.get('coverage_key'), complete=complete,
+                submitted_at=value['submitted_at'], mode=value['posting_mode'])
+
+
+def _record(identity):
+    """The local record of the identity; a damaged one is reported and treated as empty."""
+    record = local_record.open_record(identity['host'], identity['repository'], identity['user'])
+    record.lock_wait = local_record.LOCK_WAIT
+    if record.warning:
+        print('Warning: ' + record.warning, file=sys.stderr)
+    return record
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['prepare', 'targets', 'reconcile', 'filter', 'marker', 'coverage', 'publication', 'refresh'])
+    parser.add_argument('command', choices=['prepare', 'targets', 'reconcile', 'filter', 'marker', 'coverage', 'publication', 'refresh', 'record'])
     parser.add_argument('--input', required=True)
     parser.add_argument('--repo', default='.')
     parser.add_argument('--output')
@@ -430,6 +527,8 @@ def main():
         if args.command == 'prepare':
             if not args.output:
                 raise ValueError('prepare requires --output')
+            identity = _identity(snapshot.get('identity'))
+            snapshot['local_reviews'] = _record(identity).reviews(identity['pr'])
             result = plan_scope(Path(args.repo), snapshot)
             directory = Path(args.output)
             directory.mkdir(parents=True, exist_ok=True)
@@ -446,12 +545,15 @@ def main():
             result = completion_marker(snapshot['scope'], snapshot['run_id'], snapshot['reviewers'], snapshot['verification'])
         elif args.command == 'publication':
             result = publication_marker(snapshot['completion'], snapshot['identity'], snapshot['run_id'], snapshot['head_oid'])
+        elif args.command == 'record':
+            entry = review_record(snapshot)
+            result = _record(snapshot['identity']).put_review(snapshot['identity']['pr'], entry)
         elif args.command == 'refresh':
             result = refresh_completion(snapshot['candidate'], snapshot['threads_snapshot'], snapshot['outcomes'])
         else:
             result = dict(coverage_key=coverage_key(snapshot['reviewers'], snapshot['settings'], snapshot['context_files']))
         print(_json(result))
-    except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+    except (ValueError, local_record.RecordBusy, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, 'Error: ' + str(error) + '\n')
 
 

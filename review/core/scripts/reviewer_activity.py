@@ -203,6 +203,47 @@ def _without_fenced_code(body):
     return "\n".join(lines)
 
 
+# The one hidden line of a review in marker mode (the last line of Review Details).
+# Without its fields it is the bare run marker of earlier versions, or a review whose
+# range could not be determined.
+REVIEW_LINE = re.compile(r"<!-- cc-review:run-id:([^\s<>]{1,256})"
+                         r"(?: base=([0-9a-f]{40}(?:[0-9a-f]{24})?) cov=([0-9a-f]{64}) parent=([^\s<>]{1,256}))?"
+                         r"( incomplete)? -->[ \t]*")
+OLD_INCOMPLETE = re.compile(r"(?m)^<!-- cc-review-incomplete:v1 -->[ \t]*$")
+
+
+def review_line(run_id, evidence=None, complete=False):
+    """Render the review line; evidence holds base_oid, coverage_key and parent_run_id."""
+    fields = ""
+    evidence = evidence or {}
+    if evidence.get("base_oid") and evidence.get("coverage_key"):
+        fields = " base={} cov={} parent={}".format(evidence["base_oid"], evidence["coverage_key"],
+                                                    evidence.get("parent_run_id") or "-")
+    line = "<!-- cc-review:run-id:" + run_id + fields + ("" if complete and fields else " incomplete") + " -->"
+    if not REVIEW_LINE.fullmatch(line):
+        raise ValueError("invalid run ID or review range for the review line")
+    return line
+
+
+def review_marker(body):
+    """The review line of a review body, new or old form, or None.
+
+    Returns {run_id, base_oid, coverage_key, parent_run_id, incomplete, count}. Lines in
+    fenced code, quotes or indented text are not evidence. count tells a reader that needs
+    exactly one line whether there are more.
+    """
+    if not isinstance(body, str):
+        return None
+    text = _without_fenced_code(body)
+    found = [m for m in (REVIEW_LINE.fullmatch(line) for line in text.splitlines()) if m]
+    if not found:
+        return None
+    run, base, coverage, parent, incomplete = found[0].groups()
+    return {"run_id": run, "base_oid": base, "coverage_key": coverage,
+            "parent_run_id": None if parent in (None, "-") else parent,
+            "incomplete": bool(incomplete) or bool(OLD_INCOMPLETE.search(text)), "count": len(found)}
+
+
 def owned_root(root, user):
     if not isinstance(root, dict) or author(root) != user or not isinstance(root.get("body"), str):
         return False

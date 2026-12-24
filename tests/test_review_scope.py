@@ -91,6 +91,119 @@ class ScopeTests(unittest.TestCase):
         self.assertNotIn('+value_2 = 20', result['diff'])
         self.assertEqual([[3, 3]], result['changes']['app.py'])
 
+    def line(self, run='first', parent=None, head=None, coverage=KEY, incomplete=False, time='2026-10-28T09:00:00Z',
+             user='me', base=None):
+        """A review with the one-line marker of marker mode."""
+        return dict(author={'login': user}, commit={'oid': head or self.old}, state='COMMENTED', submittedAt=time,
+                    body='## cc-review Summary\n\n<!-- cc-review:run-id:%s base=%s cov=%s parent=%s%s -->' % (
+                        run, base or self.base, coverage, parent or '-', ' incomplete' if incomplete else ''))
+
+    def local(self, run='first', parent=None, root='', head=None, coverage=KEY, complete=True,
+              time='2026-10-28T09:00:00Z', number='1'):
+        """A ReviewRecord of the local record."""
+        return dict(review_id=number, run_id=run, root_run_id=root or (None if parent else run), parent_run_id=parent,
+                    base_oid=self.base, head_oid=head or self.old, coverage_key=coverage, complete=complete,
+                    submitted_at=time, mode='marker-free')
+
+    def grow(self, line, value):
+        self.replace('app.py', 'value_%d = %d' % (line, line), 'value_%d = %d' % (line, value))
+        return self.commit('change line %d' % line)
+
+    def test_new_line_parses_and_the_old_form_still_does(self):
+        value = scope.parse_completion(self.line(), IDENTITY)
+        self.assertEqual((self.base, KEY, None, 'first', self.old, 'full', 'first'),
+                         tuple(value[k] for k in ('base_oid', 'coverage_key', 'parent_run_id', 'run_id', 'head_oid',
+                                                  'mode', 'root_run_id')))
+        self.assertEqual(IDENTITY, value['identity'])
+        value = scope.parse_completion(self.line('second', 'first'), IDENTITY)
+        self.assertEqual(('first', None, 'incremental'),
+                         (value['parent_run_id'], value['root_run_id'], value['mode']))
+        self.assertIsNone(scope.parse_completion(self.line(incomplete=True), IDENTITY))
+        self.assertIsNone(scope.parse_completion(self.line(user='other'), IDENTITY))
+        self.assertEqual('first', scope.parse_completion(self.review(), IDENTITY)['run_id'])
+        crlf = self.line()
+        crlf['body'] = crlf['body'].replace('\n', '\r\n') + '\r\n'
+        self.assertEqual('first', scope.parse_completion(crlf, IDENTITY)['run_id'])
+        for wrap in (lambda b: '```\n' + b + '\n```', lambda b: '> ' + b.replace('\n', '\n> '),
+                     lambda b: b + '\n' + b.splitlines()[-1]):
+            review = self.line()
+            review['body'] = wrap(review['body'])
+            self.assertIsNone(scope.parse_completion(review, IDENTITY))
+
+    def test_root_is_found_through_the_parents_of_either_source(self):
+        second = self.grow(3, 30)
+        third = self.grow(4, 40)
+        newest = self.line('third', 'second', head=third, time='2026-10-28T11:00:00Z')
+        middle = self.line('second', 'first', head=second, time='2026-10-28T10:00:00Z')
+        self.grow(5, 50)
+        for first in (self.line(), self.review()):
+            result = self.plan(reviews=[first, middle, newest])
+            self.assertEqual('incremental', result['mode'], result['reason'])
+            self.assertEqual(('third', 'first'), (result['baseline']['run_id'], result['baseline']['root_run_id']))
+            self.assertEqual({'app.py': [[5, 5]]}, result['changes'])
+        # The middle and first reviews were marker-free: only the local record knows them.
+        local = [self.local(), self.local('second', 'first', 'first', second, time='2026-10-28T10:00:00Z', number='2')]
+        result = self.plan(reviews=[newest], local_reviews=local)
+        self.assertEqual(('incremental', 'first'), (result['mode'], result['baseline']['root_run_id']))
+        # A chain that cannot be followed makes the baseline untrusted.
+        result = self.plan(reviews=[self.line(), newest])
+        self.assertEqual(('full', None), (result['mode'], result['baseline']))
+        self.assertIn('chain', result['reason'])
+
+    def test_the_most_recent_review_of_either_source_wins(self):
+        second = self.grow(3, 30)
+        self.grow(4, 40)
+        for reviews, local, run in (
+                ([self.line()], [self.local('second', head=second, time='2026-10-28T10:00:00Z')], 'second'),
+                ([self.line('second', head=second, time='2026-10-28T10:00:00Z')], [self.local()], 'second'),
+                ([], [self.local()], 'first'),
+                ([self.line()], [self.local()], 'first')):
+            result = self.plan(reviews=reviews, local_reviews=local)
+            self.assertEqual(('incremental', run), (result['mode'], (result['baseline'] or {}).get('run_id')))
+        conflict = self.plan(reviews=[self.line()], local_reviews=[self.local(head=second)])
+        self.assertEqual('full', conflict['mode'])
+        self.assertEqual('full', self.plan(reviews=[], local_reviews=[self.local(complete=False)])['mode'])
+
+    def test_a_follow_up_without_record_and_marker_is_full_and_says_why(self):
+        marker_free = self.line()
+        marker_free['body'] = '## cc-review Summary'
+        result = self.plan(reviews=[marker_free])
+        self.assertEqual('full', result['mode'])
+        self.assertIn('neither the local record nor a marker', result['reason'])
+        self.assertEqual('No earlier review of yours on this pull request', self.plan(reviews=[])['reason'])
+        self.assertIn('incomplete', self.plan(reviews=[self.line(incomplete=True)])['reason'])
+
+    def test_prepare_reads_and_record_writes_the_local_record(self):
+        script = Path(scope.__file__)
+        env = dict(os.environ, CC_REVIEW_RECORD_FILE=str(self.repo.parent / (self.repo.name + '-record.json')))
+        self.addCleanup(lambda: [p.unlink() for p in self.repo.parent.glob(self.repo.name + '-record*')])
+        inputs = self.repo.parent / (self.repo.name + '-record-input.json')
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+
+        def run(command, value, *args):
+            inputs.write_text(json.dumps(value))
+            proc = subprocess.run([sys.executable, '-B', str(script), command, '--input', str(inputs), *args],
+                                  capture_output=True, text=True, env=env)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            return json.loads(proc.stdout)
+
+        head = self.old
+        completion = dict(complete=True, evidence=dict(identity=IDENTITY, run_id='first', head_oid=head, mode='full',
+                          base_oid=self.base, coverage_key=KEY, complete=True, parent_run_id=None, root_run_id='first'))
+        posted = dict(completion=completion, identity=IDENTITY, run_id='first', head_oid=head, review_id='1001',
+                      submitted_at='2026-10-28T09:00:00Z', posting_mode='marker-free')
+        self.assertEqual(self.local(number='1001'), run('record', posted))
+        self.grow(3, 30)
+        prepare = ('--repo', str(self.repo), '--output', out.name)
+        result = run('prepare', self.snapshot(reviews=[]), *prepare)
+        self.assertEqual(('incremental', 'first'), (result['mode'], result['baseline']['run_id']))
+        # Evidence that does not belong to the posted review is no baseline.
+        stored = run('record', dict(posted, review_id='1002', run_id='other', submitted_at='2026-10-28T10:00:00Z'))
+        self.assertFalse(stored['complete'])
+        stored = run('record', dict(posted, review_id='1003', run_id='third', completion=None))
+        self.assertFalse(stored['complete'])
+
     def test_incompatible_coverage_and_broken_chain_use_full(self):
         for review in (self.review(coverage_key='b' * 64),
                        self.review(run='second', mode='incremental', parent='missing', root='first'),
@@ -410,14 +523,15 @@ class VerificationTests(unittest.TestCase):
         result = scope.completion_marker(full, 'new', reviewers, verified)
         self.assertTrue(result['complete'])
         review = dict(author={'login': 'me'}, state='COMMENTED', commit={'oid': self.head},
-                      body='<!-- cc-review:run-id:new -->\n' + result['marker'])
+                      body='cc-review found nothing.\n\n' + result['marker'])
         self.assertEqual(self.head, scope.parse_completion(review, IDENTITY)['head_oid'])
         for plan, results, verification in ((self.plan(clean=False), reviewers, verified),
                 (full, [dict(reviewers[0], status='failed')], verified),
                 (full, reviewers, dict(verified, complete=False))):
             result = scope.completion_marker(plan, 'new', results, verification)
             self.assertFalse(result['complete'])
-            self.assertEqual('', result['marker'])
+            self.assertTrue(result['marker'].endswith(' incomplete -->'), result['marker'])
+            self.assertIsNone(scope.parse_completion(dict(review, body=result['marker']), IDENTITY))
 
     def test_completion_rejects_verification_for_another_head_or_identity(self):
         verified = scope.reconcile_verifications(self.batch, [self.outcome()])
@@ -448,6 +562,14 @@ class VerificationTests(unittest.TestCase):
                          reviewers=[dict(name='correctness',required=True,status='ok',actual_scope='full')])
         result = scope.refresh_completion(candidate, self.snapshot, [self.outcome()])
         self.assertTrue(result['complete'])
+        published = scope.publication_marker(result, IDENTITY, 'new', self.head)
+        self.assertEqual((True, '<!-- cc-review:run-id:new base=%s cov=%s parent=- -->' % (
+            result['evidence']['base_oid'], result['evidence']['coverage_key'])),
+            (published['complete'], published['marker']))
+        with self.assertRaises(ValueError):
+            scope.publication_marker(result, IDENTITY, 'other', self.head)
+        self.assertEqual('<!-- cc-review:run-id:new incomplete -->',
+                         scope.publication_marker({'complete': False}, IDENTITY, 'new', self.head)['marker'])
         self.thread['comments']['nodes'][1]['body'] = 'New author reply after preparation'
         self.assertFalse(scope.refresh_completion(candidate, self.snapshot, [self.outcome()])['complete'])
 
