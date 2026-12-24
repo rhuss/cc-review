@@ -300,7 +300,7 @@ do_review() {
   [ "$mode" != search ] || check_query "$query"
   selection_context
 
-  local requested reviewed candidates
+  local requested reviewed candidates recorded err
   requested=$(tmpfile); reviewed=$(tmpfile); candidates=$(tmpfile)
   case "$mode" in
     all-open)
@@ -329,18 +329,30 @@ do_review() {
   # The hosting service drops a direct request once the user reviewed, so PRs
   # with a cc-review review by the user at an older head come back as
   # re-reviews (FR-004); on the user's own PR such a marker does not count,
-  # as for reviewed_at_head
+  # as for reviewed_at_head. A marker-free review is known from the local record
   gh_json "$reviewed" gh pr list --state open --search "reviewed-by:@me" --limit "$LIST_CAP" --json "$PR_FIELDS"
   warn_cap "$requested"
   warn_cap "$reviewed"
   refetch_truncated_reviews "$requested"
   refetch_truncated_reviews "$reviewed"
-  jq -s --arg user "$user" --arg marker "$MARKER" '
-    (.[1] | map(select(.headRefOid as $h |
-      (.author.login != $user and any(.reviews[]?; .author.login == $user
+  recorded=$(tmpfile); err=$(tmpfile)
+  if ! python3 -B "$SCRIPT_DIR/local_record.py" show --repo "$BULK_REPOSITORY" --user "$user" \
+      --host "$BULK_HOST" > "$recorded" 2>"$err"; then
+    selection_warning "the local record could not be read: $(tail -n 1 "$err")"
+    printf '{}\n' > "$recorded"
+  fi
+  jq -s --arg user "$user" --arg marker "$MARKER" --slurpfile recorded "$recorded" '
+    # An interrupted review counts as a candidate too; the assessment decides
+    ($recorded[0].reviews // {}) as $local
+    | [($recorded[0].attempts // {})[] | select(.surface == "review") | {item, head_oid: .target}] as $open
+    | (.[1] | map(select(.headRefOid as $h | "pr/\(.number)" as $item
+      | (($local[.number | tostring] // []) + [$open[] | select(.item == $item)]) as $own |
+      (.author.login != $user and any($own[]; .head_oid != $h))
+      or any($own[]; .complete == false)
+      or (.author.login != $user and any(.reviews[]?; .author.login == $user
         and ((.body // "") | contains($marker)) and .commit.oid != $h))
       or any(.reviews[]?; .author.login == $user and ((.body // "") | contains($marker))
-        and ((.body // "") | contains("<!-- cc-review-incomplete:v1 -->")))))) as $rereview
+        and ((.body // "") | test("<!-- cc-review-incomplete:v1 -->|<!-- cc-review:run-id:[^\n<>]* incomplete -->")))))) as $rereview
     | (.[0] | map(. + {reasons:["review_requested"]}))
       + ($rereview | map(. + {reasons:["reviewed"]})) | unique_by(.number)' "$requested" "$reviewed" > "$candidates"
   classify "$candidates" "$user" "$limit"
@@ -374,10 +386,10 @@ REVIEWER_QUERY='query BulkActionContext($owner: String!, $repo: String!, $number
     reviewThreads(last:20) { totalCount pageInfo { hasNextPage hasPreviousPage } nodes {
       id isResolved path line
       rootComment: comments(first: 1) { nodes { id databaseId body updatedAt author { login __typename }
-        originalCommit { oid } pullRequestReview { body author { login } commit { oid } } } }
+        originalCommit { oid } pullRequestReview { databaseId body author { login } commit { oid } } } }
       comments(last: 10) { totalCount pageInfo { hasNextPage hasPreviousPage } nodes {
         id databaseId body updatedAt author { login __typename } originalCommit { oid }
-        pullRequestReview { body author { login } commit { oid } }
+        pullRequestReview { databaseId body author { login } commit { oid } }
       } }
     } }
   } }

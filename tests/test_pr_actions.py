@@ -29,6 +29,12 @@ def thread(tid="T1"):
 IDENTITY = {"host": "github.com", "repository": "acme/widget", "user": "me", "pr": 7}
 
 
+def activity_marker(a, identity, activity, reply_body=""):
+    """The hidden line that earlier versions appended to a reviewer reply."""
+    return "<!-- cc-review-activity:v1 " + a._json({"identity": identity, "activity": activity,
+                                                    "reply_digest": a._hash(reply_body)}) + " -->"
+
+
 def write_record(path, tid):
     os.environ["CC_REVIEW_REVIEWER_STATE_FILE"] = path
     module = importlib.import_module("reviewer_activity")
@@ -43,7 +49,8 @@ class ActivityTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "state" / "cache.json"
-        patcher = mock.patch.dict(os.environ, CC_REVIEW_REVIEWER_STATE_FILE=str(self.path))
+        patcher = mock.patch.dict(os.environ, CC_REVIEW_REVIEWER_STATE_FILE=str(self.path),
+                                  CC_REVIEW_RECORD_FILE=str(self.path.parent / "record.json"))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -87,7 +94,7 @@ class ActivityTests(unittest.TestCase):
     def test_marker_is_bounded_unquoted_and_owned(self):
         t = thread()
         activity = self.a.fingerprint(t, "head", "me")
-        marker = self.a.activity_marker(IDENTITY, activity, "")
+        marker = activity_marker(self.a, IDENTITY, activity, "")
         self.assertEqual(activity, self.a.parse_activity_marker(marker)["activity"])
         for body in ("> " + marker, "`" + marker + "`", marker + "\n" + marker,
                      "<!-- cc-review-activity:v1 {} -->", "```\n" + marker + "\n```"):
@@ -99,11 +106,74 @@ class ActivityTests(unittest.TestCase):
             changed["comments"]["totalCount"] += 1
             self.assertEqual(unchanged, activity == self.a.fingerprint(changed, "head", "me"))
 
+    def conversation(self, *replies):
+        t = thread()
+        for number, author, body in replies:
+            t["comments"]["nodes"].append({"id": "N%d" % number, "databaseId": number, "author": {"login": author},
+                                           "body": body, "updatedAt": "2026-10-22T00:00:00Z"})
+            t["comments"]["totalCount"] += 1
+        return t
+
+    def record_reply(self, number, body):
+        import local_record
+        record = local_record.open_record("github.com", "acme/widget", "me")
+        attempt = record.begin("pr/7", "thread-reply", body, target="101", command="triage", run_id="r%d" % number, mode="markers")
+        record.finish(attempt, post_id=number, url="u")
+
+    def test_recorded_own_reply_is_not_part_of_the_conversation(self):
+        before = self.a.fingerprint(thread(), "head", "me", IDENTITY)
+        answered = self.conversation((777, "me", "Verified."))
+        self.assertNotEqual(before, self.a.fingerprint(answered, "head", "me", IDENTITY))
+        self.record_reply(777, "Verified.")
+        self.assertEqual(before, self.a.fingerprint(answered, "head", "me", IDENTITY))
+        # The user rewrote the reply, or somebody else answered: assess again
+        self.assertNotEqual(before, self.a.fingerprint(self.conversation((777, "me", "Not fixed.")), "head", "me", IDENTITY))
+        self.assertNotEqual(before, self.a.fingerprint(self.conversation((777, "other", "Verified.")), "head", "me", IDENTITY))
+        later = self.conversation((777, "me", "Verified."), (778, "alice", "Why?"))
+        second = self.a.fingerprint(later, "head", "me", IDENTITY)
+        self.assertNotEqual(before, second)
+        self.record_reply(779, "Because.")
+        self.assertEqual(second, self.a.fingerprint(self.conversation(
+            (777, "me", "Verified."), (778, "alice", "Why?"), (779, "me", "Because.")), "head", "me", IDENTITY))
+
+    def test_reply_ids_of_the_activity_cache_are_enough(self):
+        before = self.a.fingerprint(thread(), "head", "me", IDENTITY)
+        outcome = {"status": "still-present", "completed": True, "reply_id": 777}
+        self.a.record_activity("github.com", "acme/widget", "me", 7, before, outcome)
+        first = self.conversation((777, "me", "Still open."))
+        self.assertEqual(before, self.a.fingerprint(first, "head", "me", IDENTITY))
+        self.assertEqual(777, self.a.matching_activity_reply(first, IDENTITY, before))
+        # A second exchange keeps the first reply out as well
+        later = self.conversation((777, "me", "Still open."), (778, "alice", "Now?"))
+        second = self.a.fingerprint(later, "head", "me", IDENTITY)
+        self.a.record_activity("github.com", "acme/widget", "me", 7, second, dict(outcome, reply_id=779))
+        self.assertEqual(second, self.a.fingerprint(self.conversation(
+            (777, "me", "Still open."), (778, "alice", "Now?"), (779, "me", "Yes.")), "head", "me", IDENTITY))
+
+    def test_triage_falls_back_to_authorship_without_a_recorded_review(self):
+        import local_record
+        t = thread()
+        t["root"]["body"] = "An edited finding without its source line."
+        t["root"]["pullRequestReview"] = {"databaseId": 55, "author": {"login": "me"}, "body": "Summary"}
+        self.assertIsNone(self.a.fingerprint(t, "head", "me", IDENTITY))
+        self.assertIsNotNone(self.a.fingerprint(t, "head", "me", IDENTITY, by_author=True))
+        self.assertIsNone(self.a.fingerprint(t, "head", "alice", dict(IDENTITY, user="alice"), by_author=True))
+        review = dict(run_id="r", root_run_id=None, parent_run_id=None, base_oid=None, head_oid="a" * 40,
+                      coverage_key=None, complete=False, submitted_at="2026-12-24T08:00:00Z", mode="marker-free")
+        record = local_record.open_record("github.com", "acme/widget", "me")
+        record.put_review(7, dict(review, review_id="54"))
+        self.assertIsNone(self.a.fingerprint(t, "head", "me", IDENTITY, by_author=True))
+        record.put_review(7, dict(review, review_id="55"))
+        self.assertIsNotNone(self.a.fingerprint(t, "head", "me", IDENTITY))
+
+    def test_no_code_writes_the_activity_marker(self):
+        self.assertFalse(hasattr(self.a, "activity_marker"))
+
     def test_real_marker_after_code_block_is_not_a_quoted_example(self):
         t = thread()
         current = self.a.fingerprint(t, "head", "me")
         body_text = "Fix confirmed:\n```python\nassert valid\n```\n\n<!-- cc-review-triage -->"
-        marker = self.a.activity_marker(IDENTITY, current, body_text)
+        marker = activity_marker(self.a, IDENTITY, current, body_text)
         body = "Fix confirmed:\n```python\nassert valid\n```\n\n<!-- cc-review-triage -->\n" + marker
         self.assertIsNotNone(self.a.parse_activity_marker(body))
         for quoted in ("```html\n" + marker + "\n```", "> " + marker,
@@ -284,6 +354,92 @@ class AssessmentTests(unittest.TestCase):
         self.assertTrue(self.assess(value, force_full=True)['review']['eligible'])
         value['reviews'][0]['body'] += '\n<!-- cc-review-incomplete:v1 -->'
         self.assertFalse(self.assess(value)['review']['exclusion'] == 'reviewed-at-head')
+
+    def test_new_review_line_is_recognized_like_the_old_markers(self):
+        line = "Review\n\n<!-- cc-review:run-id:r base=" + "b" * 40 + " cov=" + "c" * 64 + " parent=-{} -->"
+        for head, flag, eligible, exclusion, kind in (
+                ("head", "", False, "reviewed-at-head", "reviewed-at-head"),
+                ("old", "", True, None, "changed-head"),
+                ("head", " incomplete", True, None, "incomplete-review")):
+            value = pr()
+            value["reviews"] = [{"author": {"login": "me"}, "body": line.format(flag), "commit": {"oid": head},
+                                 "submittedAt": "2026-10-28T10:00:00Z"}]
+            review = self.assess(value)["review"]
+            self.assertEqual((eligible, exclusion, kind),
+                             (review["eligible"], review["exclusion"], review["evidence"][0]["kind"]))
+
+    def record(self, number="900", head="head", complete=True, run="run-1", time="2026-10-28T10:00:00Z"):
+        return dict(review_id=number, run_id=run, root_run_id=run, parent_run_id=None, base_oid="b" * 40,
+                    head_oid=head * 10 if head != "head" else "d" * 40, coverage_key="c" * 64, complete=complete,
+                    submitted_at=time, mode="marker-free")
+
+    def test_a_locally_recorded_review_counts_as_a_cc_review_review(self):
+        plain = {"author": {"login": "me"}, "body": "## cc-review Summary", "commit": {"oid": "d" * 40},
+                 "submittedAt": "2026-10-28T10:00:00Z"}
+        for recorded, exclusion, kind in (
+                ([], "not-requested", None),
+                ([self.record()], "reviewed-at-head", "reviewed-at-head"),
+                ([self.record(head="0123")], None, "changed-head"),
+                ([self.record(), self.record("901", complete=False, run="run-2", time="2026-10-28T11:00:00Z")],
+                 None, "incomplete-review")):
+            value = pr()
+            value.update(head_oid="d" * 40, reviews=[plain])
+            self.p.add_recorded_reviews(value, recorded)
+            review = self.assess(value)["review"]
+            self.assertEqual(exclusion, review["exclusion"])
+            self.assertEqual(kind, (review["evidence"] or [{}])[0].get("kind"))
+
+    def test_select_reads_the_local_record(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(os.environ, CC_REVIEW_RECORD_FILE=temp + "/record.json",
+                       CC_REVIEW_REVIEWER_STATE_FILE=temp + "/state.json")
+            Path(temp, "review.json").write_text(json.dumps(self.record()))
+            subprocess.run([sys.executable, "-B", str(SCRIPTS / "local_record.py"), "put-review", "--repo", "acme/widget",
+                            "--user", "me", "--pr", "7", "--review-file", temp + "/review.json"],
+                           check=True, env=env, capture_output=True)
+            value = dict(pr(), head_oid="d" * 40)
+            out = subprocess.run([sys.executable, "-B", str(SCRIPTS / "pr_actions.py"), "select", "--source", "canonical",
+                                  "--repo", "acme/widget", "--user", "me", "--host", "github.com", "--review-mode",
+                                  "all-open", "--action", "review", "--limit", "5"], input=json.dumps([value]),
+                                 check=True, env=env, capture_output=True, text=True)
+            self.assertEqual("reviewed-at-head", json.loads(out.stdout)["excluded"][0]["reason"])
+
+    def test_owned_root_accepts_every_source_footer_a_review_writes(self):
+        # Without a marker and without the record only the footer is left, for
+        # example on a second machine.
+        def owned(footer, login="me"):
+            root = dict(thread()["root"], body="Unsafe access.\n\n" + footer, author={"login": login})
+            return self.a.owned_root(root, "me", IDENTITY)
+        for footer in ("_Source: correctness agent_", "_Source: codex (also flagged by: security agent)_",
+                       "_Source: correctness agent (also flagged by: architecture agent, codex, coderabbit)_"):
+            self.assertTrue(owned(footer), footer)
+            self.assertFalse(owned(footer, "other"), footer)
+        for footer in ("_Source: cc-review unattended run", "_Source: codex (see: my notes)_",
+                       "_Source: codex (also flagged by: )_", "See _Source: codex (also flagged by: gator)_"):
+            self.assertFalse(owned(footer), footer)
+
+    def test_owned_root_accepts_the_new_line_and_a_recorded_review(self):
+        root = dict(thread()["root"], body="Edited, without a footer")
+        line = "<!-- cc-review:run-id:r base=" + "b" * 40 + " cov=" + "c" * 64 + " parent=- incomplete -->"
+        root["pullRequestReview"] = {"databaseId": 900, "author": {"login": "me"}, "body": "Text"}
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.dict(os.environ, CC_REVIEW_RECORD_FILE=temp + "/record.json"):
+            self.assertFalse(self.a.owned_root(root, "me", IDENTITY))
+            import local_record
+            local_record.open_record("github.com", "acme/widget", "me").put_review(7, self.record())
+            self.assertTrue(self.a.owned_root(root, "me", IDENTITY))
+            self.assertFalse(self.a.owned_root(root, "me"))
+            self.assertFalse(self.a.owned_root(root, "me", dict(IDENTITY, pr=8)))
+            foreign = dict(root, pullRequestReview=dict(root["pullRequestReview"], author={"login": "alice"}))
+            self.assertFalse(self.a.owned_root(foreign, "me", IDENTITY))
+            t = thread()
+            t["root"] = root
+            t["comments"]["nodes"][0] = root
+            self.assertIsNotNone(self.a.fingerprint(t, "head", "me", IDENTITY))
+            value = dict(pr(), threads=[t])
+            self.assertTrue(self.assess(value)["triage"]["eligible"])
+        root["pullRequestReview"]["body"] = "Text\n\n" + line
+        self.assertTrue(self.a.owned_root(root, "me"))
 
     def test_incomplete_personal_attempt_remains_work_after_request_is_cleared(self):
         value = pr()
@@ -489,7 +645,7 @@ class NormalizationCLITests(unittest.TestCase):
     def test_exact_activity_marker_recovers_only_matching_authenticated_reply(self):
         activity = self.a.fingerprint(thread(), "head", "me")
         conversation = thread()
-        marker = self.a.activity_marker(IDENTITY, activity, "Verified.")
+        marker = activity_marker(self.a, IDENTITY, activity, "Verified.")
         reply = {"id": "reply-node", "databaseId": 777, "author": {"login": "me"},
                  "body": "Verified.", "updatedAt": "2026-10-22T00:00:00Z"}
         reply["body"] += "\n\n" + marker
@@ -515,7 +671,7 @@ class NormalizationCLITests(unittest.TestCase):
         reply["author"] = {"login": "me"}
         wrong_activity = dict(activity, head_oid="different-head")
         wrong_activity["activity_key"] = self.a._hash(["me", {k: v for k, v in wrong_activity.items() if k != "activity_key"}])
-        reply["body"] = "Verified.\n\n" + self.a.activity_marker(IDENTITY, wrong_activity, "Verified.")
+        reply["body"] = "Verified.\n\n" + activity_marker(self.a, IDENTITY, wrong_activity, "Verified.")
         conversation["comments"]["totalCount"] = 3
         self.assertNotEqual(activity, self.a.fingerprint(conversation, "head", "me", IDENTITY))
 

@@ -117,7 +117,7 @@ review --pr 42 --full
 review --bulk --full
 ```
 
-First reviews, legacy run markers without explicit completion evidence, changed reviewer coverage/settings and unavailable or unreliable comparison history trigger an explained full review. A completed no-findings review can become a baseline after approved publication; a local-only run, missing verification, failed required reviewer or dirty/unpinned PR checkout cannot create pinned completion evidence. Unresolved findings do not by themselves make a review incomplete.
+First reviews, earlier reviews whose range neither the local record nor a marker names, changed reviewer coverage/settings and unavailable or unreliable comparison history trigger an explained full review. A completed no-findings review can become a baseline after approved publication; a local-only run, missing verification, failed required reviewer or dirty/unpinned PR checkout cannot create pinned completion evidence. Unresolved findings do not by themselves make a review incomplete.
 
 A proven rebase-only update requires no new code review or review post. Pending thread work remains independent. A renewed review request receives verification and an unchanged-contribution acknowledgment rather than an automatic full review. Substantive conflict resolutions and additional changes are reviewed; uncertain equivalence triggers full fallback.
 
@@ -131,7 +131,7 @@ Use `/inbox --type pr` to see open PRs and whether your next action is review, t
 
 Inbox collection is bounded to 100 discoveries per reason, 20 activity entries, and 10 replies per displayed thread. The report shows when those limits or service errors leave coverage incomplete. Draft PRs can appear in the inbox and remain eligible for triage; ordinary bulk review skips drafts.
 
-The inbox reads reviewer activity from `$XDG_STATE_HOME/cc-review/reviewer-activity/`, or `~/.local/state/cc-review/reviewer-activity/` by default. It does not create or update this cache. The existing author triage state remains at `.cc-review/.triage-state.json`.
+The inbox reads reviewer activity from `$XDG_STATE_HOME/cc-review/reviewer-activity/`, or `~/.local/state/cc-review/reviewer-activity/` by default. It does not create or update this cache. Handled author triage threads are kept in the local record under `$XDG_STATE_HOME/cc-review/records/`.
 
 ## Configuration
 
@@ -232,7 +232,7 @@ Human comments are presented for interactive review. Out-of-scope ideas can be c
 
 ### Triage State
 
-Author triage tracks handled comments in `.cc-review/.triage-state.json` (git-ignored by default). Reviewer follow-up outcomes are stored per account under `$XDG_STATE_HOME/cc-review/reviewer-activity/`, or `~/.local/state/cc-review/reviewer-activity/` by default. Exact thread, root, head, and conversation activity prevent duplicate replies or resolutions across triage and review; a new head or reply makes the activity eligible again. Questions, deferred work, and incomplete verification remain visible and are not marked handled.
+Author triage tracks handled comments in the local record under `$XDG_STATE_HOME/cc-review/records/` (`~/.local/state/cc-review/records/` by default); a `.cc-review/.triage-state.json` of an earlier version is read once. Reviewer follow-up outcomes are stored per account under `$XDG_STATE_HOME/cc-review/reviewer-activity/`, or `~/.local/state/cc-review/reviewer-activity/` by default. Exact thread, root, head, and conversation activity prevent duplicate replies or resolutions across triage and review; a new head or reply makes the activity eligible again. Questions, deferred work, and incomplete verification remain visible and are not marked handled.
 
 ## Bulk Review and Triage
 

@@ -2,7 +2,6 @@
   "event": "COMMENT",
   "commit_id": "0123456789abcdef0123456789abcdef01234567",
   "run_marker": "20261102-120000-review/pr-7",
-  "completion": "<!-- cc-review-incomplete:v1 -->",
   "comments": [
     {
       "id": "FINDING-1",

@@ -96,18 +96,31 @@ def _action(eligible=False, role=None, reason="No supported action", evidence=No
                 uncertain=uncertain, complete=complete, exclusion=exclusion)
 
 
+# The review line that ends in incomplete, or the separate line of earlier versions
+INCOMPLETE = re.compile(r"(?m)^<!-- cc-review-incomplete:v1 -->$|<!-- cc-review:run-id:[^\n<>]* incomplete -->")
+
+
 def _marker(review):
     # Preserve bulk review's existing marker/author policy, including markers
     # in review bodies. Reviewer-thread provenance uses the stricter helper.
     body = activity._without_fenced_code(review.get("body") or "")
-    return ("<!-- cc-review:run-id:" in body
-            and not re.search(r"(?m)^<!-- cc-review-incomplete:v1 -->$", body))
+    return "<!-- cc-review:run-id:" in body and not INCOMPLETE.search(body)
 
 
 def _incomplete(review):
     body = activity._without_fenced_code(review.get("body") or "")
-    return ("<!-- cc-review:run-id:" in body
-            and bool(re.search(r"(?m)^<!-- cc-review-incomplete:v1 -->$", body)))
+    return "<!-- cc-review:run-id:" in body and bool(INCOMPLETE.search(body))
+
+
+def add_recorded_reviews(evidence, recorded):
+    """Add the user's reviews from the local record to the evidence, in the marked form the
+    assessment reads. A marker-free review carries nothing on GitHub that says it is one."""
+    marked = {(activity.review_marker(r.get("body")) or {}).get("run_id") for r in evidence["reviews"]
+              if activity.author(r) == evidence["user"]}
+    evidence["reviews"] = evidence["reviews"] + [
+        dict(author={"login": evidence["user"]}, commit={"oid": r["head_oid"]}, submittedAt=r["submitted_at"],
+             body=activity.review_line(r["run_id"], r, r["complete"]))
+        for r in recorded if r["run_id"] not in marked]
 
 
 def assess_pr(evidence: dict, handled: dict, review_mode: str = "default",
@@ -193,6 +206,8 @@ def assess_pr(evidence: dict, handled: dict, review_mode: str = "default",
             triage.update(reason="No unresolved feedback on your PR")
     else:
         qualifying = []
+        identity = dict(host=evidence.get("host"), repository=evidence.get("repository"), user=user,
+                        pr=evidence["number"])
         for thread in threads:
             if thread.get("isResolved") is True:
                 continue
@@ -200,9 +215,9 @@ def assess_pr(evidence: dict, handled: dict, review_mode: str = "default",
             if not root:
                 incomplete = True
                 continue
-            if not activity.owned_root(root, user):
+            if not activity.owned_root(root, user, identity):
                 continue
-            current = activity.fingerprint(thread, head, user)
+            current = activity.fingerprint(thread, head, user, identity)
             if thread.get("isResolved") is not False or current is None:
                 incomplete = True
                 continue
@@ -281,10 +296,12 @@ def main(argv=None):
         if not isinstance(values, list):
             raise ValueError("stdin must be one JSON array of PR records")
         records, warnings = activity.load_activity(args.host, args.repo, args.user)
-        evidence = []
+        recorded = activity.recorded_reviews(args.host, args.repo, args.user, warnings)
+        evidence, handled_complete = [], not warnings
         for value in values:
             normalized = normalize_pr(value, args.source, args.repo, args.user)
-            normalized.update(host=args.host, handled_complete=not warnings)
+            normalized.update(host=args.host, handled_complete=handled_complete)
+            add_recorded_reviews(normalized, recorded(normalized["number"], normalized["reviews"]))
             evidence.append(normalized)
         if args.operation == "select":
             result = select_prs(evidence, records, args.action, args.limit, args.review_mode, args.include_review_drafts, args.full)

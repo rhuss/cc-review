@@ -15,10 +15,20 @@ import review_draft as rd  # noqa: E402
 
 HEAD = '0123456789abcdef0123456789abcdef01234567'
 MARKER = '20261102-120000-review/pr-7'
+BASE = 'b' * 40
+COVERAGE = 'c' * 64
+REVIEW_LINE = '<!-- cc-review:run-id:' + MARKER + ' base=' + BASE + ' cov=' + COVERAGE + ' parent={}{} -->'
 
 
 def fixture(name):
     return json.loads((FIXTURES / name).read_text())
+
+
+def complete(parent=None, **changes):
+    """completion.json of a complete review, as review_scope.py marker writes it."""
+    evidence = dict(run_id=MARKER, head_oid=HEAD, base_oid=BASE, coverage_key=COVERAGE, complete=True,
+                    parent_run_id=parent, root_run_id=parent or MARKER, mode='incremental' if parent else 'full')
+    return dict(dict(complete=True, evidence=evidence, reasons=[]), **changes)
 
 
 def run(*args):
@@ -30,19 +40,24 @@ def run(*args):
 class Draft:
     """A temporary draft directory built from a slots dict."""
 
-    def __init__(self, test, slots=None, facts='facts-uncurated.json', max_comments=None):
+    def __init__(self, test, slots=None, facts='facts-uncurated.json', max_comments=None,
+                 mode='markers', completion=None):
         self.dir = Path(tempfile.mkdtemp())
         test.addCleanup(lambda: subprocess.run(['rm', '-rf', str(self.dir)]))
         self.slots = copy.deepcopy(slots if slots is not None else fixture('slots-basic.json'))
         self.facts = self.dir / 'facts.json'
         self.facts.write_text((FIXTURES / facts).read_text())
         self.max_comments = max_comments
+        self.mode = mode
+        self.completion = self.dir / 'completion.json'
+        if completion is not False:
+            self.completion.write_text(json.dumps(completion or complete()))
         self.assemble()
 
     def assemble(self):
         (self.dir / 'slots.json').write_text(json.dumps(self.slots))
         args = ['assemble', '--slots', self.dir / 'slots.json', '--facts', self.facts,
-                '--out', self.dir, '--inputs-key', 'k']
+                '--out', self.dir, '--inputs-key', 'k', '--mode', self.mode, '--completion', self.completion]
         if self.max_comments is not None:
             args += ['--max-comments', self.max_comments]
         rc, out, err = run(*args)
@@ -53,9 +68,9 @@ class Draft:
     def payload(self):
         return json.loads((self.dir / 'payload.json').read_text())
 
-    def lint(self, expected_head=HEAD, marker=MARKER):
+    def lint(self, expected_head=HEAD, marker=MARKER, mode=None):
         rc, out, err = run('lint', '--draft', self.dir, '--facts', self.facts,
-                           '--expected-head', expected_head, '--run-marker', marker)
+                           '--expected-head', expected_head, '--run-marker', marker, '--mode', mode or self.mode)
         return rc, json.loads((self.dir / 'lint.json').read_text())
 
     def write_payload(self, payload):
@@ -360,7 +375,54 @@ class AssembleTest(unittest.TestCase):
         self.assertIn('- **Findings reviewed and not posted**: 1', details)
         self.assertIn('- **Gate outcome**: FAIL', details)
         self.assertIn('- **Participating reviewers**: correctness, security, test-quality', details)
-        self.assertEqual(details[-2:], ['<!-- cc-review:run-id:' + MARKER + ' -->', '<!-- cc-review-incomplete:v1 -->'])
+        self.assertEqual(details[-1], REVIEW_LINE.format('-', ''))
+        self.assertEqual(body.count('<!--'), 1)
+        self.assertNotIn('**Coverage**', body)
+
+    def test_marker_line_names_the_parent_and_incomplete_coverage(self):
+        body = Draft(self, completion=complete('first-run')).payload['body']
+        self.assertEqual(body.splitlines()[-1], REVIEW_LINE.format('first-run', ''))
+        partial = complete(complete=False, reasons=['Required reviewer failed'])
+        body = Draft(self, completion=partial).payload['body']
+        self.assertEqual(body.splitlines()[-1], REVIEW_LINE.format('-', ' incomplete'))
+        self.assertIn('- **Coverage**: incomplete (Required reviewer failed)', body)
+        # Without completion evidence the line can only say that coverage is incomplete.
+        for completion in (False, dict(complete=False, marker='', reasons=[])):
+            body = Draft(self, completion=completion).payload['body']
+            self.assertEqual(body.splitlines()[-1], '<!-- cc-review:run-id:' + MARKER + ' incomplete -->')
+            self.assertIn('- **Coverage**: incomplete (', body)
+
+    def test_marker_free_has_no_hidden_line_but_keeps_the_visible_provenance(self):
+        texts = {}
+        for mode in ('marker-free', 'markers'):
+            draft = Draft(self, mode=mode)
+            self.assertEqual(draft.lint(), (0, []), mode)
+            payload = draft.payload
+            texts[mode] = [payload['body']] + [c['body'] for c in payload['comments']]
+            self.assertIn(rd.NOT_CURATED, payload['body'])
+            self.assertTrue(all('_Source: ' in c['body'] for c in payload['comments']))
+        self.assertFalse([t for t in texts['marker-free'] if '<!--' in t])
+        self.assertEqual(texts['marker-free'][1:], texts['markers'][1:])
+        partial = complete(complete=False, reasons=['Required reviewer failed'])
+        body = Draft(self, mode='marker-free', completion=partial).payload['body']
+        self.assertNotIn('<!--', body)
+        self.assertIn('- **Coverage**: incomplete (Required reviewer failed)', body)
+
+    def test_completion_of_another_run_or_head_proves_nothing(self):
+        for change in (dict(run_id='other/pr-7'), dict(head_oid='f' * 40)):
+            completion = complete()
+            completion['evidence'].update(change)
+            body = Draft(self, completion=completion).payload['body']
+            self.assertEqual(body.splitlines()[-1], '<!-- cc-review:run-id:' + MARKER + ' incomplete -->')
+            self.assertIn('- **Coverage**: incomplete (the coverage was not determined for this run and commit)', body)
+
+    def test_the_draft_records_its_mode(self):
+        for mode in ('marker-free', 'markers'):
+            draft = Draft(self, mode=mode)
+            self.assertEqual(json.loads((draft.dir / 'draft.json').read_text())['mode'], mode)
+        rc, _, err = run('assemble', '--slots', draft.dir / 'slots.json', '--facts', draft.facts, '--out', draft.dir,
+                         '--inputs-key', 'k')
+        self.assertEqual(rc, 2, err)
 
     def test_comment_bodies_and_shapes(self):
         payload = Draft(self).payload
@@ -430,7 +492,7 @@ class AssembleTest(unittest.TestCase):
         meta = json.loads((draft.dir / 'draft.json').read_text())
         self.assertEqual((meta['inputs_key'], meta['lint_attempts']), ('k', 0))
         run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-            '--run-marker', MARKER, '--count-attempt')
+            '--run-marker', MARKER, '--mode', 'markers', '--count-attempt')
         draft.assemble()
         self.assertEqual(json.loads((draft.dir / 'draft.json').read_text())['lint_attempts'], 1)
         self.assertEqual(json.loads((draft.dir / 'thread-actions.json').read_text()), [])
@@ -441,9 +503,9 @@ class AssembleTest(unittest.TestCase):
         run('preview', '--draft', draft.dir)
         for _ in range(2):
             run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-                '--run-marker', MARKER, '--count-attempt')
+                '--run-marker', MARKER, '--mode', 'markers', '--count-attempt')
         rc, _, err = run('assemble', '--slots', draft.dir / 'slots.json', '--facts', draft.facts,
-                         '--out', draft.dir, '--inputs-key', 'other')
+                         '--out', draft.dir, '--inputs-key', 'other', '--mode', 'markers')
         self.assertEqual(rc, 0, err)
         meta = json.loads((draft.dir / 'draft.json').read_text())
         self.assertEqual((meta['inputs_key'], meta['lint_attempts'], meta['max_comments']), ('other', 0, None))
@@ -674,15 +736,31 @@ class LintTest(unittest.TestCase):
             draft = Draft(self, fixture(name))
             self.assertEqual(self.rules(draft), [], name)
             rc, out, _ = run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-                             '--run-marker', MARKER)
+                             '--run-marker', MARKER, '--mode', 'markers')
             self.assertEqual((rc, out.strip()), (0, 'LINT ok'))
 
     def test_marker(self):
         draft = Draft(self)
-        self.edit_body(draft, lambda b: b.replace('<!-- cc-review:run-id:' + MARKER + ' -->\n', ''))
+        line = REVIEW_LINE.format('-', '')
+        self.edit_body(draft, lambda b: b.replace(line, ''))
         self.assertEqual(self.rules(draft), ['marker'])
+        for change in (lambda b: b + '\n\nMore text.', lambda b: b + '\n' + line,
+                       lambda b: b + '\n<!-- cc-review-incomplete:v1 -->'):
+            draft = Draft(self)
+            self.edit_body(draft, change)
+            self.assertIn('marker', self.rules(draft))
         draft = Draft(self)
         self.assertEqual(self.rules(draft, marker='other/pr-7'), ['marker'])
+
+    def test_marker_free_reports_a_hidden_line(self):
+        draft = Draft(self, mode='marker-free')
+        self.edit_body(draft, lambda b: b + '\n\n' + REVIEW_LINE.format('-', ''))
+        self.assertEqual(self.rules(draft), ['marker'])
+        self.assertEqual(self.rules(Draft(self), mode='marker-free'), ['marker'])
+        # Code that quotes a marker is not a marker.
+        slots = fixture('slots-basic.json')
+        slots['comments'][0]['fix'] = 'Write it like this:\n\n```\n<!-- cc-review:run-id:x -->\n```'
+        self.assertEqual(self.rules(Draft(self, slots, mode='marker-free')), [])
 
     def test_commit(self):
         draft = Draft(self)
@@ -837,10 +915,10 @@ class LintTest(unittest.TestCase):
         draft = Draft(self)
         for _ in range(2):
             run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-                '--run-marker', MARKER, '--count-attempt')
+                '--run-marker', MARKER, '--mode', 'markers', '--count-attempt')
         self.assertEqual(json.loads((draft.dir / 'draft.json').read_text())['lint_attempts'], 2)
         rc, out, _ = run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', 'f' * 40,
-                         '--run-marker', MARKER)
+                         '--run-marker', MARKER, '--mode', 'markers')
         self.assertEqual((rc, out.strip()), (1, 'LINT findings=1'))
 
 
@@ -867,7 +945,7 @@ class ContinuationActionsTest(unittest.TestCase):
 
     def lint(self, draft):
         rc, out, err = run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-                           '--run-marker', MARKER)
+                           '--run-marker', MARKER, '--mode', 'markers')
         self.assertIn(rc, (0, 1), err)
         return json.loads((draft.dir / 'lint.json').read_text())
 
@@ -936,7 +1014,7 @@ class ContinuationActionsTest(unittest.TestCase):
             draft = self.draft([entry], payload=False)
             for command in (['preview', '--draft', draft.dir],
                             ['lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-                             '--run-marker', MARKER]):
+                             '--run-marker', MARKER, '--mode', 'markers']):
                 rc, _, err = run(*command)
                 self.assertEqual(rc, 2, (entry, command[0]))
                 self.assertIn('thread action 1', err)
@@ -948,7 +1026,7 @@ class ContinuationActionsTest(unittest.TestCase):
         draft = self.draft([], payload=False)
         (draft.dir / 'thread-actions.json').unlink()
         rc, _, err = run('lint', '--draft', draft.dir, '--facts', draft.facts, '--expected-head', HEAD,
-                         '--run-marker', MARKER)
+                         '--run-marker', MARKER, '--mode', 'markers')
         self.assertEqual(rc, 2)
         self.assertIn('neither payload.json nor thread-actions.json', err)
 

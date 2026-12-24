@@ -64,7 +64,7 @@ python3 -B '<core>/scripts/posting_mode.py' resolve --repo 'owner/name' --comman
 
 It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `header`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop.
 
-In marker-free mode the header names the markers this command still posts; a later delivery phase removes them. Nothing else in this command changes with the mode.
+Set `POSTING_MODE` to the resolver's `mode` (`marker-free` or `markers`) in every block below that names it. In marker mode the review ends with one hidden line that names the run and the reviewed range; in marker-free mode it has none. In both modes the local record on this machine keeps what was posted and what it covered. Replies and PR comments carry no hidden line in either mode.
 
 ### Core Directory
 
@@ -527,7 +527,7 @@ if [ -n "${PR_CONTEXT_NUMBER:-}" ]; then
 fi
 ```
 
-Source `platform.sh` before the collection block if it is not already sourced. Resolve relative hints/spec paths against `PROJECT_DIR` before fingerprinting, exactly as dispatch does. The helper performs no network writes and never changes the user's index, branch or checkout. A dirty or unpinned local PR tree uses full local scope, is reported as incomplete for pinned publication, and cannot establish a baseline. Legacy run markers alone cause an explained first full review. Required reviewers are the effective dispatch set; missing tools remain visibly skipped and later availability changes the coverage fingerprint.
+Source `platform.sh` before the collection block if it is not already sourced. Resolve relative hints/spec paths against `PROJECT_DIR` before fingerprinting, exactly as dispatch does. The helper performs no network writes and never changes the user's index, branch or checkout. A dirty or unpinned local PR tree uses full local scope, is reported as incomplete for pinned publication, and cannot establish a baseline. The earlier reviews come from two sources, the review line on GitHub and the local record, and the most recent one sets the baseline. Legacy run markers alone cause an explained first full review. **When a follow-up reviews the whole pull request** (`.mode` is `full` in `scope.json` and you reviewed this PR before), show its `.reason` to the user as one plain sentence before the reviewers start, and repeat it in the report; without a record and without a marker it says that neither names what the earlier reviews covered. Never guess a range. Required reviewers are the effective dispatch set; missing tools remain visibly skipped and later availability changes the coverage fingerprint.
 
 For incremental mode, save the safe full source list as `FULL_CHANGED_FILES`, then intersect `CHANGED_FILES` with the keys of `.changes` in `scope.json`. Do not replace it with an unfiltered Git file list: retain the existing source, symlink and containment exclusions. Pass `scope.json` and `review.diff` by absolute path to every prompt reviewer and merge/meta-review worker. The delta is primary scope; the full PR/files are context. Every command reviewer's actual input scope is disclosed as full unless its invocation proves delta scope. All its output still passes the same finding filter.
 
@@ -674,7 +674,7 @@ fi
 
 Set `RUN_MARKER` before this block: single-PR uses its UUID, bulk uses `<run-id>/pr-<n>`. Missing artifacts, required-reviewer failure, dirty/unpinned code or incomplete verification produce incomplete results and visible reasons. Recheck the live open PR head and exact target conversations immediately before publication; refresh verification/completion or withhold stale actions. After pushed fixes, repeat scope/verification against the final published head before recording coverage.
 
-Reports state mode, baseline, actual reviewer scope, verification outcomes, carried concerns, fallback reasons and incomplete coverage. Append `.marker` from `completion.json` only when `.complete` is true; otherwise append `<!-- cc-review-incomplete:v1 -->` with limitations. A bare legacy run marker remains for recovery but is not new completed-baseline evidence. Only successful approved publication at the exact head establishes hosted baseline evidence. Proven unchanged contribution without an explicit request needs no new review post.
+Reports state mode, baseline, actual reviewer scope, verification outcomes, carried concerns, fallback reasons and incomplete coverage. `review_draft.py assemble` reads `completion.json` itself: in marker mode it renders the review line from it (` incomplete` when `.complete` is not true), and in both modes it names the reasons of an incomplete coverage in Review Details. Never write such a line yourself. A bare legacy run marker remains for recovery but is not new completed-baseline evidence. Only successful approved publication at the exact head establishes hosted baseline evidence. Proven unchanged contribution without an explicit request needs no new review post.
 
 ## Step 3: Dispatch Reviewers
 
@@ -1247,7 +1247,7 @@ RUN_ID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || 
 RUN_MARKER="${RUN_MARKER:-$RUN_ID}"
 ```
 
-`RUN_MARKER` is the suffix of this review's marker line `<!-- cc-review:run-id:{RUN_MARKER} -->`. It is the `RUN_ID` UUID, except in bulk mode, which passes `<bulk run id>/pr-<n>` so a resumed run finds the review it already posted.
+`RUN_MARKER` is the id of this run: in the local record, and in marker mode in the review line `<!-- cc-review:run-id:{RUN_MARKER} base=... cov=... parent=... -->`. It is the `RUN_ID` UUID, except in bulk mode, which passes `<bulk run id>/pr-<n>` so a resumed run finds the review it already posted.
 
 ### 7.5b: Build Diff Hunk Map
 
@@ -1306,7 +1306,7 @@ A continuation response says what is still open and why, with concrete code evid
  {"kind": "pr-comment", "source_id": "{review:<id> or comment:<id>}", "source_url": "{the source's url}", "reply_body": "{linked response to the summary-only discussion}"}]
 ```
 
-An entry without `kind` is a resolution entry (entries written before the continuation kinds keep their meaning). `reply_body` is the visible text of every kind, without the markers (7.5l2 appends them); it is part of the draft, shown in the preview, checked by `lint` and covered by the approval fingerprint, so the approved text is posted unchanged. `resolve` is true only for an exact resolution candidate as defined above; a `continuation` or `pr-comment` entry never resolves (`review_draft.py` refuses such an entry), and a `pr-comment` entry has no `thread_id`. At most one entry per thread.
+An entry without `kind` is a resolution entry (entries written before the continuation kinds keep their meaning). `reply_body` is the visible text of every kind, without hidden lines; it is part of the draft, shown in the preview, checked by `lint` and covered by the approval fingerprint, so the approved text is posted unchanged. `resolve` is true only for an exact resolution candidate as defined above; a `continuation` or `pr-comment` entry never resolves (`review_draft.py` refuses such an entry), and a `pr-comment` entry has no `thread_id`. At most one entry per thread.
 
 ### 7.5g: Interactive Local Review
 
@@ -1365,7 +1365,7 @@ Distinguish rejected findings from an actually empty result. With zero new findi
 # Thread actions without a review: no payload, the check covers the reply text
 rm -f "$DRAFT_DIR/payload.json" "$DRAFT_DIR/lint.json"
 python3 -B "$DRAFT_TOOL" lint --draft "$DRAFT_DIR" --facts "$FACTS_FILE" \
-  --expected-head "${REVIEWED_HEAD:-}" --run-marker "$RUN_MARKER"
+  --expected-head "${REVIEWED_HEAD:-}" --run-marker "$RUN_MARKER" --mode "$POSTING_MODE"
 python3 -B "$DRAFT_TOOL" preview --draft "$DRAFT_DIR"
 ```
 
@@ -1411,7 +1411,7 @@ fi
 
 Set `PROSE_AVAILABLE=true` yourself when the humanizer skill is listed, whatever the check above says.
 
-**If prose plugin is available**: Start from the fallback template below, then shape the slot text with the reviewer voice profile (`core/templates/reviewer-voice.md`) and the humanizer skill. The rewrite works on `$DRAFT_DIR/slots.json` only, after 7.5k wrote it and before the assemble block of 7.5k2, and never on assembled bodies: it may change, in place, the `what`, `why` and `fix` text of every finding slot without `user_text: true`, the `follow_up` prose and the `went_well` bullets. Do this in one subagent that reads and writes the slots file, so the orchestrator's context stays small. The rewrite changes wording only: keep file paths, line numbers, identifiers, commands and numbers exactly; wrap code in backticks; write `<` and `>` outside code spans as `&lt;` and `&gt;` (GitHub drops them as HTML otherwise); never use em or en dashes; never add a label, a `_Source: ..._` footer, a heading, an attribution or a test result. `assemble` renders the severity label, the three structural elements (what, why, fix) with their labels, the `_Source: ..._` footer, the attribution statement and the `<!-- cc-review:run-id:... -->` line from the slots, so the rewrite cannot remove or merge them. After the rewrite, verify that every slot's `id`, `path`, `line`, `start_line`, `severity` and order are unchanged.
+**If prose plugin is available**: Start from the fallback template below, then shape the slot text with the reviewer voice profile (`core/templates/reviewer-voice.md`) and the humanizer skill. The rewrite works on `$DRAFT_DIR/slots.json` only, after 7.5k wrote it and before the assemble block of 7.5k2, and never on assembled bodies: it may change, in place, the `what`, `why` and `fix` text of every finding slot without `user_text: true`, the `follow_up` prose and the `went_well` bullets. Do this in one subagent that reads and writes the slots file, so the orchestrator's context stays small. The rewrite changes wording only: keep file paths, line numbers, identifiers, commands and numbers exactly; wrap code in backticks; write `<` and `>` outside code spans as `&lt;` and `&gt;` (GitHub drops them as HTML otherwise); never use em or en dashes; never add a label, a `_Source: ..._` footer, a heading, an attribution or a test result. `assemble` renders the severity label, the three structural elements (what, why, fix) with their labels, the `_Source: ..._` footer, the attribution statement and, in marker mode, the review line, so the rewrite cannot remove or merge them. After the rewrite, verify that every slot's `id`, `path`, `line`, `start_line`, `severity` and order are unchanged.
 
 **If prose plugin is not available**: The slots keep the finding's own wording (`description`, `rationale`, `fix`), and assembly uses the fallback template from `core/templates/reviewer-voice.md`, the single format contract:
 
@@ -1440,7 +1440,7 @@ If at least one reviewer produced positive observations, include the aggregated 
 
 ### 7.5k: Assemble Review Submission
 
-Build the JSON payload for the GitHub review submission API. You write its parts into `$DRAFT_DIR/slots.json`; `review_draft.py assemble` (7.5k2) renders the payload from them, so labels, footers, the findings table, counts, the attribution statement, the run marker and the completion lines are produced by construction:
+Build the JSON payload for the GitHub review submission API. You write its parts into `$DRAFT_DIR/slots.json`; `review_draft.py assemble` (7.5k2) renders the payload from them, so labels, footers, the findings table, counts, the attribution statement and, in marker mode, the review line are produced by construction:
 
 **Event type** (decided here, never asked; see `CAN_REQUEST_CHANGES` from Step 5b):
 - `REVIEW_EVENT_OVERRIDE` when it is set (bulk unattended mode sets `REVIEW_EVENT_OVERRIDE=COMMENT`, so an unattended run never blocks someone else's PR)
@@ -1478,9 +1478,12 @@ Describe the result to the user in plain words ("posted the review and asked for
 - **Gate outcome**: {PASS or FAIL}
 - **Participating reviewers**: {comma-separated list of all reviewers that produced findings}
 
-<!-- cc-review:run-id:{RUN_MARKER} -->
-{validated completion marker, or cc-review-incomplete:v1 with limitations}
+- **Coverage**: incomplete ({reasons}) (only when the coverage was incomplete)
+
+<!-- cc-review:run-id:{RUN_MARKER} base={base} cov={coverage key} parent={parent run or -}[ incomplete] -->
 ```
+
+The last line is there only in marker mode. `assemble` renders it from `$SCOPE_DIR/completion.json`; in marker-free mode the body has no hidden line at all.
 
 The attribution statement is the first line of "Review Details" and exactly one sentence group, rendered from `FACTS_FILE` by `review_draft.py assemble` (the `attribution` subcommand only prints it for diagnosis), never by the prose rewrite: whether the user went through the findings one by one, which test command each fix round executed with its recorded outcome, and that failure scenarios were derived from reading the code when the posted findings contain any.
 
@@ -1517,7 +1520,6 @@ First write the findings this review posts (inline and summary-only, after 7.5c 
   "event": "{EVENT_TYPE}",
   "commit_id": "{REVIEWED_HEAD}",
   "run_marker": "{RUN_MARKER}",
-  "completion": "{validated completion marker, or <!-- cc-review-incomplete:v1 --> with limitations}",
   "comments": [
     {"id": "{finding id}", "path": "{file}", "line": {line}, "start_line": {line_start, multi-line only},
      "severity": "{severity}", "what": "{description}", "why": "{rationale}", "fix": "{fix}",
@@ -1573,9 +1575,10 @@ If the inline comment count exceeds `MAX_COMMENTS`:
 INPUTS_KEY=$(python3 -B "$DRAFT_TOOL" inputs-key --expected-head "${REVIEWED_HEAD:-}" \
   --findings "$DRAFT_DIR/findings-to-post.json" --facts "$FACTS_FILE") || exit 1
 python3 -B "$DRAFT_TOOL" assemble --slots "$DRAFT_DIR/slots.json" --facts "$FACTS_FILE" \
-  --out "$DRAFT_DIR" --inputs-key "$INPUTS_KEY" --max-comments "$MAX_COMMENTS" || exit 1
+  --out "$DRAFT_DIR" --inputs-key "$INPUTS_KEY" --max-comments "$MAX_COMMENTS" \
+  --mode "$POSTING_MODE" --completion "$SCOPE_DIR/completion.json" || exit 1
 python3 -B "$DRAFT_TOOL" lint --draft "$DRAFT_DIR" --facts "$FACTS_FILE" \
-  --expected-head "${REVIEWED_HEAD:-}" --run-marker "$RUN_MARKER" --count-attempt
+  --expected-head "${REVIEWED_HEAD:-}" --run-marker "$RUN_MARKER" --mode "$POSTING_MODE" --count-attempt
 python3 -B "$DRAFT_TOOL" preview --draft "$DRAFT_DIR"
 ```
 
@@ -1640,9 +1643,9 @@ Only an approved draft reaches this half. Posting, thread replies and resolution
 
 ### 7.5l: Post Review
 
-`post-review.sh` rechecks the current open PR head and the complete target conversations against the prepared scope immediately before publication; do not repeat these checks yourself. The completion line is decided only in the Draft half; at post time an out-of-date completion surfaces as `CHANGED` from `post-review.sh`, handled as the result mapping below says; the approved payload is never edited in place. Proven unchanged contribution without a renewed request posts no new code review. A renewed request can post an approved verification/unchanged summary even with no new inline findings, overriding Step 7.5h's ordinary empty-findings skip.
+`post-review.sh` rechecks the current open PR head and the complete target conversations against the prepared scope immediately before publication; do not repeat these checks yourself. The completion evidence is decided only in the Draft half; at post time an out-of-date completion surfaces as `CHANGED` from `post-review.sh`, handled as the result mapping below says; the approved payload is never edited in place. Proven unchanged contribution without a renewed request posts no new code review. A renewed request can post an approved verification/unchanged summary even with no new inline findings, overriding Step 7.5h's ordinary empty-findings skip.
 
-Post the approved draft with `post-review.sh`. It performs the checks in this order and stops at the first that fails, writing nothing before the last one: the draft's fingerprint equals the approval, `commit_id` is `REVIEWED_HEAD`, the live PR head is `REVIEWED_HEAD`, no review of this run's marker exists yet (the 7.5m search), the conversation check (no review thread, review comment, conversation comment or review was created after the analysis time in `$SCOPE_DIR/analyzed-at.json` by someone other than `GH_USER`, a bot or an author listed in `pr_posting.ignore_authors`; edits do not count, and without the analysis time an item counts when it is missing from the analysis snapshot) and the Follow-up Continuity history recheck (the history rebuilt from the fresh data, compared with the analyzed `history.json`, which is never overwritten, under the same rule, so the run's own pushes and comments never trigger it). Only then does it POST `payload.json` byte for byte:
+Post the approved draft with `post-review.sh`. It performs the checks in this order and stops at the first that fails, writing nothing before the last one: the draft's fingerprint equals the approval, `commit_id` is `REVIEWED_HEAD`, the live PR head is `REVIEWED_HEAD`, this review is not on the PR yet (the 7.5m search: the review line, the local record and the text of your reviews at this commit), the conversation check (no review thread, review comment, conversation comment or review was created after the analysis time in `$SCOPE_DIR/analyzed-at.json` by someone other than `GH_USER`, a bot or an author listed in `pr_posting.ignore_authors`; edits do not count, and without the analysis time an item counts when it is missing from the analysis snapshot) and the Follow-up Continuity history recheck (the history rebuilt from the fresh data, compared with the analyzed `history.json`, which is never overwritten, under the same rule, so the run's own pushes and comments never trigger it). Only then does it POST `payload.json` byte for byte:
 
 ```bash
 # The approval recorded in 7.5k3, read back from its file (never recomputed here)
@@ -1652,7 +1655,9 @@ case "$(jq -r '.answer // ""' "$DRAFT_DIR/approval.json" 2>/dev/null)" in
 esac
 set -- --draft "$DRAFT_DIR" --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" \
   --expected-head "$REVIEWED_HEAD" --run-marker "$RUN_MARKER" --scope "$SCOPE_DIR" \
-  --approved-fingerprint "$APPROVED_FINGERPRINT"
+  --approved-fingerprint "$APPROVED_FINGERPRINT" --mode "$POSTING_MODE"
+# The user's answer to an UNSETTLED result: posted or retry
+[ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
 [ -f "$SCOPE_DIR/history.json" ] && set -- "$@" --history "$SCOPE_DIR/history.json"
 # Step 6 pushed fix commits: GitHub may still report the pre-push head briefly
 case "${PUSH_RESULT:-}" in PUSHED*) set -- "$@" --just-pushed ;; esac
@@ -1666,13 +1671,15 @@ echo "POST rc=$POST_RC $POST_RESULT"
 Map the result line:
 
 - `POSTED <review_id> <html_url>`: the review is on the PR. Extract the review URL and show it to the user as a clickable link. Then seed the reviewer activity (below) and run the thread actions (7.5l2).
-- `FOUND <review_id>`: an earlier attempt of this run already posted it; show `https://github.com/$OWNER/$REPO/pull/$PR_NUMBER#pullrequestreview-<review_id>` as the link, never post again, then continue as for `POSTED`.
+- `FOUND <review_id>`: an earlier attempt already posted a review at this commit; show `https://github.com/$OWNER/$REPO/pull/$PR_NUMBER#pullrequestreview-<review_id>` as the link, never post again, then continue as for `POSTED`.
+- `CONFIRMED <started_at>`: the user said that the attempt started at that time is on the PR (`EARLIER_ATTEMPT=posted`). Never post again; show the PR link, say that the review's own link is unknown, then run the thread actions (7.5l2) without the seeding.
+- `UNSETTLED <started_at>`: an earlier attempt of this review may have gone through, but no matching review was found; nothing was posted. With `INTERACTIVE` true, ask one single-select question: "An earlier attempt to post this review on <PR link> at <started_at> may have gone through, but no matching review was found. What should happen?" with the options **It is already there, do not post** (run the block again with `EARLIER_ATTEMPT=posted`) and **Post it now** (run the block again with `EARLIER_ATTEMPT=retry`). Never answer the question on the user's behalf. With `INTERACTIVE` false, post nothing, perform no thread action, and report the review as withheld with this reason in Step 8.
 - `STALE head`, `STALE closed` or `STALE commit`: nothing was posted (see **Head moved** below; `STALE commit` means the draft has no pinned commit or another one, and `STALE closed` that the PR is no longer open). Report "review not posted, the PR head moved" (or the closed state), keep the local report, and report it as stale in Step 8. Never post without a pinned commit and never redraft for this (FR-014a).
 - `CHANGED <hash> <reason>`: the conversation or the history changed since analysis. With `INTERACTIVE` false, withhold the review (7.5k3) and report it in Step 8. Otherwise show the reason (the new items and their authors, or "history changed") and ask: **Post anyway** (run the block again with `ACCEPT_CHANGES=<hash>`; any further change is reported again), **Skip** (post nothing), or **Re-run later** (post nothing; the summary says a new review run is needed to assess the current conversation). Report the outcome in Step 8.
 - `REFUSED fingerprint`: the draft files changed after the approval. With `INTERACTIVE` true, show the current preview and ask again (7.5k3); never post the changed draft without a new approval. With `INTERACTIVE` false, do not ask: withhold the review and report it in Step 8.
-- `REFUSED payload`: the draft is not a plain comment or request for changes, or lacks this run's marker line; nothing was posted. Withhold the review and report it in Step 8.
+- `REFUSED payload`: the draft is not a plain comment or request for changes, lacks this run's review line in marker mode, or has one in marker-free mode; nothing was posted. Withhold the review and report it in Step 8.
 - `FAILED <auth|other> <message>`: when the POST itself failed, `post-review.sh` wrote `$DRAFT_DIR/recovery.json`; copy it to the persistent recovery directory and report the failure as described in 7.5m. A failure to read the PR, its reviews or its conversation before the POST writes no recovery file (nothing was attempted): report the message and that a re-run is needed.
-- `POST_RC` 75: GitHub's rate limit; nothing was posted. Tell the user to re-run with `--pr {PR_NUMBER}` later.
+- `POST_RC` 75: GitHub's rate limit before or as the answer to the POST; nothing was posted. Tell the user to re-run with `--pr {PR_NUMBER}` later.
 
 After success, fetch the posted review's exact inline comment IDs and their current threads. Seed completed `still-present` activity only when the thread contains exactly the posted root comment (matching its exact ID), that root is authored by the authenticated reviewer with cc-review source/review provenance, and the full conversation is complete at `REVIEWED_HEAD`. If any reply already exists, leave it unrecorded so triage can assess it. Do not record foreign roots, incomplete conversations, rejected findings, or a review that was not posted.
 
@@ -1682,7 +1689,7 @@ On any other failure: proceed to error recovery (Step 7.5m). The draft directory
 
 ### 7.5l2: Thread Actions
 
-Runs only after `post-review.sh` answered `POSTED`, or `FOUND` (an earlier attempt of this run posted the review; item 1 skips what that attempt already handled), or, when no review is posted, after the thread actions were approved on their own (7.5h), and only for the approved `$DRAFT_DIR/thread-actions.json`: the resolutions, the continuation replies and the PR conversation comments drafted in 7.5f. Nothing else is replied to, resolved or commented.
+Runs only after `post-review.sh` answered `POSTED`, `CONFIRMED`, or `FOUND` (an earlier attempt of this run posted the review; item 1 skips what that attempt already handled), or, when no review is posted, after the thread actions were approved on their own (7.5h), and only for the approved `$DRAFT_DIR/thread-actions.json`: the resolutions, the continuation replies and the PR conversation comments drafted in 7.5f. Nothing else is replied to, resolved or commented.
 
 **Check before every reply, every resolution and every PR comment** (FR-001, FR-021). Immediately before each reply, each resolve call and each PR conversation comment below, run the checks of `post-review.sh` without posting. It verifies the approval fingerprint of the draft (payload and thread actions), the pinned commit and the live head, and the conversation and history since analysis (new items by someone other than `GH_USER`, a bot or an ignored author). The run's own review and replies do not count:
 
@@ -1710,75 +1717,76 @@ Only `OK` lets the action go ahead. With any other result, perform no further th
 Each entry is performed by its `kind`, in order; the text of every reply and comment is the entry's approved `reply_body`, used unchanged. **Resolution entries** (no `kind`, or `resolution`), where the explanation in item 2 is the approved `reply_body`:
 
 1. If the handled reviewer activity guard found an exact complete cache match, skip the duplicate reply and resolution for that thread.
-2. Otherwise, only reply or resolve when exact current PR/thread activity still passes the freshness check. Explain the actual verified fix or approved reasoning with concrete evidence; absence from review is never the explanation. Append `activity_marker(identity, activity, reply_body)` for the exact fingerprint and posted body:
+2. Otherwise, only reply or resolve when exact current PR/thread activity still passes the freshness check. Explain the actual verified fix or approved reasoning with concrete evidence; absence from review is never the explanation. Post it with this block, with `I` set to the entry's index in `thread-actions.json` (0-based); it asks the local record and the thread first and never posts the reply twice:
+   ```bash
+   # Resolution reply: entry I of the approved thread-actions.json, in its thread
+   ENTRY=$(jq -c --argjson i "$I" '.[$i] | select((.kind // "resolution") == "resolution")' "$DRAFT_DIR/thread-actions.json") \
+     && [ -n "$ENTRY" ] || { echo "RESOLUTION FAILED entry $I is not a resolution entry"; exit 1; }
+   printf '%s' "$ENTRY" | jq -j '.reply_body' > "$DRAFT_DIR/resolution-$I.md" || exit 1
+   set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" --command review \
+     --run-id "$RUN_MARKER" --mode "$POSTING_MODE" --body-file "$DRAFT_DIR/resolution-$I.md" \
+     --thread "$(printf '%s' "$ENTRY" | jq -r '.thread_id')"
+   # The activity this reply answers; an earlier version named it in a hidden line of the reply
+   ACTIVITY_KEY=$(printf '%s' "$ENTRY" | jq -r '.activity.activity_key // empty')
+   [ -n "$ACTIVITY_KEY" ] && set -- "$@" --activity "$ACTIVITY_KEY" --old-marker "\"activity_key\":\"$ACTIVITY_KEY\""
+   [ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+   RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$DRAFT_DIR/resolution-$I.err"); RC=$?
+   [ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$DRAFT_DIR/resolution-$I.err")"
+   echo "RESOLUTION $RESULT"
+   [ "$RC" -eq 0 ]
    ```
-   {Concrete explanation of the verified fix or approved reasoning.}
-   <!-- cc-review-triage -->
-   <!-- cc-review-activity:v1 {exact marker generated by reviewer_activity.py} -->
-   ```
+   The results mean the same as for the continuation replies below. Resolve the thread only after `POSTED`, `FOUND` or `CONFIRMED`; after `UNSETTLED` or `FAILED` it stays open.
 3. Recheck the current PR head and exact conversation after the reply, then resolve the exact thread via GraphQL:
    ```bash
    resolve_thread "$THREAD_NODE_ID"
    ```
 4. Only after the reply and resolution succeed, record the exact completed verified outcome and evidence with `reviewer_activity.py record`. Keep recovery states separate; a successful reply is not posted again while retrying fresh resolution. Skipped, rejected, deferred, unclear and question-only items are never handled. Record verified no-post still-present outcomes without implying resolution or clearing review work.
 
-**Continuation replies** (`kind` `continuation`) continue an open concern in its existing review thread; they never resolve it and are not recorded as handled reviewer activity (the concern stays open). Skip a thread for which the handled reviewer activity guard found an exact complete cache match. After the check above answered `OK`, run this block with `I` set to the entry's index in `thread-actions.json` (0-based). It reads the approved text from the draft (never through a shell literal), appends the `<!-- cc-review-triage -->` signature and a continuation marker for this run and source, and first looks for that marker in the thread, so a retry or a resumed run never posts the reply twice:
+**Continuation replies** (`kind` `continuation`) continue an open concern in its existing review thread; they never resolve it and are not recorded as handled reviewer activity (the concern stays open). Skip a thread for which the handled reviewer activity guard found an exact complete cache match. After the check above answered `OK`, run this block with `I` set to the entry's index in `thread-actions.json` (0-based). It reads the approved text from the draft (never through a shell literal) and posts it unchanged with `post-once.sh`, which asks the local record and the thread first, so a retry or a resumed run never posts the reply twice. The old marker lets a run that an earlier version started recognize its own reply:
 
 ```bash
 # Continuation reply: entry I of the approved thread-actions.json, in its existing thread
-source "$CORE_DIR/scripts/platform.sh"
 ENTRY=$(jq -c --argjson i "$I" '.[$i] | select(.kind == "continuation")' "$DRAFT_DIR/thread-actions.json") \
   && [ -n "$ENTRY" ] || { echo "CONTINUATION FAILED entry $I is not a continuation entry"; exit 1; }
-THREAD_ID=$(printf '%s' "$ENTRY" | jq -r '.thread_id')
-MARK="<!-- cc-review-continuation:v1 $RUN_MARKER $(printf '%s' "$ENTRY" | jq -r '.source_id // .thread_id') -->"
-THREADS=$(fetch_pr_threads "$PR_NUMBER" "$OWNER" "$REPO" 2>/dev/null) \
-  || { echo "CONTINUATION FAILED the review threads could not be read"; exit 1; }
-NODES=$(printf '%s' "$THREADS" | jq -c --arg t "$THREAD_ID" 'first(.[] | select(.id == $t) | .comments.nodes) // empty')
-[ -n "$NODES" ] || { echo "CONTINUATION FAILED thread $THREAD_ID is not on the PR"; exit 1; }
-FOUND=$(printf '%s' "$NODES" | jq -r --arg u "$GH_USER" --arg m "$MARK" \
-  'first(.[] | select(.author.login == $u and ((.body // "") | contains($m))) | .databaseId) // empty')
-if [ -n "$FOUND" ]; then
-  echo "CONTINUATION FOUND $FOUND"
-else
-  ROOT=$(printf '%s' "$NODES" | jq -r '.[0].databaseId')
-  BODY=$(printf '%s' "$ENTRY" | jq -r --arg m "$MARK" '.reply_body + "\n\n<!-- cc-review-triage -->\n" + $m')
-  ID=$(post_reply "$PR_NUMBER" "$ROOT" "$BODY" 2>"$DRAFT_DIR/continuation-$I.err") && [ -n "$ID" ] \
-    || { echo "CONTINUATION FAILED $(tail -n 1 "$DRAFT_DIR/continuation-$I.err")"; exit 1; }
-  echo "CONTINUATION POSTED $ID $ROOT"
-fi
+printf '%s' "$ENTRY" | jq -j '.reply_body' > "$DRAFT_DIR/continuation-$I.md" || exit 1
+set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" --command review \
+  --run-id "$RUN_MARKER" --mode "$POSTING_MODE" --body-file "$DRAFT_DIR/continuation-$I.md" \
+  --thread "$(printf '%s' "$ENTRY" | jq -r '.thread_id')" \
+  --old-marker "<!-- cc-review-continuation:v1 $RUN_MARKER $(printf '%s' "$ENTRY" | jq -r '.source_id // .thread_id') -->"
+[ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$DRAFT_DIR/continuation-$I.err"); RC=$?
+[ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$DRAFT_DIR/continuation-$I.err")"
+echo "CONTINUATION $RESULT"
+[ "$RC" -eq 0 ]
 ```
 
-**PR conversation comments** (`kind` `pr-comment`) answer a summary-only discussion with one linked comment in the PR conversation, posted with the platform helper `post_pr_comment`. After the check above answered `OK`, run this block with `I` set to the entry's index; like the continuation block, it looks for its marker in the PR conversation first and never posts the comment twice:
+**PR conversation comments** (`kind` `pr-comment`) answer a summary-only discussion with one linked comment in the PR conversation, posted by `post-once.sh` as exactly the approved text. After the check above answered `OK`, run this block with `I` set to the entry's index; like the continuation block, it asks the local record and the PR conversation first and never posts the comment twice:
 
 ```bash
 # PR conversation comment: entry I of the approved thread-actions.json
-source "$CORE_DIR/scripts/platform.sh"
 ENTRY=$(jq -c --argjson i "$I" '.[$i] | select(.kind == "pr-comment")' "$DRAFT_DIR/thread-actions.json") \
   && [ -n "$ENTRY" ] || { echo "PR-COMMENT FAILED entry $I is not a pr-comment entry"; exit 1; }
-MARK="<!-- cc-review-continuation:v1 $RUN_MARKER $(printf '%s' "$ENTRY" | jq -r '.source_id') -->"
-COMMENTS=$(fetch_issue_comments "$OWNER" "$REPO" "$PR_NUMBER" 2>/dev/null) \
-  || { echo "PR-COMMENT FAILED the PR conversation could not be read"; exit 1; }
-FOUND=$(printf '%s' "$COMMENTS" | jq -r --arg u "$GH_USER" --arg m "$MARK" \
-  'first(.[] | select(.author.login == $u and ((.body // "") | contains($m))) | .databaseId) // empty')
-if [ -n "$FOUND" ]; then
-  echo "PR-COMMENT FOUND $FOUND"
-else
-  printf '%s' "$ENTRY" | jq --arg m "$MARK" '{body: (.reply_body + "\n\n" + $m)}' > "$DRAFT_DIR/pr-comment-$I.json" || exit 1
-  ID=$(post_pr_comment "$OWNER" "$REPO" "$PR_NUMBER" "$DRAFT_DIR/pr-comment-$I.json" 2>"$DRAFT_DIR/pr-comment-$I.err") \
-    && [ -n "$ID" ] || { echo "PR-COMMENT FAILED $(tail -n 1 "$DRAFT_DIR/pr-comment-$I.err")"; exit 1; }
-  echo "PR-COMMENT POSTED $ID"
-fi
+SOURCE_ID=$(printf '%s' "$ENTRY" | jq -r '.source_id')
+printf '%s' "$ENTRY" | jq -j '.reply_body' > "$DRAFT_DIR/pr-comment-$I.md" || exit 1
+set -- pr-comment --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" --command review \
+  --run-id "$RUN_MARKER" --mode "$POSTING_MODE" --body-file "$DRAFT_DIR/pr-comment-$I.md" --source "$SOURCE_ID" \
+  --old-marker "<!-- cc-review-continuation:v1 $RUN_MARKER $SOURCE_ID -->"
+[ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$DRAFT_DIR/pr-comment-$I.err"); RC=$?
+[ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$DRAFT_DIR/pr-comment-$I.err")"
+echo "PR-COMMENT $RESULT"
+[ "$RC" -eq 0 ]
 ```
 
-`POSTED` and `FOUND` (an earlier attempt of this run already posted it) are both done; on `FAILED`, perform no further thread action and report the remaining ones in Step 8, as for a failed check. Step 8 counts the continuation replies and PR comments next to the replies and resolutions.
+`POSTED`, `FOUND` (already on the PR) and `CONFIRMED` (the user said so; there is no comment id to record) are done. `UNSETTLED <started_at>` means that an earlier attempt may have gone through, but no matching comment was found: nothing was posted. With `INTERACTIVE` true, ask the question of 7.5l for this reply or comment ("An earlier attempt to post this reply on <link> at <started_at> may have gone through, but no matching comment was found. What should happen?") and run the block again for this entry only, with `EARLIER_ATTEMPT=posted` or `EARLIER_ATTEMPT=retry`; with `INTERACTIVE` false (also in a bulk subagent) skip this entry, go on with the next one and report it (a bulk subagent counts it as `unsettled` in its STATUS line, never as done). On `FAILED`, perform no further thread action and report the remaining ones in Step 8, as for a failed check. Step 8 counts the continuation replies and PR comments next to the replies and resolutions.
 
-In bulk mode the coordinator runs this in one subagent per PR, only when `thread-actions.json` is not empty. It sets `DRAFT_DIR="$PR_DIR/post"`, `RUN_MARKER="<run id>/pr-<n>"`, `PR_NUMBER`, `OWNER`, `REPO` and `GH_USER` from the run state, and records each completed action the moment it completes, so a resumed run does it once: a resolution reply and a continuation reply with `bulk-state.sh record <run> <n> reply <root comment id> <reply id>`, a resolution with `resolved <thread id>`, and a PR conversation comment with `pr_comment <source_id> <comment id>` (from `POSTED` or `FOUND`). It skips the entries already recorded in `.actions` (`replies`, `resolved`, `pr_comments`).
+In bulk mode the coordinator runs this in one subagent per PR, only when `thread-actions.json` is not empty. It sets `DRAFT_DIR="$PR_DIR/post"`, `RUN_MARKER="<run id>/pr-<n>"`, `POSTING_MODE` (the run's recorded posting mode), `PR_NUMBER`, `OWNER`, `REPO` and `GH_USER` from the run state, and records each completed action the moment it completes, so a resumed run does it once: a resolution reply and a continuation reply with `bulk-state.sh record <run> <n> reply <root comment id> <reply id>`, a resolution with `resolved <thread id>`, and a PR conversation comment with `pr_comment <source_id> <comment id>` (from `POSTED` or `FOUND`). It skips the entries already recorded in `.actions` (`replies`, `resolved`, `pr_comments`).
 
 ### 7.5m: Error Recovery
 
-`post-review.sh` implements this recovery (the marker search after a timeout, the failure type, and the recovery file `$DRAFT_DIR/recovery.json`); this section describes it and what to tell the user. A single-PR draft directory lies inside the run directory that Step 8 removes, so after a `FAILED` result copy that recovery file to the persistent recovery directory below and name the copy to the user.
+`post-review.sh` implements this recovery (the search after a timeout, the failure type, and the recovery file `$DRAFT_DIR/recovery.json`); this section describes it and what to tell the user. A single-PR draft directory lies inside the run directory that Step 8 removes, so after a `FAILED` result copy that recovery file to the persistent recovery directory below and name the copy to the user.
 
-**A timeout does not mean nothing was posted.** Large reviews often come back as HTTP 502/504 although GitHub created them. `post-review.sh` already waits about 20 seconds after such an answer and looks for a review by `GH_USER` that carries this run's marker line; it answers `FOUND <review_id>` when there is one, so do not search again yourself. A `FAILED` result means that search found nothing: never retry the post within this run, which could post a duplicate.
+**A timeout does not mean nothing was posted.** Large reviews often come back as HTTP 502/504 although GitHub created them. `post-review.sh` already waits about 20 seconds after such an answer and looks for a review by `GH_USER` that carries this run's review line, or that has the same text at the same commit since the attempt began; it answers `FOUND <review_id>` when there is one, so do not search again yourself. A `FAILED` result means that search found nothing. The attempt then stays open in the local record, and the next post of this review answers `FOUND` or `UNSETTLED` instead of posting a duplicate; never retry the post within this run on your own.
 
 If the review posting fails, detect the failure type and respond accordingly:
 
@@ -1893,7 +1901,7 @@ esac
 
 `commands/bulk.md` runs this file's pipeline once per PR of a bulk review, in worker mode. Two goals: a bounded coordinator context (FR-010), and a fresh context for every judgment about a PR, so that nothing seen in one PR (its code, diff, description, linked issues or review history) shapes the analysis of another. Every subagent reads its inputs from and writes its result to the PR's directory, and returns exactly one status line. This section is the whole protocol the coordinator executes.
 
-**Inputs** (set by `bulk.md` for each PR): `WORKER_MODE=true`, `CORE_DIR`, `RUNTIME` (`$CORE_DIR/scripts/reviewer-runtime.sh`), `PROJECT_DIR` (the invoking repository), `REVIEW_ROOT` (the PR's worktree), `PR_NUMBER`, `PR_DIR` (`<bulk run dir>/pr-<n>`), `EXPECTED_HEAD` (the analyzed head), `BASE_REF` (the base branch ref from the checkout, such as `origin/<base branch>`), `RUN_MARKER` (`<bulk run id>/pr-<n>`), `MIN_CONFIDENCE`, `UNTRUSTED_CHECKOUT` (`true` for a fork PR, see Untrusted Checkout in Step 2), `GH_USER` (authenticated user from the bulk run state), for the drafting worker also `CAN_REQUEST_CHANGES` and (unattended) `REVIEW_EVENT_OVERRIDE`, and the run's per-PR options (reviewer selection, `--no-meta-review`, `--max-rounds`, `--hints`, `--sequential`, `--parallel`, `--config`, `--profile`).
+**Inputs** (set by `bulk.md` for each PR): `WORKER_MODE=true`, `CORE_DIR`, `RUNTIME` (`$CORE_DIR/scripts/reviewer-runtime.sh`), `PROJECT_DIR` (the invoking repository), `REVIEW_ROOT` (the PR's worktree), `PR_NUMBER`, `PR_DIR` (`<bulk run dir>/pr-<n>`), `EXPECTED_HEAD` (the analyzed head), `BASE_REF` (the base branch ref from the checkout, such as `origin/<base branch>`), `RUN_MARKER` (`<bulk run id>/pr-<n>`), `POSTING_MODE` (the run's recorded posting mode, `bulk-state.sh posting-mode <run id>`), `MIN_CONFIDENCE`, `UNTRUSTED_CHECKOUT` (`true` for a fork PR, see Untrusted Checkout in Step 2), `GH_USER` (authenticated user from the bulk run state), for the drafting worker also `CAN_REQUEST_CHANGES` and (unattended) `REVIEW_EVENT_OVERRIDE`, and the run's per-PR options (reviewer selection, `--no-meta-review`, `--max-rounds`, `--hints`, `--sequential`, `--parallel`, `--config`, `--profile`).
 
 **Rules for worker mode:**
 - **The coordinator never reads a findings file into its own context.** It reads counts with `jq` only. The one exception is the interactive "review findings" drill-down in `bulk.md`, which presents one PR's findings to the user.
@@ -2014,7 +2022,7 @@ jq '[.[] | select((((.fix // "") | test("\\S")) or .severity == "Critical" or .s
 
 Read `$PR_DIR/scope/history.json` and `continuity.json`. Apply Follow-up Continuity reporting. The continuation responses it calls for (a continuation reply in the linked existing thread, or a linked PR conversation comment for a summary-only discussion) are drafted in 7.5f into `$DRAFT_DIR/thread-actions.json` together with the resolutions, and are sent only in the post phase after approval (the coordinator runs 7.5l2 after the Approve pass). No-new-inline results with pending material continuations receive an approved accurate progress/linked response, never the no-issues marker shortcut. Do not post duplicate or already-answered candidates as new inline comments. In bulk mode the coordinator's `post-review.sh` call performs the live history/head checks before the review is posted and before each thread action; the drafting worker itself performs no remote action.
 
-One subagent per PR, dispatched by `bulk.md` in the Prepare pass of apply for a decision that contains `post`. It runs the Draft half of Step 7.5 non-interactively, with `DRAFT_DIR="$PR_DIR/post"` and `FACTS_FILE="$PR_DIR/facts.json"`, and **makes no write API call** (no review, no reply, no resolution): the coordinator posts the approved draft with `post-review.sh` after the Approve pass, and runs the approved thread actions (7.5l2). Its flow: reuse an unchanged draft (item 1 below); otherwise draft (item 2 below): 7.5a to 7.5e, 7.5f collecting the proposed thread actions only, 7.5k writing `slots.json`, the 7.5i prose rewrite of the slot text, then the assemble, check and preview block of 7.5k2 with its one redraft; it ends with one status line (below). The inputs and the differences from the single-PR flow:
+One subagent per PR, dispatched by `bulk.md` in the Prepare pass of apply for a decision that contains `post`. It runs the Draft half of Step 7.5 non-interactively, with `DRAFT_DIR="$PR_DIR/post"`, `SCOPE_DIR="$PR_DIR/scope"`, `FACTS_FILE="$PR_DIR/facts.json"` and `POSTING_MODE`, and **makes no write API call** (no review, no reply, no resolution): the coordinator posts the approved draft with `post-review.sh` after the Approve pass, and runs the approved thread actions (7.5l2). Its flow: reuse an unchanged draft (item 1 below); otherwise draft (item 2 below): 7.5a to 7.5e, 7.5f collecting the proposed thread actions only, 7.5k writing `slots.json`, the 7.5i prose rewrite of the slot text, then the assemble, check and preview block of 7.5k2 with its one redraft; it ends with one status line (below). The inputs and the differences from the single-PR flow:
 - findings: `$PR_DIR/accepted.json` when curated, otherwise `$PR_DIR/findings.json`; exclude fixed findings and carried concerns from new inline comments. An approved unchanged-request acknowledgment may have an empty inline array. Other empty results follow the bulk marker/skip decision and Step 7.5h; when no review is posted, item 3 below drafts the thread actions 7.5f proposed alone, or returns `STATUS ok nothing-to-post` when there are none.
 - review type: `REVIEW_EVENT_OVERRIDE` when set (unattended mode: `COMMENT`), otherwise the 7.5k rule with `CAN_REQUEST_CHANGES` as passed by `bulk.md` (`true` when the PR author is not the authenticated user; Step 5b does not run in worker mode, so the worker never computes it itself)
 - `commit_id` = `EXPECTED_HEAD` (as `REVIEWED_HEAD`), marker suffix `RUN_MARKER`
@@ -2037,7 +2045,9 @@ INPUTS_KEY=$(python3 -B "$CORE_DIR/scripts/review_draft.py" inputs-key --expecte
 TAO=""
 if [ -f "$DRAFT_DIR/draft.json" ] && [ "$(jq -r '.inputs_key // ""' "$DRAFT_DIR/draft.json")" = "$INPUTS_KEY" ]; then
   # A review draft, or thread actions without a review (item 3, no payload)
-  if [ -f "$DRAFT_DIR/payload.json" ]; then TAO=no
+  # (a review assembled in the other posting mode is drafted again)
+  if [ -f "$DRAFT_DIR/payload.json" ]; then
+    [ "$(jq -r '.mode // ""' "$DRAFT_DIR/draft.json")" != "$POSTING_MODE" ] || TAO=no
   elif jq -e '.thread_actions_only == true' "$DRAFT_DIR/draft.json" >/dev/null && [ -f "$DRAFT_DIR/thread-actions.json" ]; then TAO=yes
   fi
 fi
@@ -2046,7 +2056,7 @@ if [ -n "$TAO" ]; then
   # deterministic), so they never belong to an earlier, interrupted attempt
   rm -f "$DRAFT_DIR/lint.json"
   python3 -B "$CORE_DIR/scripts/review_draft.py" lint --draft "$DRAFT_DIR" --facts "$FACTS_FILE" \
-    --expected-head "$EXPECTED_HEAD" --run-marker "${RUN_MARKER:-}" >/dev/null 2>&1
+    --expected-head "$EXPECTED_HEAD" --run-marker "${RUN_MARKER:-}" --mode "$POSTING_MODE" >/dev/null 2>&1
   LINT_RC=$?
   # A usage error (2) or a missing check result: no status line, draft again
   if [ "$LINT_RC" -le 1 ] && jq -e 'type == "array"' "$DRAFT_DIR/lint.json" >/dev/null 2>&1; then
@@ -2086,7 +2096,7 @@ jq -n --arg key "$INPUTS_KEY" --arg fp "$FP" '{inputs_key: $key, fingerprint: $f
   > "$DRAFT_DIR/draft.json"
 # The check covers the thread-action text (no review, so no marker or commit)
 python3 -B "$T" lint --draft "$DRAFT_DIR" --facts "$FACTS_FILE" \
-  --expected-head "$EXPECTED_HEAD" --run-marker "${RUN_MARKER:-}" >/dev/null 2>"$DRAFT_DIR/lint.err"
+  --expected-head "$EXPECTED_HEAD" --run-marker "${RUN_MARKER:-}" --mode "$POSTING_MODE" >/dev/null 2>"$DRAFT_DIR/lint.err"
 if ! jq -e 'type == "array"' "$DRAFT_DIR/lint.json" >/dev/null 2>&1; then
   echo "STATUS failed reason=the draft check did not run: $(tail -n 1 "$DRAFT_DIR/lint.err")"
   exit 0

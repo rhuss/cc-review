@@ -629,8 +629,10 @@ class GitHub:
         return contents, complete
 
 
-def result_marker(request):
-    return '<!-- cc-review:ci-result:v1 ' + digest([request['repository'], request['number'], request['operation'], request['fingerprint']]) + ' -->'
+def result_marker(request, thread_id=None):
+    """The line that lets a retry recognize what was already published; a thread reply names its thread."""
+    return ('<!-- cc-review:ci-result:v1 ' + digest([request['repository'], request['number'], request['operation'], request['fingerprint']])
+            + (' thread=' + digest(thread_id) if thread_id else '') + ' -->')
 
 
 class Coordinator:
@@ -693,7 +695,7 @@ class Coordinator:
             summary = next((read_summary(c.get('body')) for c in snapshot['comments'] if c['id'] == cid), '') if cid else ''
         # Completed rows show the publisher's fixed outcome; the model's reasoning stays in the step summary.
         entries[request['operation']] = {'state': state, 'fingerprint': request['fingerprint'],
-            'updated_at': time.time(), 'run_id': self.run_id, 'run_url': self.run_url,
+            'updated_at': time.time(), 'run_url': self.run_url,
             'reason': '' if state == 'completed' else short_reason(reason), 'outcome': outcome}
         payload = {'body': status_body(entries, summary)}
         if cid:
@@ -1060,11 +1062,13 @@ class Coordinator:
                            if os.environ.get('CC_REVIEW_RESOLVE_TOKEN') else self.api)
             answered = resolved = 0
             for reply in proposal.get('replies', []):
-                tid = reply['thread_id']; thread_marker = marker + '<!-- ' + digest(tid) + ' -->'
+                tid = reply['thread_id']; thread_marker = result_marker(request, tid)
+                # Earlier versions wrote the thread into a second, unnamed line.
+                known = (thread_marker, marker + '<!-- ' + digest(tid) + ' -->')
                 where = f"{threads[tid].get('path') or 'thread'}:{threads[tid].get('line') or ''}".rstrip(':')
                 # One failing thread must not cost the others their replies.
                 try:
-                    posted = any(thread_marker in c.get('body', '') and same_login((c.get('author') or {}).get('login'), self.bot)
+                    posted = any(any(m in c.get('body', '') for m in known) and same_login((c.get('author') or {}).get('login'), self.bot)
                                  for c in threads[tid]['comments']['nodes'])
                     if not posted:
                         self.api.call('POST', 'graphql', {'query': 'mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}',
@@ -1116,7 +1120,7 @@ class Coordinator:
         tree = self.api.call('POST', f'{root}/git/trees', {'base_tree': commit['tree']['sha'], 'tree': tree_entries})
         target = next((t for t in snapshot['threads'] if t['id'] == request.get('target_thread')), None)
         subject = f"fix: address review thread on {target.get('path')}:{target.get('line') or ''}".rstrip(':') if target else 'fix: apply cc-review maintainer request'
-        created = self.api.call('POST', f'{root}/git/commits', {'message': subject + '\n\n' + result_marker(request),
+        created = self.api.call('POST', f'{root}/git/commits', {'message': subject,
             'tree': tree['sha'], 'parents': [head]})
         fresh = self.api.call('GET', f"{root}/pulls/{request['number']}")
         if fresh['head']['sha'] != head: raise CIError('PR head moved; no fix pushed. Retry on its current head.')

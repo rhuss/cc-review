@@ -72,6 +72,13 @@ class AuthorPreview(unittest.TestCase):
         self.assertIn("- Push: none", text)
         self.assertNotIn("cc-review-triage", text)
 
+    def test_signatures_of_earlier_plans_are_not_shown(self):
+        plan = author_plan()
+        plan["replies"][0]["body"] = "Later.\n\n<!-- cc-review-triage:deferred -->"
+        text = tp.render(plan)
+        self.assertIn("Later.", text)
+        self.assertNotIn("<!--", text)
+
     def test_local_unpushed_holds_accepted_replies(self):
         text = tp.render(author_plan("71e5065aaaa"), flags=["local-unpushed"])
         self.assertIn("commit `71e5065` is NOT pushed", text)

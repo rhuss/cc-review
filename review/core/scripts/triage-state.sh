@@ -1,126 +1,100 @@
-#!/bin/bash
-# triage-state.sh - Manage PR triage state file
+#!/usr/bin/env bash
+# triage-state.sh - The handled review threads of a pull request
 #
 # Usage:
-#   triage-state.sh init <pr_number>
-#   triage-state.sh get <pr_number> <comment_id>
-#   triage-state.sh set <pr_number> <comment_id> <action> <reply_id>
-#   triage-state.sh list-unhandled <pr_number> <comment_ids_json>
-#   triage-state.sh cleanup [<pr_number>]
+#   triage-state.sh init <pr>                         INIT pr=<pr> recorded=<threads>
+#   triage-state.sh get <pr> <comment_id>             JSON (handledAt, action, ourReplyId,
+#                                                     resolved) or NOT_FOUND
+#   triage-state.sh set <pr> <comment_id> <action> <reply_id>
+#   triage-state.sh resolved <pr> <comment_id>        the thread was resolved on GitHub
+#   triage-state.sh may-resolve <pr> <comment_id>     YES, or NO and exit 1: a thread without a
+#                                                     recorded reply is never resolved
+#   triage-state.sh list-unhandled <pr> <comment_ids_json>
+#   triage-state.sh settle <pr> <threads_file>        after an interruption: looks for replies that
+#                                                     may have been posted; one line per thread,
+#                                                     FOUND <comment_id> <reply_id> or
+#                                                     UNSETTLED <comment_id> <started_at>
+#   triage-state.sh answer <pr> <comment_id> posted|retry   the user's answer to UNSETTLED
 #
-# State file: .cc-review/.triage-state.json
+# <comment_id> is the REST database id of the thread's first comment.
+#
+# The state is in the local record of the repository and login (local_record.py), shared by
+# every clone and worktree. TRIAGE_REPOSITORY (owner/name) and TRIAGE_USER name them; without
+# them gh is asked. TRIAGE_STATE_FILE (default .cc-review/.triage-state.json) is the file in
+# which earlier versions kept the state: it is read once, and never written.
 
 set -euo pipefail
 
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STATE_FILE="${TRIAGE_STATE_FILE:-.cc-review/.triage-state.json}"
 
-_TMPFILES=()
-_cleanup_tmp() { rm -f ${_TMPFILES[@]+"${_TMPFILES[@]}"}; }
-trap _cleanup_tmp EXIT
-
-now_iso() {
-  date -u +%Y-%m-%dT%H:%M:%SZ
+usage() {
+  echo "Usage: triage-state.sh {init <pr>|get <pr> <comment_id>|set <pr> <comment_id> <action> <reply_id>|resolved <pr> <comment_id>|may-resolve <pr> <comment_id>|list-unhandled <pr> <comment_ids_json>|settle <pr> <threads_file>|answer <pr> <comment_id> posted|retry}" >&2
+  exit 2
 }
 
-ensure_file() {
-  if [ ! -f "$STATE_FILE" ]; then
-    mkdir -p "$(dirname "$STATE_FILE")"
-    echo '{}' > "$STATE_FILE"
-  fi
+record() {
+  local subcommand="$1"
+  shift
+  python3 -B "$SCRIPT_DIR/local_record.py" "$subcommand" --repo "$REPOSITORY" --user "$LOGIN" --pr "$PR" "$@"
 }
 
-do_init() {
-  [ $# -eq 1 ] || { echo "Usage: triage-state.sh init <pr_number>" >&2; exit 2; }
-  local pr="$1"
-  [ -n "$pr" ] || { echo "ERROR: pr_number cannot be empty" >&2; exit 2; }
-  ensure_file
-  local tmp
-  tmp=$(mktemp); _TMPFILES+=("$tmp")
-  if jq -e --arg pr "$pr" '.[$pr]' "$STATE_FILE" >/dev/null 2>&1; then
-    jq --arg pr "$pr" --arg ts "$(now_iso)" \
-      '.[$pr].lastRun = $ts' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-  else
-    jq --arg pr "$pr" --arg ts "$(now_iso)" \
-      '.[$pr] = {"lastRun": $ts, "comments": {}}' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-  fi
-  echo "INIT pr=$pr"
+threads() {
+  record thread-state --import-file "$STATE_FILE"
 }
 
-do_get() {
-  [ $# -eq 2 ] || { echo "Usage: triage-state.sh get <pr_number> <comment_id>" >&2; exit 2; }
-  local pr="$1" comment_id="$2"
-  ensure_file
-  local result
-  result=$(jq -r --arg pr "$pr" --arg cid "$comment_id" \
-    '.[$pr].comments[$cid] // empty' "$STATE_FILE" 2>/dev/null)
-  if [ -n "$result" ]; then
-    echo "$result"
-  else
-    echo "NOT_FOUND"
-  fi
-}
+[ $# -ge 2 ] || usage
+COMMAND="$1" PR="$2"
+shift 2
+[[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: pr must be a positive integer" >&2; exit 2; }
+case "$COMMAND:$#" in
+  init:0|get:1|set:3|resolved:1|may-resolve:1|list-unhandled:1|settle:1|answer:2) ;;
+  *) usage ;;
+esac
+for value in "$@"; do
+  [ -n "$value" ] || { echo "ERROR: all arguments must be non-empty" >&2; exit 2; }
+done
+REPOSITORY="${TRIAGE_REPOSITORY:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
+LOGIN="${TRIAGE_USER:-$(gh api user -q .login)}"
 
-do_set() {
-  [ $# -eq 4 ] || { echo "Usage: triage-state.sh set <pr_number> <comment_id> <action> <reply_id>" >&2; exit 2; }
-  local pr="$1" comment_id="$2" action="$3" reply_id="$4"
-  [ -n "$pr" ] && [ -n "$comment_id" ] && [ -n "$action" ] && [ -n "$reply_id" ] || {
-    echo "ERROR: all arguments must be non-empty" >&2; exit 2
-  }
-  ensure_file
-  local tmp
-  tmp=$(mktemp); _TMPFILES+=("$tmp")
-  jq --arg pr "$pr" --arg cid "$comment_id" --arg act "$action" \
-     --arg rid "$reply_id" --arg ts "$(now_iso)" \
-    '.[$pr].comments[$cid] = {"handledAt": $ts, "action": $act, "ourReplyId": $rid}' \
-    "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-  echo "SET pr=$pr comment=$comment_id action=$action"
-}
-
-do_list_unhandled() {
-  [ $# -eq 2 ] || { echo "Usage: triage-state.sh list-unhandled <pr_number> <comment_ids_json>" >&2; exit 2; }
-  local pr="$1" comment_ids_json="$2"
-  if ! echo "$comment_ids_json" | jq empty 2>/dev/null; then
-    echo "ERROR: comment_ids_json is not valid JSON" >&2
-    return 1
-  fi
-  ensure_file
-  local handled
-  handled=$(jq --arg pr "$pr" '[.[$pr].comments // {} | keys[]]' "$STATE_FILE" 2>/dev/null)
-  echo "$comment_ids_json" | jq -r --argjson handled "$handled" '
-    [.[] | select(. as $id | $handled | index($id | tostring) | not)]
-  '
-}
-
-do_cleanup() {
-  if [ ! -f "$STATE_FILE" ]; then
-    echo "NO_STATE"
-    return 0
-  fi
-  if [ $# -gt 0 ]; then
-    local pr="$1"
-    [ -n "$pr" ] || { echo "ERROR: pr_number cannot be empty" >&2; exit 2; }
-    local tmp
-    tmp=$(mktemp); _TMPFILES+=("$tmp")
-    jq --arg pr "$pr" 'del(.[$pr])' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-    echo "CLEANUP pr=$pr"
-  else
-    rm -f "$STATE_FILE"
-    echo "CLEANUP_ALL"
-  fi
-}
-
-case "${1:-}" in
+case "$COMMAND" in
   init)
-    shift; do_init "$@" ;;
+    STATE=$(threads)
+    WARNING=$(printf '%s' "$STATE" | jq -r '.warning // ""')
+    [ -z "$WARNING" ] || echo "Warning: $WARNING" >&2
+    echo "INIT pr=$PR recorded=$(printf '%s' "$STATE" | jq '.threads | length')" ;;
   get)
-    shift; do_get "$@" ;;
+    threads | jq -r --arg c "$1" '.threads[$c] | if . == null then "NOT_FOUND"
+      else {handledAt: .handled_at, action, ourReplyId: (.reply_ids | last), resolved} | tojson end' ;;
   set)
-    shift; do_set "$@" ;;
+    # An action without a reply (skipped) passes a word such as "none" as the reply id
+    case "$3" in
+      user-confirmed) set -- "$1" "$2" --reply-id "$3" ;;
+      *[!0-9]*) set -- "$1" "$2" ;;
+      *) set -- "$1" "$2" --reply-id "$3" ;;
+    esac
+    ROOT="$1" ACTION="$2"
+    shift 2
+    record put-thread --root "$ROOT" --action "$ACTION" --import-file "$STATE_FILE" "$@" >/dev/null
+    echo "SET pr=$PR comment=$ROOT action=$ACTION" ;;
+  resolved)
+    record put-thread --root "$1" --resolved --import-file "$STATE_FILE" >/dev/null
+    echo "RESOLVED pr=$PR comment=$1" ;;
+  may-resolve)
+    if threads | jq -e --arg c "$1" '(.threads[$c].reply_ids // []) | length > 0' >/dev/null; then
+      echo YES
+    else
+      echo NO
+      exit 1
+    fi ;;
   list-unhandled)
-    shift; do_list_unhandled "$@" ;;
-  cleanup)
-    shift; do_cleanup "$@" ;;
-  *)
-    echo "Usage: triage-state.sh {init|get|set|list-unhandled|cleanup}" >&2
-    exit 2 ;;
+    printf '%s' "$1" | jq empty 2>/dev/null || { echo "ERROR: comment_ids_json is not valid JSON" >&2; exit 1; }
+    threads | jq --argjson ids "$1" '.threads as $t | [$ids[] | select($t[tostring] == null)]' ;;
+  settle)
+    record settle-threads --threads-file "$1" | jq -r '
+      (.settled[] | "FOUND \(.root) \(.post_id)"), (.unsettled[] | "UNSETTLED \(.root) \(.started_at)")' ;;
+  answer)
+    case "$2" in posted|retry) ;; *) usage ;; esac
+    record answer-thread --root "$1" --answer "$2" >/dev/null
+    echo "ANSWER pr=$PR comment=$1 $2" ;;
 esac

@@ -3,9 +3,9 @@
 #
 # Usage:
 #   bulk-apply.sh head <run> <n>
-#   bulk-apply.sh marker <run> <n>
+#   bulk-apply.sh marker <run> <n> [--earlier-attempt posted|retry]
 #   bulk-apply.sh review-push <run> <n>
-#   bulk-apply.sh triage <run> <n>
+#   bulk-apply.sh triage <run> <n> [--earlier-attempt <key>=posted|retry]...
 #
 # Every completed sub-action is recorded in the run state the moment it
 # completes, and an already recorded one is never repeated, so a resumed run
@@ -13,14 +13,23 @@
 #
 # Output (stdout, one line):
 #   head         OK <sha> | MOVED <sha> | CLOSED <state>
-#   marker       POSTED <id> | FOUND <id> | RECORDED <id> | STALE
+#   marker       POSTED <id> | FOUND <id> | CONFIRMED <time> | RECORDED <id> |
+#                STALE | UNSETTLED <time> (exit 1: an attempt started then may
+#                have gone through; ask the user and pass --earlier-attempt)
 #   review-push  PUSHED <sha> | UP-TO-DATE | STALE | DENIED
 #   triage       ACTIONED ... | PARTIAL failed=<n> ... | STALE | DENIED ...
 #                (DENIED: no push permission; the fixes stay unpushed, the
 #                replies that do not depend on them are posted)
+#                | WITHHELD unsettled=<n> ... (unattended mode only)
 #
-# triage uses the invoking repository's triage state ($TRIAGE_STATE_FILE,
-# default <repo root>/.cc-review/.triage-state.json).
+# triage first prints one line "UNSETTLED <key> <time>" for each reply (<key> is
+# the comment id) or summary (<key> is "summary") that an attempt started at
+# <time> may already have posted. It is not posted; ask the user and run again
+# with --earlier-attempt <key>=posted (it is there) or <key>=retry (post it now).
+#
+# Every reply and summary is posted by post-once.sh through the local record,
+# which also keeps the handled threads (triage-state.sh). $TRIAGE_STATE_FILE
+# (default <repo root>/.cc-review/.triage-state.json) is only read, once.
 #
 # Exit codes: 0 ok, 1 failure, 2 usage error, 75 hosting-service rate limit
 # (stderr "Error: RATE_LIMITED").
@@ -32,7 +41,7 @@ BULK_STATE="$SCRIPT_DIR/bulk-state.sh"
 PR_WORKTREE="$SCRIPT_DIR/pr-worktree.sh"
 
 _TMPFILES=()
-_cleanup_tmp() { rm -f ${_TMPFILES[@]+"${_TMPFILES[@]}"}; }
+_cleanup_tmp() { rm -rf ${_TMPFILES[@]+"${_TMPFILES[@]}"}; }
 trap _cleanup_tmp EXIT
 
 tmpfile() {
@@ -104,123 +113,178 @@ do_head() {
   fi
 }
 
-# The no-findings marker (FR-021a): a short comment review on the analyzed
-# head carrying this run's marker, so later runs see the PR as reviewed there
+# review_done: true when this review is already on the PR; reports it and, last,
+# keeps its id in the run state (the local record knows the review by then)
+review_done() {
+  local answer
+  posted_review > "$T/answer" || return 1
+  answer=$(cat "$T/answer")
+  [ -z "$REVIEW_ID" ] || "$BULK_STATE" record "$RUN" "$PR" review_id "$REVIEW_ID" >/dev/null
+  echo "$answer"
+}
+
+# marker_stale <reason>: the PR moved on; nothing was posted
+marker_stale() {
+  REASON="$1" "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' '.reason=env.REASON' >/dev/null
+  echo "STALE"
+}
+
+# The no-findings review (FR-021a): a short comment review on the analyzed head,
+# so later runs see the PR as reviewed there. In marker mode it ends with this
+# run's review line; in both modes the local record keeps what it covered.
 do_marker() {
+  local EARLIER="" OWNER REPO GH_LOGIN EXPECTED MARKER MODE T
+  if [ $# -eq 5 ] && [ "$4" = --earlier-attempt ]; then
+    case "$5" in posted|retry) EARLIER="$5" ;; *) echo "Error: --earlier-attempt must be posted or retry" >&2; exit 2 ;; esac
+    set -- "$1" "$2" "$3"
+  fi
   check_args "$@"
   RUN="$2" PR="$3"
-  local state recorded owner repo head marker reviews err found body payload out rc=0 id
-  local completion_file completion_input completion_result completion_text
-  local candidate_file live_head fresh_threads fresh_complete fresh_outcomes refresh_input refreshed
+  local state recorded head line scope completion text body REVIEW_ID="" rc=0 id url submitted attempt
+  local live_head fresh_complete outcomes
   state=$(state_file "$RUN")
   recorded=$(pr_field '.actions.review_id // ""')
   if [ -n "$recorded" ]; then
     echo "RECORDED $recorded"
     return
   fi
-  owner=$(jq -r '.repo.owner' "$state")
-  repo=$(jq -r '.repo.name' "$state")
+  OWNER=$(jq -r '.repo.owner' "$state")
+  REPO=$(jq -r '.repo.name' "$state")
+  GH_LOGIN=$(jq -r '.gh_user' "$state")
   head=$(pr_field '.expected_head // ""')
   [ -n "$head" ] || { echo "Error: PR #$PR has no expected head in run $RUN" >&2; exit 1; }
-  marker="<!-- cc-review:run-id:$RUN/pr-$PR -->"
+  EXPECTED="$head" MARKER="$RUN/pr-$PR"
+  MODE=$("$BULK_STATE" posting-mode "$RUN")
+  T=$(mktemp -d); _TMPFILES+=("$T")
+  mkdir -p "$T/current"
   # shellcheck source=platform.sh
   . "$SCRIPT_DIR/platform.sh"
+  # shellcheck source=post-lib.sh
+  . "$SCRIPT_DIR/post-lib.sh"
 
-  # A marker this run already posted (an interrupted earlier attempt) is
-  # recorded instead of posted twice; only the user posts this run's markers
-  reviews=$(tmpfile); err=$(tmpfile)
-  if ! try "$err" fetch_reviews "$owner" "$repo" "$PR" > "$reviews"; then
-    echo "Error: cannot read the reviews of PR #$PR: $(tail -n 1 "$err")" >&2
+  scope="$(dirname "$state")/pr-$PR/scope"
+  completion="$scope/completion.json"
+  text="cc-review found no issues at"
+  if [ -f "$completion" ] && [ "$(jq -r '.complete' "$completion")" != true ]; then
+    text="cc-review could not complete all checks at"
+  fi
+  printf '%s `%s`.' "$text" "${head:0:7}" > "$T/body.md"
+
+  # An interrupted earlier attempt of this run is recorded instead of posted
+  # twice; only the user posts this run's reviews
+  if ! find_marker; then
+    echo "Error: cannot read the reviews of PR #$PR: $(tail -n 1 "$T/reviews.err")" >&2
     exit 1
   fi
-  found=$(jq -r --arg m "$marker" --arg me "$(jq -r '.gh_user' "$state")" \
-    '[.[] | select(.author.login == $me and ((.body // "") | contains($m)))] | first | .databaseId // empty' "$reviews")
-  if [ -n "$found" ]; then
-    "$BULK_STATE" record "$RUN" "$PR" review_id "$found" >/dev/null
-    echo "FOUND $found"
-    return
+  if ! claim_review --check && [ ! -s "$T/found" ]; then
+    echo "Error: $(cat "$T/claim.err")" >&2
+    exit 1
+  fi
+  if review_done; then return; fi
+  if [ "$(claimed result)" = unsettled ]; then
+    echo "UNSETTLED $(claimed started_at)"
+    exit 1
   fi
 
-  body=$(printf 'cc-review found no issues at `%s`.\n\n%s' "${head:0:7}" "$marker")
-  completion_file="$(dirname "$state")/pr-$PR/scope/completion.json"
-  if [ -f "$completion_file" ]; then
-    candidate_file="$(dirname "$completion_file")/completion-input.json"
-    if [ "$(jq -r '.complete' "$completion_file")" = true ]; then
-      if [ -f "$candidate_file" ]; then
-        live_head=$(do_head "$@") || return $?
+  if [ -f "$completion" ]; then
+    if [ "$(jq -r '.complete' "$completion")" = true ]; then
+      if [ -f "$scope/completion-input.json" ]; then
+        live_head=$(do_head head "$RUN" "$PR") || return $?
         if [ "$live_head" != "OK $head" ]; then
-          "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' \
-            '.reason="PR changed before completion publication; re-analyze"' >/dev/null
-          echo "STALE"; return
+          marker_stale "PR changed before completion publication; re-analyze"; return
         fi
-        fresh_threads=$(tmpfile); fresh_complete=true
-        fetch_pr_threads "$PR" > "$fresh_threads" || fresh_complete=false
-        if ! jq -e 'type == "array"' "$fresh_threads" >/dev/null 2>&1; then
-          printf '[]\n' > "$fresh_threads"; fresh_complete=false
+        fresh_complete=true
+        fetch_pr_threads "$PR" > "$T/threads.json" || fresh_complete=false
+        if ! jq -e 'type == "array"' "$T/threads.json" >/dev/null 2>&1; then
+          printf '[]\n' > "$T/threads.json"; fresh_complete=false
         fi
-        fresh_outcomes="$(dirname "$completion_file")/outcomes.json"
-        if [ ! -f "$fresh_outcomes" ]; then
-          fresh_outcomes=$(tmpfile); printf '[]\n' > "$fresh_outcomes"
+        outcomes="$scope/outcomes.json"
+        if [ ! -f "$outcomes" ]; then
+          outcomes="$T/outcomes.json"; printf '[]\n' > "$outcomes"
         fi
-        refresh_input=$(tmpfile); refreshed=$(tmpfile)
-        jq -n --slurpfile candidate "$candidate_file" --slurpfile threads "$fresh_threads" \
-          --slurpfile outcomes "$fresh_outcomes" --arg head "$head" --argjson complete "$fresh_complete" \
+        jq -n --slurpfile candidate "$scope/completion-input.json" --slurpfile threads "$T/threads.json" \
+          --slurpfile outcomes "$outcomes" --arg head "$head" --argjson complete "$fresh_complete" \
           '{candidate:$candidate[0],outcomes:$outcomes[0],threads_snapshot:{
-            identity:$candidate[0].scope.identity,head_oid:$head,threads:$threads[0],threads_complete:$complete}}' > "$refresh_input"
-        python3 "$SCRIPT_DIR/review_scope.py" refresh --input "$refresh_input" > "$refreshed" || exit 1
-        completion_file="$refreshed"
+            identity:$candidate[0].scope.identity,head_oid:$head,threads:$threads[0],threads_complete:$complete}}' > "$T/refresh.json"
+        python3 "$SCRIPT_DIR/review_scope.py" refresh --input "$T/refresh.json" > "$T/completion.json" || exit 1
       else
-        refreshed=$(tmpfile)
-        printf '{"complete":false,"marker":""}\n' > "$refreshed"
-        completion_file="$refreshed"
+        printf '{"complete":false}\n' > "$T/completion.json"
       fi
+    else
+      cp "$completion" "$T/completion.json"
     fi
-    completion_input=$(tmpfile); completion_result=$(tmpfile)
-    jq -n --slurpfile completion "$completion_file" --arg user "$(jq -r '.gh_user' "$state")" \
-      --arg repository "$owner/$repo" --argjson pr "$PR" --arg run "$RUN/pr-$PR" --arg head "$head" \
+    jq -n --slurpfile completion "$T/completion.json" --arg user "$GH_LOGIN" \
+      --arg repository "$OWNER/$REPO" --argjson pr "$PR" --arg run "$MARKER" --arg head "$head" \
       '{completion:$completion[0],identity:{host:"github.com",repository:$repository,user:$user,pr:$pr},run_id:$run,head_oid:$head}' \
-      > "$completion_input"
-    python3 "$SCRIPT_DIR/review_scope.py" publication --input "$completion_input" > "$completion_result" || {
+      > "$T/publication-input.json"
+    python3 "$SCRIPT_DIR/review_scope.py" publication --input "$T/publication-input.json" > "$T/publication.json" || {
       echo "Error: saved completion evidence is invalid; re-analyze PR #$PR" >&2; exit 1;
     }
-    completion_text=$(jq -r '.marker' "$completion_result")
-    if [ "$(jq -r '.complete' "$completion_result")" != true ]; then
-      body=$(printf 'cc-review could not complete all checks at `%s`.\n\n%s' "${head:0:7}" "$marker")
+    line=$(jq -r '.marker' "$T/publication.json")
+    if [ "$(jq -r '.complete' "$T/publication.json")" = true ]; then
+      text="cc-review found no issues at"
+    else
+      text="cc-review could not complete all checks at"
     fi
-    body="$body
-$completion_text"
+  else
+    # Without scope evidence the review names its run, never a range
+    printf 'null\n' > "$T/completion.json"
+    line="<!-- cc-review:run-id:$MARKER incomplete -->"
   fi
-  payload=$(tmpfile)
+  body=$(printf '%s `%s`.' "$text" "${head:0:7}")
+  [ "$MODE" != markers ] || body=$(printf '%s\n\n%s' "$body" "$line")
+  printf '%s' "$body" > "$T/body.md"
   jq -n --arg body "$body" --arg commit "$head" \
-    '{body: $body, event: "COMMENT", commit_id: $commit, comments: []}' > "$payload"
-  out=$(tmpfile)
-  if [ -f "$completion_file" ]; then
-    live_head=$(do_head "$@") || return $?
+    '{body: $body, event: "COMMENT", commit_id: $commit, comments: []}' > "$T/payload.json"
+  if [ -f "$completion" ]; then
+    live_head=$(do_head head "$RUN" "$PR") || return $?
     if [ "$live_head" != "OK $head" ]; then
-      "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' \
-        '.reason="PR changed after thread refresh; re-analyze"' >/dev/null
-      echo "STALE"; return
+      marker_stale "PR changed after thread refresh; re-analyze"; return
     fi
   fi
-  # post_review merges gh's stderr into its output
-  post_review "$owner" "$repo" "$PR" "$payload" > "$out" 2>"$err" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    if rate_limited "$out" "$err"; then
-      echo "Error: RATE_LIMITED" >&2
-      exit 75
-    fi
-    # GitHub rejects a commit_id that is no longer the PR's head line
-    if grep -q '422' "$out" "$err" && grep -qi 'commit' "$out" "$err"; then
-      "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' \
-        '.reason="stale, re-run needed: the PR head moved; review not posted"' >/dev/null
-      echo "STALE"
-      return
-    fi
-    echo "Error: posting the marker review on PR #$PR failed: $(cat "$out" "$err" | tail -n 1)" >&2
+
+  review_covers "$T/completion.json"
+  claim_review || { echo "Error: $(cat "$T/claim.err")" >&2; exit 1; }
+  if review_done; then return; fi
+  if [ "$(claimed result)" = unsettled ]; then
+    echo "UNSETTLED $(claimed started_at)"
     exit 1
   fi
-  id=$(jq -r '.id // empty' "$out" 2>/dev/null || true)
-  [ -n "$id" ] || { echo "Error: posting the marker review on PR #$PR returned no review id" >&2; exit 1; }
+  attempt=$(claimed attempt_id)
+  EARLIER=""
+  # post_review merges gh's stderr into its output
+  post_review "$OWNER" "$REPO" "$PR" "$T/payload.json" > "$T/out" 2>"$T/err" || rc=$?
+  id=$(jq -r '.id // empty' "$T/out" 2>/dev/null || true)
+  if [ "$rc" -ne 0 ] || [ -z "$id" ]; then
+    if [ "$rc" -ne 0 ] && { rate_limited "$T/out" "$T/err" || refused "$T/out" "$T/err"; }; then
+      record_cli abandon --attempt-id "$attempt" >/dev/null 2>&1 || true
+      if rate_limited "$T/out" "$T/err"; then
+        echo "Error: RATE_LIMITED" >&2
+        exit 75
+      fi
+      # GitHub rejects a commit_id that is no longer the PR's head line
+      if grep -q '422' "$T/out" "$T/err" && grep -qi 'commit' "$T/out" "$T/err"; then
+        marker_stale "stale, re-run needed: the PR head moved; review not posted"
+        return
+      fi
+    else
+      # The review may exist: look for it once; without a trace the attempt
+      # stays open, and the next call answers UNSETTLED
+      sleep "${CC_REVIEW_POST_RECHECK_DELAY:-20}"
+      if find_posted && review_done; then return; fi
+    fi
+    if [ "$rc" -eq 0 ]; then
+      echo "Error: posting the no-findings review on PR #$PR returned no review id" >&2
+    else
+      echo "Error: posting the no-findings review on PR #$PR failed: $(last_line "$T/out" "$T/err")" >&2
+    fi
+    exit 1
+  fi
+  submitted=$(jq -r '.submitted_at // empty' "$T/out" 2>/dev/null || true)
+  url=$(jq -r '.html_url // empty' "$T/out" 2>/dev/null || true)
+  [ -n "$url" ] || url="https://github.com/$OWNER/$REPO/pull/$PR#pullrequestreview-$id"
+  record_cli finish --attempt-id "$attempt" --post-id "$id" --url "$url" ${submitted:+--posted-at "$submitted"} >/dev/null 2>"$T/finish.err" \
+    || echo "Warning: the review was posted, but not recorded: $(last_line "$T/finish.err")" >&2
   "$BULK_STATE" record "$RUN" "$PR" review_id "$id" >/dev/null
   echo "POSTED $id"
 }
@@ -284,20 +348,21 @@ triage_items() {
         | {comment_id, thread_id, author, path, line, body, action: (.action // "resolved"), resolve: (.resolve // false)}]
     + [(.human // [])[] | select(.decision == "approve" or .decision == "edit")
         | {comment_id, thread_id, author, path, line,
-           body: ((.body // .draft // "")
-             # signed, so a rerun recognizes the posted reply
-             | if . == "" or contains("<!-- cc-review-triage") then . else . + "\n\n<!-- cc-review-triage -->" end),
+           body: (.body // .draft // ""),
            action: (if .decision == "edit" then "edited" else "approved" end), resolve: false}]
+    # Plans of earlier versions end a reply with a hidden signature
+    | map(.body = ((.body // "") | sub("\\s*<!-- cc-review-triage[^>]*-->\\s*$"; "")))
     | map(select((.body // "") != "" and (($skip | not) or .action != "accepted")))
     | .[]' "$1"
 }
 
 # thread_for <threads> <item>: the current thread of an item, found by its
 # comment id, or (bots re-post their comments when a PR moves) by path, line
-# and author. Prints {thread_id, comment_id, resolved, own_reply} or nothing.
-# own_reply is a signed reply by the user posted since this run started (an
-# interrupted attempt of this run); an older signed reply is an earlier
-# exchange and does not stand in for a new reply.
+# and author. Prints {thread_id, root, resolved, own_reply} or nothing.
+# own_reply is a reply by the user with the hidden signature of an earlier
+# version, posted since this run started (that version was interrupted); an
+# older signed reply is an earlier exchange and does not stand in for a new
+# reply. The replies of this version are found through the local record.
 thread_for() {
   jq -c --argjson item "$2" --arg me "$GH_USER" --arg since "$RUN_STARTED" '
     def bare: (. // "") | sub("\\[bot\\]$"; "");
@@ -307,8 +372,7 @@ thread_for() {
            and (.comments.nodes[0].author.login | bare) == ($item.author | bare))) | first end)
     | if . == null then empty else
         (.comments.nodes[0].databaseId) as $first
-        | {thread_id: .id,
-           comment_id: (if any(.comments.nodes[]?; .databaseId == $item.comment_id) then $item.comment_id else $first end),
+        | {thread_id: .id, root: $first,
            resolved: (.isResolved // false),
            own_reply: ([.comments.nodes[]? | select(.author.login == $me and ((.body // "") | contains("<!-- cc-review-triage"))
                and (.createdAt // "") >= $since)
@@ -362,6 +426,69 @@ reviewer_current_check() {
   return 0
 }
 
+# earlier_answer <key>: the user's answer about an earlier attempt, "" when none
+earlier_answer() {
+  local entry
+  for entry in ${ANSWERS[@]+"${ANSWERS[@]}"}; do
+    if [ "${entry%%=*}" = "$1" ]; then printf '%s' "${entry#*=}"; return; fi
+  done
+}
+
+# post_once <thread-reply|pr-comment> <key> <body> <post-once.sh options...>:
+# posts through the local record. Sets POST_WORD (POSTED, FOUND, CONFIRMED,
+# FREE, UNSETTLED or FAILED), POST_VALUE (its first value) and POST_ID (the
+# comment id, "user-confirmed" when only the user knows that it is there).
+# An unsettled post is reported and counted here.
+post_once() {
+  local kind="$1" key="$2" body="$3" answer rc=0 file result
+  shift 3
+  file=$(tmpfile)
+  printf '%s' "$body" > "$file"
+  answer=$(earlier_answer "$key")
+  result=$("$SCRIPT_DIR/post-once.sh" "$kind" --owner "$owner" --repo "$repo" --pr "$PR" --user "$GH_USER" \
+    --command triage --run-id "$RUN/pr-$PR" --mode "$MODE" --body-file "$file" \
+    ${answer:+--earlier-attempt "$answer"} "$@" 2>"$err") || rc=$?
+  if [ "$rc" -eq 75 ]; then cat "$err" >&2; exit 75; fi
+  [ -n "$result" ] || result="FAILED $(tail -n 1 "$err")"
+  POST_WORD="${result%% *}" POST_VALUE="" POST_ID=""
+  [ "$result" = "$POST_WORD" ] || POST_VALUE="${result#* }"
+  case "$POST_WORD" in
+    POSTED|FOUND) POST_ID="${POST_VALUE%% *}" ;;
+    CONFIRMED) POST_ID=user-confirmed ;;
+    UNSETTLED)
+      echo "UNSETTLED $key $POST_VALUE"
+      unsettled=$((unsettled + 1)) ;;
+  esac
+}
+
+# unsettled_status <counts>: the end of a run whose only open work are posts
+# that may already be there. Unattended mode never asks, so the PR is finished
+# and listed under "Needs attention"; deferred mode asks and runs triage again.
+unsettled_status() {
+  local reason="$unsettled posts may already be on the PR from an interrupted attempt; not posted again"
+  if [ "$(jq -r '.mode' "$state")" = unattended ]; then
+    pr_status withheld "$reason"
+    echo "WITHHELD unsettled=$unsettled $1"
+  else
+    pr_status partially-applied "$reason; answer the question to continue"
+    echo "PARTIAL unsettled=$unsettled $1"
+  fi
+}
+
+# has_recorded_reply <threads> <thread id>: true when triage answered the
+# thread: a reply is in the local record, or carries the hidden signature of an
+# earlier version. When nothing is recorded for the PR (another machine), the
+# user's own reply in the thread counts.
+has_recorded_reply() {
+  record_cli thread-state --pr "$PR" --import-file "$TRIAGE_STATE_FILE" 2>/dev/null \
+    | jq -e --slurpfile threads "$1" --arg t "$2" --arg me "$GH_USER" '
+      .threads as $known
+      | first($threads[0][] | select(.id == $t)) | .comments.nodes as $nodes
+      | ($known[$nodes[0].databaseId | tostring].reply_ids // [] | length > 0)
+        or any($nodes[1:][]; .author.login == $me
+             and (($known | length) == 0 or ((.body // "") | contains("<!-- cc-review-triage"))))' >/dev/null
+}
+
 reviewer_marker_reply() {
   local thread_file="$1" plan="$2" item="$3" identity activity
   identity=$(jq -c '.activity_identity' "$plan")
@@ -412,36 +539,40 @@ reviewer_apply_summary() {
   fi
   summary_id=$(jq -r '.comment_id // empty' "$checked")
   if [ -z "$summary_id" ]; then
-    jq '{body}' "$checked" > "$payload"
-    if ! try "$err" gh api "repos/$owner/$repo/issues/$PR/comments" --method POST --input "$payload" --jq .id > "$out"; then
-      echo "Warning: reviewer summary publication failed: $(tail -n 1 "$err")"
-      stale=$((stale + 1)); return 0
-    fi
-    summary_id=$(tr -d '[:space:]' < "$out")
-    if ! [[ "$summary_id" =~ ^[1-9][0-9]*$ ]]; then
-      echo "Warning: reviewer summary publication returned no comment ID"
-      stale=$((stale + 1)); return 0
-    fi
-    summaries=$((summaries + 1))
+    post_once pr-comment summary "$(jq -r '.body' "$checked")" --source "summary:$summary_key"
+    case "$POST_WORD" in
+      POSTED) summary_id="$POST_ID"; summaries=$((summaries + 1)) ;;
+      FOUND) summary_id="$POST_ID" ;;
+      CONFIRMED) summary_id="" ;;
+      UNSETTLED) return 0 ;;
+      *)
+        echo "Warning: reviewer summary publication failed: $POST_VALUE"
+        stale=$((stale + 1)); return 0 ;;
+    esac
   fi
-  "$BULK_STATE" record "$RUN" "$PR" reviewer_summary "$summary_key" "$summary_id" >/dev/null
+  if [ -n "$summary_id" ]; then
+    "$BULK_STATE" record "$RUN" "$PR" reviewer_summary "$summary_key" "$summary_id" >/dev/null
+    record_cli put-summary --pr "$PR" --summary-key "$summary_key" --comment-id "$summary_id" >/dev/null 2>"$err" \
+      || echo "Warning: the summary is on the PR, but not in the local record: $(tail -n 1 "$err")"
+  fi
   while IFS= read -r item <&4; do
-    reviewer_record_outcome "$plan" "$item" "" false "$summary_id" || stale=$((stale + 1))
+    reviewer_record_outcome "$plan" "$item" "" false "${summary_id:-null}" || stale=$((stale + 1))
   done 4< <(jq -c '.items[]' "$checked")
 }
 
 # Reviewer plans never use the author bot-repair path. Revalidate each exact
 # activity immediately before posting and again before resolving.
 do_reviewer_triage() {
-  local plan="$1" state="$2" item items action_body activity marker current_pr_file current_thread_file identity
-  local comment_id thread_id resolve outcome_status reply_body response_id posted=0 resolved_n=0 stale=0 retriage=0
-  local activity_key local_reply marker_reply local_resolved
+  local plan="$1" state="$2" item items action_body current_pr_file current_thread_file
+  local comment_id thread_id resolve outcome_status response_id posted=0 resolved_n=0 stale=0 retriage=0
+  local activity_key local_reply marker_reply local_resolved unsettled=0 known_posts
   local summaries=0 resolution_skipped=0 skip_reason summary_keys
-  local reviewer_state="$SCRIPT_DIR/reviewer_activity.py"
   summary_keys=$(jq -c '.resolution_summary.activity_keys // []' "$plan")
   pr_status applying
   current_pr_file=$(tmpfile); current_thread_file=$(tmpfile)
   items=$(tmpfile)
+  known_posts=$(record_cli show | jq --arg i "pr/$PR" \
+    '[(.attempts, .posts)[] | select(.item == $i and .surface == "thread-reply")] | length') || known_posts=1
   jq -c '[((.cc_review_threads // [])[] | select(
       (.outcome.completed == true and (.outcome.status == "confirmed-fixed" or .outcome.status == "still-present" or .outcome.status == "accepted-explanation"))
       and ((.body // "") != "" or .outcome.completed == true))
@@ -461,6 +592,19 @@ do_reviewer_triage() {
     [ "$local_resolved" = true ] && continue
     resolve=$(printf '%s' "$item" | jq -r '.resolve // false')
     outcome_status=$(printf '%s' "$item" | jq -r '.outcome.status // "unclear"')
+    comment_id=$(printf '%s' "$item" | jq -r '.comment_id')
+    thread_id=$(printf '%s' "$item" | jq -r '.thread_id')
+    action_body=$(printf '%s' "$item" | jq -r '(.body // .draft // "") | sub("\\s*<!-- cc-review-triage[^>]*-->\\s*$"; "")')
+    # A reply that an interrupted attempt posted is looked up before the thread
+    # is checked: until then it would read as a new comment
+    if [ "$known_posts" -gt 0 ] && [ -n "$action_body" ] \
+      && [ "$(pr_field ".actions.reviewer_replies[\"$activity_key\"] // \"\"")" = "" ]; then
+      post_once thread-reply "$comment_id" "$action_body" --thread "$thread_id" --activity "$activity_key" --check
+      case "$POST_WORD" in
+        FOUND) "$BULK_STATE" record "$RUN" "$PR" reviewer_reply "$activity_key" "$POST_ID" >/dev/null ;;
+        UNSETTLED) continue ;;
+      esac
+    fi
     if ! reviewer_current_check "$plan" "$item" "$current_pr_file" "$current_thread_file" >/dev/null; then
       # Recover the crash window after GitHub resolved the exact prepared
       # activity but before local resolution/cache recording completed.
@@ -485,23 +629,7 @@ do_reviewer_triage() {
       echo "Warning: reviewer action on PR #$PR needs fresh preparation: $(jq -r '.reason // "incomplete evidence"' "$out" 2>/dev/null || true)"
       stale=$((stale + 1)); retriage=$((retriage + 1)); continue
     fi
-    comment_id=$(printf '%s' "$item" | jq -r '.comment_id')
-    thread_id=$(printf '%s' "$item" | jq -r '.thread_id')
-    activity=$(printf '%s' "$item" | jq -c '.activity')
     local_reply=$(pr_field ".actions.reviewer_replies[\"$activity_key\"] // \"\"")
-    identity=$(jq -c '.activity_identity' "$plan")
-    action_body=$(printf '%s' "$item" | jq -r '.body // .draft // ""')
-    if [[ "$action_body" == *"<!-- cc-review-triage"* ]]; then
-      signed_body="$action_body"
-    else
-      signed_body="$action_body
-
-<!-- cc-review-triage -->"
-    fi
-    marker=$(jq -nc --argjson identity "$identity" --argjson activity "$activity" --arg body "$signed_body" \
-      '{identity:$identity,activity:$activity,body:$body}' | python3 -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; v=json.load(sys.stdin); print(r.activity_marker(v["identity"],v["activity"],v["body"]))' "$reviewer_state")
-    reply_body="$signed_body
-$marker"
     if [ "$resolve" = true ] && [[ "$outcome_status" != confirmed-fixed && "$outcome_status" != accepted-explanation ]]; then
       echo "Warning: reviewer action on thread $thread_id cannot resolve outcome '$outcome_status'"
       stale=$((stale + 1))
@@ -520,13 +648,16 @@ $marker"
         if [ -n "$marker_reply" ]; then
           response_id="$marker_reply"
         else
-          if ! try "$err" post_reply "$PR" "$comment_id" "$reply_body" > "$out"; then
-            echo "Warning: reviewer reply to thread $thread_id failed: $(tail -n 1 "$err")"
-            stale=$((stale + 1))
-            continue
-          fi
-          response_id=$(tr -d '[:space:]' < "$out")
-          [ -n "$response_id" ] && posted=$((posted + 1))
+          post_once thread-reply "$comment_id" "$action_body" --thread "$thread_id" --activity "$activity_key"
+          case "$POST_WORD" in
+            POSTED) response_id="$POST_ID"; posted=$((posted + 1)) ;;
+            FOUND) response_id="$POST_ID" ;;
+            CONFIRMED) ;;
+            UNSETTLED) continue ;;
+            *)
+              echo "Warning: reviewer reply to thread $thread_id failed: $POST_VALUE"
+              stale=$((stale + 1)); continue ;;
+          esac
         fi
       fi
       if [ -n "$response_id" ]; then
@@ -572,6 +703,8 @@ $marker"
   elif [ "$stale" -gt 0 ]; then
     pr_status partially-applied "$stale reviewer actions failed; resume to retry the remaining writes"
     echo "PARTIAL stale=$stale replies=$posted resolved=$resolved_n"
+  elif [ "$unsettled" -gt 0 ]; then
+    unsettled_status "replies=$posted resolved=$resolved_n"
   else
     pr_status actioned "reviewer activity applied; $resolution_skipped resolutions skipped (threads left open); summaries posted: $summaries"
     echo "ACTIONED replies=$posted resolved=$resolved_n summaries=$summaries resolution_skipped=$resolution_skipped"
@@ -583,11 +716,19 @@ $marker"
 # Every sub-action is recorded the moment it completes and skipped once
 # recorded, so a rerun only does what is left.
 do_triage() {
+  local ANSWERS=()
+  while [ $# -gt 3 ]; do
+    [ $# -ge 5 ] && [ "$4" = --earlier-attempt ] && [[ "$5" =~ ^([1-9][0-9]*|summary)=(posted|retry)$ ]] \
+      || { echo "Usage: bulk-apply.sh triage <run> <n> [--earlier-attempt <comment id>|summary=posted|retry]..." >&2; exit 2; }
+    ANSWERS+=("$5")
+    set -- "$1" "$2" "$3" "${@:6}"
+  done
   check_args "$@"
   RUN="$2" PR="$3"
   local state plan owner repo root prepared pushed flags wt url branch expected head result rc tip selected_role plan_role author approved_fp
-  local err out threads items item key current cid tid recorded id failed=0 posted=0 resolved_n=0 skipped=0
-  local notes=() to_resolve=()
+  local err out threads items item key current root_id tid recorded id failed=0 posted=0 resolved_n=0 skipped=0
+  local unsettled=0 unanswered=0 notes=() to_resolve=() stale_threads=()
+  local OWNER REPO GH_LOGIN MODE T POST_WORD POST_VALUE POST_ID
   state=$(state_file "$RUN")
   plan="$(dirname "$state")/pr-$PR/triage-plan.json"
   jq -e 'type == "object"' "$plan" >/dev/null 2>&1 || { echo "Error: PR #$PR has no valid triage plan at $plan" >&2; exit 1; }
@@ -644,11 +785,17 @@ do_triage() {
       return
     fi
   fi
-  # The invoking repository's triage state, as single-PR triage uses it (FR-014a)
+  OWNER="$owner" REPO="$repo" GH_LOGIN="$GH_USER"
+  MODE=$("$BULK_STATE" posting-mode "$RUN")
+  T=$(mktemp -d); _TMPFILES+=("$T")
+  # Where earlier versions kept the handled threads (read once into the record)
+  export TRIAGE_REPOSITORY="$owner/$repo" TRIAGE_USER="$GH_USER"
   export TRIAGE_STATE_FILE="${TRIAGE_STATE_FILE:-$root/.cc-review/.triage-state.json}"
   err=$(tmpfile); out=$(tmpfile); threads=$(tmpfile)
   # shellcheck source=platform.sh
   . "$SCRIPT_DIR/platform.sh"
+  # shellcheck source=post-lib.sh
+  . "$SCRIPT_DIR/post-lib.sh"
   if [ "$selected_role" = reviewer ]; then
     do_reviewer_triage "$plan" "$state"
     return
@@ -756,6 +903,20 @@ do_triage() {
     fi
   fi
 
+  # Stale handled threads, replied to in an earlier pass. Checked before this
+  # run records its own replies: they do not make the record of the PR complete
+  while IFS= read -r tid; do
+    [ -n "$tid" ] || continue
+    # Accepted once, a resume accepts it again: by then the record is not empty
+    if [ "$(pr_field "any((.actions.stale_answered // [])[]; . == \"$tid\")")" = true ] || has_recorded_reply "$threads" "$tid"; then
+      TID="$tid" "$BULK_STATE" pr-set "$RUN" "$PR" '.actions.stale_answered=((.actions.stale_answered // []) + [env.TID] | unique)' >/dev/null
+      stale_threads+=("$tid")
+    else
+      echo "Warning: thread $tid on PR #$PR has no recorded reply; left open" >&2
+      unanswered=$((unanswered + 1))
+    fi
+  done < <(jq -r '(.stale_resolutions // [])[]' "$plan")
+
   # 3. Replies
   items=$(tmpfile)
   triage_items "$plan" "$skip_accepted" > "$items"
@@ -768,30 +929,31 @@ do_triage() {
       skipped=$((skipped + 1))
       continue
     fi
-    cid=$(printf '%s' "$current" | jq -r '.comment_id')
+    root_id=$(printf '%s' "$current" | jq -r '.root')
     tid=$(printf '%s' "$current" | jq -r '.thread_id')
     recorded=$(pr_field ".actions.replies[\"$key\"] // \"\"")
     if [ -z "$recorded" ]; then
       id=$(printf '%s' "$current" | jq -r '.own_reply // empty')
       if [ -z "$id" ]; then
-        rc=0
-        try "$err" post_reply "$PR" "$cid" "$(printf '%s' "$item" | jq -r '.body')" > "$out" || rc=$?
-        id=$(tr -d '[:space:]' < "$out")
-        if [ "$rc" -ne 0 ] || [ -z "$id" ]; then
-          echo "Warning: reply to comment $cid on PR #$PR failed: $(tail -n 1 "$err")" >&2
-          failed=$((failed + 1))
-          continue
-        fi
-        posted=$((posted + 1))
+        post_once thread-reply "$key" "$(printf '%s' "$item" | jq -r '.body')" --thread "$tid"
+        case "$POST_WORD" in
+          POSTED) posted=$((posted + 1)) ;;
+          FOUND|CONFIRMED) ;;
+          UNSETTLED) continue ;;
+          *)
+            echo "Warning: reply to comment $root_id on PR #$PR failed: $POST_VALUE" >&2
+            failed=$((failed + 1))
+            continue ;;
+        esac
+        id="$POST_ID"
       fi
-      "$BULK_STATE" record "$RUN" "$PR" reply "$key" "$id" >/dev/null
-      "$SCRIPT_DIR/triage-state.sh" init "$PR" >/dev/null
-      "$SCRIPT_DIR/triage-state.sh" set "$PR" "$cid" "$(printf '%s' "$item" | jq -r '.action')" "$id" >/dev/null
-    elif [ "$("$SCRIPT_DIR/triage-state.sh" get "$PR" "$cid" 2>/dev/null || echo NOT_FOUND)" = NOT_FOUND ]; then
-      # Recorded here but not in the shared triage state (an interruption
-      # between the two writes): repair it, so single-PR triage skips it
-      "$SCRIPT_DIR/triage-state.sh" init "$PR" >/dev/null
-      "$SCRIPT_DIR/triage-state.sh" set "$PR" "$cid" "$(printf '%s' "$item" | jq -r '.action')" "$recorded" >/dev/null
+      # A reply without a known id is found through the local record again
+      [ "$id" = user-confirmed ] || "$BULK_STATE" record "$RUN" "$PR" reply "$key" "$id" >/dev/null
+      recorded="$id"
+    fi
+    # Also repairs an interruption between the two writes
+    if ! "$SCRIPT_DIR/triage-state.sh" get "$PR" "$root_id" 2>/dev/null | jq -e --arg id "$recorded" '.action != "replied" and (.ourReplyId | tostring) == $id' >/dev/null 2>&1; then
+      "$SCRIPT_DIR/triage-state.sh" set "$PR" "$root_id" "$(printf '%s' "$item" | jq -r '.action')" "$recorded" >/dev/null
     fi
     # Only a thread with our reply is ever resolved
     if [ "$(printf '%s' "$item" | jq -r '.resolve')" = true ]; then
@@ -799,12 +961,8 @@ do_triage() {
     fi
   done 3< "$items"
 
-  # 4. Resolutions: replied threads, then stale handled threads (replied in an
-  # earlier pass)
-  while IFS= read -r tid; do
-    [ -n "$tid" ] && to_resolve+=("$tid")
-  done < <(jq -r '(.stale_resolutions // [])[]' "$plan")
-  for tid in ${to_resolve[@]+"${to_resolve[@]}"}; do
+  # 4. Resolutions: replied threads and stale handled threads
+  for tid in ${to_resolve[@]+"${to_resolve[@]}"} ${stale_threads[@]+"${stale_threads[@]}"}; do
     [ "$(pr_field "any(.actions.resolved[]; . == \"$tid\")")" = true ] && continue
     if [ "$(jq -r --arg t "$tid" 'any(.[]; .id == $t and .isResolved)' "$threads")" != true ]; then
       if ! try "$err" resolve_thread "$tid" >/dev/null; then
@@ -814,14 +972,21 @@ do_triage() {
       fi
     fi
     "$BULK_STATE" record "$RUN" "$PR" resolved "$tid" >/dev/null
+    root_id=$(jq -r --arg t "$tid" 'first(.[] | select(.id == $t)) | .comments.nodes[0].databaseId' "$threads")
+    "$SCRIPT_DIR/triage-state.sh" resolved "$PR" "$root_id" >/dev/null 2>&1 || true
     resolved_n=$((resolved_n + 1))
   done
 
+  [ "$unanswered" -gt 0 ] && notes+=("$unanswered threads left open: no recorded reply")
   [ "$skipped" -gt 0 ] && notes+=("$skipped replies skipped (thread not found after push)")
   if [ "$failed" -gt 0 ]; then
     notes+=("$failed sub-actions failed; a resume retries them")
     pr_status partially-applied "$(IFS=';'; printf '%s' "${notes[*]}" | sed 's/;/; /g')"
     echo "PARTIAL failed=$failed replies=$posted resolved=$resolved_n"
+    return
+  fi
+  if [ "$unsettled" -gt 0 ]; then
+    unsettled_status "replies=$posted resolved=$resolved_n skipped=$skipped"
     return
   fi
   if [ "$denied" = true ]; then

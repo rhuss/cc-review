@@ -37,97 +37,97 @@ on 2026-12-16.
 
 ## cc-review:run-id
 
-- Format: `<!-- cc-review:run-id:<run-id> base=<base-oid> cov=<coverage-key> parent=<parent-run-id|->[ incomplete] -->`, one line at the end of Review Details. Until phase 2 it is posted together with the separate scope and incomplete lines below.
+- Format: `<!-- cc-review:run-id:<run-id> base=<base-oid> cov=<coverage-key> parent=<parent-run-id|->[ incomplete] -->`, one line at the end of Review Details, posted only in marker mode. Without a usable range it is `<!-- cc-review:run-id:<run-id> incomplete -->`; Earlier versions posted that bare line together with the separate scope and incomplete lines below; both forms are still read.
 - Surface: PR review body.
-- Reader: `post-review.sh` and `bulk-apply.sh` deduplicate reviews; `bulk-select.sh`, `pr_actions.py` and `reviewer_activity.py` use it to select what to re-review; `review_scope.py` reads the reviewed range.
+- Reader: `post-review.sh` and `bulk-apply.sh` deduplicate reviews (together with the local record); `bulk-select.sh`, `pr_actions.py` and `reviewer_activity.py` use it to select what to re-review; `review_scope.py` reads the reviewed range.
 - Purpose: carry the run identity and the reviewed range so follow-up reviews are incremental.
 - Effect of removal: follow-up reviews cover the whole pull request; interrupted publications may post twice.
-- Marker-free behavior: the local record (`reviews.<pr>`) holds the completion; authorship covers ownership.
-- Decision: keep one line that absorbs the scope and incomplete markers below (phases 2).
+- Marker-free behavior: the local record (`reviews.<pr>`) holds the run, the range and whether it was complete (marker mode writes it too); authorship covers ownership.
+- Decision: keep one line that absorbs the scope and incomplete markers below (phase 2).
 - Phase: 2.
 - Decision date: 2026-12-16.
 
 ## cc-review-scope:v1
 
-- Format: `<!-- cc-review-scope:v1 {json} -->` with identity, head oid, run id, base oid and coverage key.
+- Format: was `<!-- cc-review-scope:v1 {json} -->` with identity, head oid, run id, base oid and coverage key. No longer posted; reviews of earlier versions are still read.
 - Surface: PR review body.
 - Reader: `review_scope.py` derives the incremental baseline.
 - Purpose: record the exact reviewed range.
-- Effect of removal: `review_scope.py` reviews everything and says why.
+- Effect of removal: none since phase 2 for new reviews; without the reader, a follow-up of an old review covers everything and says why.
 - Marker-free behavior: the local record `reviews.<pr>`.
-- Decision: shrink into the run-id line as `base=` and `cov=`; the derivable fields are dropped (phase 2).
+- Decision: shrunk into the run-id line as `base=` and `cov=`; the derivable fields are dropped (phase 2).
 - Phase: 2.
 - Decision date: 2026-12-16.
 
 ## cc-review-incomplete:v1
 
-- Format: `<!-- cc-review-incomplete:v1 -->` when coverage was incomplete.
+- Format: was `<!-- cc-review-incomplete:v1 -->` when coverage was incomplete. No longer posted; reviews of earlier versions are still read.
 - Surface: PR review body.
 - Reader: `review_scope.py`, `pr_actions.py`, `bulk-select.sh` treat the review as partial.
 - Purpose: mark incomplete coverage so the next review is not treated as complete.
 - Effect of removal: an incomplete review would read as complete; the next run could skip unreviewed files.
-- Marker-free behavior: the local record.
-- Decision: shrink into the run-id line as the word `incomplete` (phase 2).
+- Marker-free behavior: the local record (`complete: false`); the readable line "Coverage: incomplete" in Review Details stays in both modes.
+- Decision: shrunk into the run-id line as the word `incomplete` (phase 2).
 - Phase: 2.
 - Decision date: 2026-12-16.
 
 ## cc-review-continuation:v1
 
-- Format: `<!-- cc-review-continuation:v1 <run> <id> -->` on continuation replies and PR comments.
+- Format: was `<!-- cc-review-continuation:v1 <run> <id> -->` on continuation replies and PR comments. No longer posted in either mode.
 - Surface: PR comment.
-- Reader: the retry dedup in `review.md` only.
+- Reader: `post-once.sh --old-marker`, called by `review.md`, still finds the replies of an earlier version.
 - Purpose: keep a retry from posting a continuation reply twice.
-- Effect of removal: a retried continuation may post twice.
+- Effect of removal: none since phase 2; the local attempt record does the same job.
 - Marker-free behavior: the local attempt record.
-- Decision: remove (replaced by the local attempt record); readers still accept the old line (phase 2).
+- Decision: removed (replaced by the local attempt record); readers still accept the old line (phase 2).
 - Phase: 2.
 - Decision date: 2026-12-16.
 
 ## cc-review-triage
 
-- Format: `<!-- cc-review-triage -->` appended to triage thread replies.
+- Format: was `<!-- cc-review-triage -->` appended to triage thread replies. No longer posted in either mode.
 - Surface: thread reply.
-- Reader: `bulk-apply.sh own_reply` crash recovery; the triage rule "never resolve a thread without a signed reply".
+- Reader: `bulk-apply.sh` and `triage.md` still count a reply of an earlier version by its signature; `triage_preview.py` hides it.
 - Purpose: prove a thread was answered by this triage so it is never replied to or resolved twice.
-- Effect of removal: an interrupted bulk triage could reply twice or resolve a thread it did not answer.
+- Effect of removal: none since phase 3 on the machine that posted; on another machine triage goes by authorship.
 - Marker-free behavior: the local record `threads.<pr>` holds own replies; the rule reads "without a reply recorded by this triage", with authorship as fallback.
-- Decision: remove (phase 3).
+- Decision: removed (replaced by the local record, phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 
 ## cc-review-triage:deferred
 
-- Format: `<!-- cc-review-triage:deferred -->` appended to deferred replies.
+- Format: was `<!-- cc-review-triage:deferred -->` appended to deferred replies. No longer posted.
 - Surface: thread reply.
 - Reader: none.
 - Purpose: mark a thread as deferred.
 - Effect of removal: none; no code reads it.
 - Marker-free behavior: identical (it was never read).
-- Decision: remove (phase 3).
+- Decision: removed (replaced by the local record, phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 
 ## cc-review-activity:v1
 
-- Format: `<!-- cc-review-activity:v1 {json} -->` with identity, activity digests and the reply digest.
+- Format: was `<!-- cc-review-activity:v1 {json} -->` with identity, activity digests and the reply digest. No longer posted in either mode.
 - Surface: thread reply.
-- Reader: `reviewer_activity.py` recovery (`matching_activity_reply`) and the fingerprint that drops own replies.
+- Reader: `reviewer_activity.py` still recognizes the reply of an earlier version by this line (`matching_activity_reply`, and the fingerprint that drops own replies).
 - Purpose: recognize the exact reply this machine posted on a reviewer thread.
-- Effect of removal: reviewer triage cannot prove which reply was ours; interrupted runs may reply twice.
-- Marker-free behavior: the reviewer-activity cache (already local) records the reply id; the fingerprint drops replies by id.
-- Decision: remove (phase 3); readers still recognize the old line.
+- Effect of removal: none since phase 3; the recorded reply ids do the same job.
+- Marker-free behavior: the local record keeps the activity key and the id of each reply, so another run never answers the same activity again; the fingerprint drops those replies while their text is unchanged.
+- Decision: removed (phase 3); readers still recognize the old line.
 - Phase: 3.
 - Decision date: 2026-12-16.
 
 ## cc-review-triage-summary:v1
 
-- Format: `<!-- cc-review-triage-summary:v1 <key> -->` on the triage summary comment.
+- Format: was `<!-- cc-review-triage-summary:v1 <key> -->` on the triage summary comment. No longer posted in either mode.
 - Surface: PR comment.
 - Reader: `reviewer_summary.py` finds the own summary to reuse it or to refuse a second one.
 - Purpose: identify the summary comment across runs.
-- Effect of removal: a new triage run cannot find the earlier summary and posts a second one.
+- Effect of removal: none since phase 3 on the machine that posted; another machine can post a second summary.
 - Marker-free behavior: the local record `summaries.<pr>` holds the comment id.
-- Decision: remove (phase 3); the old line is still recognized.
+- Decision: removed (phase 3); the old line is still recognized.
 - Phase: 3.
 - Decision date: 2026-12-16.
 
@@ -136,10 +136,10 @@ on 2026-12-16.
 - Format: `<!-- cc-review:ci:v1 {json} -->` inside the `### cc-review CI` status comment.
 - Surface: PR comment (CI only).
 - Reader: `ci.py` status rows, result deduplication, the sweep and `doctor`.
-- Purpose: carry the per-operation status table.
+- Purpose: carry the per-operation status table (without the run id, which nothing read).
 - Effect of removal: CI cannot update or deduplicate its own status; every event would re-run.
 - Marker-free behavior: not applicable (CI always posts markers).
-- Decision: keep, shrink the unread `run_id` field (phase 3).
+- Decision: keep; the unread `run_id` field was dropped (phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 
@@ -157,13 +157,13 @@ on 2026-12-16.
 
 ## cc-review:ci-result:v1
 
-- Format: `<!-- cc-review:ci-result:v1 <sha> -->` at the end of an assess reply, triage reply or CI review body; triage replies also carry a separate `<!-- <sha(thread id)> -->` line until phase 3 folds it in as `thread=<sha>`. Fix commit messages also carry it until phase 3 drops it (no reader).
-- Surface: issue comment, thread reply and PR review body (CI only), and fix commit messages.
+- Format: `<!-- cc-review:ci-result:v1 <sha> -->` at the end of an assess reply or CI review body; a triage reply names its thread in the same line: `<!-- cc-review:ci-result:v1 <sha> thread=<sha(thread id)> -->`. Earlier versions wrote the thread as a separate `<!-- <sha(thread id)> -->` line, which is still read, and put the result line into fix commit messages, where nothing read it.
+- Surface: issue comment, thread reply and PR review body (CI only).
 - Reader: `ci.py` retry deduplication (bot author only).
 - Purpose: recognize what a retry already published, including a CI review on the same analyzed head after an uncertain submission response.
 - Effect of removal: a retried CI operation could post twice.
 - Marker-free behavior: not applicable (CI only); local unattended runs post no result line in either mode.
-- Decision: keep; fold the unnamed thread line into it as `thread=<sha>` and stop writing it into fix commit messages (phase 3).
+- Decision: keep; the unnamed thread line is folded into it as `thread=<sha>`, and fix commit messages no longer carry it (phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 

@@ -117,9 +117,8 @@ def prepare_history(snapshot):
         comments.append(copy.deepcopy(comment))
         # Only explicit personal review markers establish a review; casual
         # participation is context. Assess arbitrary prose semantically later.
-        body = activity._without_fenced_code(comment.get('body') or '')
         if (activity.author(comment) == identity['user']
-                and (str(cid) in selected or re.search(r'^<!-- cc-review:run-id:[^\s<>]+ -->$', body, re.M))):
+                and (str(cid) in selected or activity.review_marker(comment.get('body')))):
             personal = True
             attributed.add(str(cid))
             source('comment', comment, '#issuecomment-' + str(comment.get('databaseId', '')))

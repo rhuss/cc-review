@@ -214,6 +214,8 @@ Only markers authored by the configured identity are trusted. Completion is
 keyed to the review head, triage head/thread activity, or issue body/conversation.
 Self-authored status/result updates do not invalidate their own evidence.
 Publication markers recover a review/reply posted before a later step failed.
+A triage reply ends with one hidden line that names its result and its thread;
+fix commit messages carry none.
 All entry points use the same per-item concurrency group. Active/current complete
 operations are skipped by sweeps; abandoned running markers expire after the
 configured timeout plus five minutes. GitHub Actions may coalesce pending jobs

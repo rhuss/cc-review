@@ -12,6 +12,8 @@ import tempfile
 import sys
 from typing import Optional
 
+import local_record
+
 
 def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -53,14 +55,9 @@ def _activity(value):
                for key in ("conversation_digest", "activity_key"))
 
 
-def activity_marker(identity, activity, reply_body=""):
-    _identity(identity)
-    if not _activity(activity):
-        raise ValueError("activity must contain exact thread/root/head and SHA-256 digests")
-    if not isinstance(reply_body, str):
-        raise ValueError("reply_body must be text")
-    return "<!-- cc-review-activity:v1 " + _json({"identity": identity, "activity": activity,
-                                                  "reply_digest": _hash(reply_body)}) + " -->"
+# Earlier versions ended a reviewer reply with this hidden line, which named the activity it
+# answered. It is no longer posted, only read; today the ids of our own replies are recorded.
+ACTIVITY_PREFIX = "<!-- cc-review-activity:v1 "
 
 
 def _marker_reply_body(body):
@@ -74,23 +71,55 @@ def _marker_reply_body(body):
     return None
 
 
+def _entry(identity, thread_id):
+    """The cache entry of one thread, or {}."""
+    records, _ = load_activity(identity["host"], identity["repository"], identity["user"])
+    return records.get(str(identity["pr"]) + "/" + str(thread_id)) or {}
+
+
+def own_replies(thread, identity):
+    """Node ids of our recorded replies in this thread, from the activity cache and the local
+    record. A reply whose text changed since we posted it counts as conversation again, and
+    a reply with the hidden line of an earlier version is judged by that line alone."""
+    root = root_comment(thread) or {}
+    entry = _entry(identity, thread.get("id"))
+    known = {str(number): None for number in (entry.get("reply_ids") or []) + [entry.get("reply_id")] if number}
+    try:
+        record = local_record.open_record(identity["host"], identity["repository"], identity["user"])
+        if root.get("databaseId"):
+            known.update(record.thread_replies(identity["pr"], root["databaseId"]))
+    except local_record.RecordError:
+        pass
+    found = set()
+    for node in thread["comments"]["nodes"]:
+        number = str(node.get("databaseId"))
+        if (number in known and node.get("id") != root.get("id") and author(node) == identity["user"]
+                and ACTIVITY_PREFIX not in node["body"]
+                and (known[number] is None or local_record.same_body(node["body"], known[number]))):
+            found.add(node["id"])
+    return found
+
+
 def matching_activity_reply(thread, identity, activity):
-    """Return the exact database ID of our reply carrying this activity marker."""
+    """The database ID of our reply to exactly this activity: from the hidden line of an
+    earlier version, or the reply id the activity cache recorded with it."""
     if not isinstance(thread, dict) or not isinstance(identity, dict) or not _activity(activity):
         return None
     comments = thread.get("comments")
     nodes = comments.get("nodes") if isinstance(comments, dict) else None
     if not isinstance(nodes, list):
         return None
-    for node in nodes:
-        if not isinstance(node, dict) or author(node) != identity.get("user"):
-            continue
+    own = [node for node in nodes if isinstance(node, dict) and author(node) == identity.get("user")]
+    for node in own:
         body = node.get("body", "")
         marker = parse_activity_marker(body)
         content = _marker_reply_body(body) if isinstance(body, str) else None
         if (marker and marker.get("identity") == identity and marker.get("activity") == activity
                 and content is not None and marker.get("reply_digest") == _hash(content)):
             return node.get("databaseId")
+    entry = _entry(identity, activity["thread_id"])
+    if entry.get("reply_id") and all(entry.get(key) == value for key, value in activity.items()):
+        return next((node["databaseId"] for node in own if node.get("databaseId") == entry["reply_id"]), None)
     return None
 
 
@@ -203,15 +232,84 @@ def _without_fenced_code(body):
     return "\n".join(lines)
 
 
-def owned_root(root, user):
+# The one hidden line of a review in marker mode (the last line of Review Details).
+# Without its fields it is the bare run marker of earlier versions, or a review whose
+# range could not be determined.
+REVIEW_LINE = re.compile(r"<!-- cc-review:run-id:([^\s<>]{1,256})"
+                         r"(?: base=([0-9a-f]{40}(?:[0-9a-f]{24})?) cov=([0-9a-f]{64}) parent=([^\s<>]{1,256}))?"
+                         r"( incomplete)? -->[ \t]*")
+OLD_INCOMPLETE = re.compile(r"(?m)^<!-- cc-review-incomplete:v1 -->[ \t]*$")
+
+
+def review_line(run_id, evidence=None, complete=False):
+    """Render the review line; evidence holds base_oid, coverage_key and parent_run_id."""
+    fields = ""
+    evidence = evidence or {}
+    if evidence.get("base_oid") and evidence.get("coverage_key"):
+        fields = " base={} cov={} parent={}".format(evidence["base_oid"], evidence["coverage_key"],
+                                                    evidence.get("parent_run_id") or "-")
+    line = "<!-- cc-review:run-id:" + run_id + fields + ("" if complete and fields else " incomplete") + " -->"
+    if not REVIEW_LINE.fullmatch(line):
+        raise ValueError("invalid run ID or review range for the review line")
+    return line
+
+
+def review_marker(body):
+    """The review line of a review body, new or old form, or None.
+
+    Returns {run_id, base_oid, coverage_key, parent_run_id, incomplete, count}. Lines in
+    fenced code, quotes or indented text are not evidence. count tells a reader that needs
+    exactly one line whether there are more.
+    """
+    if not isinstance(body, str):
+        return None
+    text = _without_fenced_code(body)
+    found = [m for m in (REVIEW_LINE.fullmatch(line) for line in text.splitlines()) if m]
+    if not found:
+        return None
+    run, base, coverage, parent, incomplete = found[0].groups()
+    return {"run_id": run, "base_oid": base, "coverage_key": coverage,
+            "parent_run_id": None if parent in (None, "-") else parent,
+            "incomplete": bool(incomplete) or bool(OLD_INCOMPLETE.search(text)), "count": len(found)}
+
+
+def recorded_reviews(host, repository, user, warnings=None):
+    """A function (pr, fetched reviews) -> [ReviewRecord] over the local record, read once on
+    first use. Among the fetched reviews it also finds those whose posting was interrupted.
+    A damaged record counts as empty and adds its warning to warnings."""
+    record = []
+
+    def reviews(pr, fetched=()):
+        if not record:
+            record.append(local_record.open_record(host, repository, user))
+            if record[0].warning and warnings is not None:
+                warnings.append(record[0].warning)
+        return record[0].reviews(pr, local_record.comment_rows(list(fetched)))
+    return reviews
+
+
+def owned_root(root, user, identity=None, by_author=False):
+    """True when the root comment is a finding of the user's own cc-review run.
+
+    The source footer or the parent review's line proves it. Without either (a marker-free
+    review whose comment was edited), the local record decides, which needs the identity. by_author (triage): when no review
+    of this pull request is recorded, everything the user wrote counts as theirs (FR-014)."""
     if not isinstance(root, dict) or author(root) != user or not isinstance(root.get("body"), str):
         return False
     body = _without_fenced_code(root["body"])
-    source = re.search(r"(?m)^_Source: [A-Za-z0-9][A-Za-z0-9 ._-]*_\s*$", body)
+    source = re.search(r"(?m)^_Source: [A-Za-z0-9][A-Za-z0-9 ._-]*"
+                       r"(?:\(also flagged by: [A-Za-z0-9][A-Za-z0-9 .,_-]*\))?_\s*$", body)
     review = root.get("pullRequestReview") or root.get("review") or {}
-    marked_review = (author(review) == user and re.search(r"(?m)^<!-- cc-review:run-id:[^\s<>]{1,256} -->$",
-                                                         _without_fenced_code(review.get("body") or "")))
-    return bool(source or marked_review)
+    if source:
+        return True
+    if author(review) == user and review_marker(review.get("body")):
+        return True
+    if not isinstance(identity, dict) or identity.get("user") != user:
+        return False
+    recorded = recorded_reviews(identity["host"], identity["repository"], user)(identity["pr"])
+    if not recorded:
+        return by_author
+    return author(review) == user and any(entry["review_id"] == str(review.get("databaseId")) for entry in recorded)
 
 
 def conversation_complete(thread):
@@ -228,11 +326,12 @@ def conversation_complete(thread):
             and comments["totalCount"] == len(comments["nodes"]))
 
 
-def fingerprint(thread: dict, head_oid: str, user: str, identity: Optional[dict] = None) -> Optional[dict]:
+def fingerprint(thread: dict, head_oid: str, user: str, identity: Optional[dict] = None,
+                by_author: bool = False) -> Optional[dict]:
     if not isinstance(thread, dict) or not isinstance(head_oid, str) or not head_oid:
         return None
     root = root_comment(thread)
-    if (not owned_root(root, user) or not isinstance(thread.get("id"), str) or not thread["id"]
+    if (not owned_root(root, user, identity, by_author) or not isinstance(thread.get("id"), str) or not thread["id"]
             or not isinstance(root.get("id"), str) or not root["id"]
             or not conversation_complete(thread)):
         return None
@@ -255,9 +354,10 @@ def fingerprint(thread: dict, head_oid: str, user: str, identity: Optional[dict]
         comments.setdefault(node["id"], node)
     if not isinstance(root.get("updatedAt"), str):
         return None
+    own = own_replies(thread, identity) if identity else set()
 
     def result_for(excluded):
-        included = [node for node in comments.values() if node["id"] not in excluded]
+        included = [node for node in comments.values() if node["id"] not in excluded | own]
         digest = _hash([{ "id": node["id"], "author": author(node), "body": _hash(node["body"]),
                          "updated_at": node["updatedAt"]} for node in sorted(included, key=lambda n: n["id"])])
         result = {"thread_id": thread["id"], "root_comment_id": root["id"],
@@ -265,7 +365,8 @@ def fingerprint(thread: dict, head_oid: str, user: str, identity: Optional[dict]
         result["activity_key"] = _hash([user, result])
         return result
 
-    # A marker is omitted from the conversation only when its *entire* embedded
+    # Our recorded replies are never part of the conversation they answered.
+    # A marker of an earlier version is omitted only when its *entire* embedded
     # activity is exactly the fingerprint of the conversation without that
     # marker. A newer or malformed marker remains ordinary conversation data.
     for marker in marker_groups.values():
@@ -292,7 +393,7 @@ def check_activity(identity: dict, expected: dict, current_pr: dict, thread: dic
     elif thread.get("isResolved") is not False:
         reason = "thread is already resolved or resolution state is unavailable"
     else:
-        activity = fingerprint(thread, current_pr["head_oid"], identity["user"], identity)
+        activity = fingerprint(thread, current_pr["head_oid"], identity["user"], identity, by_author=True)
         result["activity"] = activity
         if activity is None:
             reason = "thread ownership/provenance or complete conversation is unavailable"
@@ -355,6 +456,9 @@ def record_activity(host: str, repository: str, user: str, pr: int, thread: dict
         record = dict(thread, outcome={"status": outcome["status"], "completed": True},
                       completed_at=datetime.now(timezone.utc).isoformat(),
                       reply_id=outcome.get("reply_id"), resolved=outcome.get("resolved", False))
+        earlier = records.get(str(pr) + "/" + thread["thread_id"]) or {}
+        replies = (earlier.get("reply_ids") or []) + [earlier.get("reply_id"), record["reply_id"]]
+        record["reply_ids"] = sorted({number for number in replies if number})
         if outcome.get("summary_comment_id") is not None:
             record["summary_comment_id"] = outcome["summary_comment_id"]
         records[str(pr) + "/" + thread["thread_id"]] = record
@@ -392,7 +496,7 @@ def main(argv=None):
             if args.operation == "fingerprint":
                 if not isinstance(value.get("head_oid"), str):
                     raise ValueError("head_oid must be a string")
-                current = fingerprint(value["thread"], value["head_oid"], user, identity)
+                current = fingerprint(value["thread"], value["head_oid"], user, identity, by_author=True)
                 result = dict(activity=current, complete=current is not None, warnings=[],
                               reason=None if current else "Exact owned root, head or complete conversation is unavailable")
             else:

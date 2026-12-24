@@ -101,6 +101,8 @@ run_test() {
   CURRENT_TEST="$name"
   TEST_TMP="$RUN_TMP/$name"
   mkdir -p "$TEST_TMP"
+  # No test may read or write the local record of the machine it runs on
+  export CC_REVIEW_RECORD_FILE="$TEST_TMP/record.json"
   "$name"
 }
 
@@ -2525,6 +2527,49 @@ test_bulk_select_incomplete_current_head() {
   done
 }
 
+# recorded_review <pr> <head> <complete> [<run>] [<time>] [<review id>]: one marker-free
+# review in the test's local record
+recorded_review() {
+  jq -n --arg h "$2" --argjson c "$3" --arg r "${4:-run-1}" --arg t "${5:-2026-10-20T10:00:00Z}" --arg id "${6:-900}" \
+    '{review_id:$id,run_id:$r,root_run_id:$r,parent_run_id:null,base_oid:("b"*40),head_oid:$h,
+      coverage_key:("c"*64),complete:$c,submitted_at:$t,mode:"marker-free"}' > "$TEST_TMP/recorded-review.json"
+  python3 -B "$SCRIPTS/local_record.py" put-review --repo acme/widget --user me --pr "$1" \
+    --review-file "$TEST_TMP/recorded-review.json" >/dev/null
+}
+
+test_bulk_select_reads_new_line_and_local_record() {
+  local out line rest
+  make_bulk_repo
+  mkdir -p "$TEST_TMP/gh"
+  rest="base=$(printf 'b%.0s' {1..40}) cov=$(printf 'c%.0s' {1..64}) parent=-"
+  # The new line at an older head, at the current head, and incomplete at the current head
+  for line in "14|0000000000000000000000000000000000000999||selected" \
+              "14|0000000000000000000000000000000000000014||reviewed-at-head" \
+              "14|0000000000000000000000000000000000000014| incomplete|selected"; do
+    jq --arg oid "$(printf '%s' "$line" | cut -d'|' -f2)" --arg m "<!-- cc-review:run-id:r1 $rest$(printf '%s' "$line" | cut -d'|' -f3) -->" \
+      '[.[] | select(.number == 14) | .reviews = [{author:{login:"me"},state:"COMMENTED",body:("Review\n\n" + $m),commit:{oid:$oid}}]]' \
+      "$BULK_FIXTURES/pr-list-reviewed-by.json" > "$TEST_TMP/gh/pr-list-reviewed-by.json"
+    out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+    if [ "${line##*|}" = selected ]; then
+      assert_json "new line, $line" "$out" '[.selected[].number] | index(14) != null' "true"
+    else
+      # reviewed at its head: not a re-review candidate at all
+      assert_json "new line, $line" "$out" '[.selected[].number] | index(14) == null' "true"
+    fi
+  done
+  # PR 15 has a review by the user without any marker: only the local record knows it
+  cp "$BULK_FIXTURES/pr-list-reviewed-by.json" "$TEST_TMP/gh/pr-list-reviewed-by.json"
+  recorded_review 15 0000000000000000000000000000000000000999 true
+  out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+  assert_json "a recorded marker-free review at an older head is a re-review" "$out" '[.selected[].number] | index(15) != null' "true"
+  recorded_review 15 0000000000000000000000000000000000000015 true run-2 2026-10-21T10:00:00Z 901
+  out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+  assert_json "a recorded review at the head is not selected" "$out" '[.selected[].number] | index(15) == null' "true"
+  recorded_review 15 0000000000000000000000000000000000000015 false run-3 2026-10-22T10:00:00Z 902
+  out="$(FAKE_GH_DIR="$TEST_TMP/gh" bselect review --user me)"
+  assert_json "an incomplete latest attempt remains work" "$out" '[.selected[].number] | index(15) != null' "true"
+}
+
 test_bulk_select_full_override() {
   local out
   make_bulk_repo
@@ -2703,7 +2748,14 @@ test_bulk_select_refetches_truncated_reviews() {
 
 # bapply <args...>: bulk-apply.sh with the fake gh inside the user's clone
 bapply() {
-  (cd "$BULK_REPO" && CC_REVIEW_BULK_DIR="$TEST_TMP/bulk" FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh bash "$BULK_APPLY" "$@")
+  (cd "$BULK_REPO" && CC_REVIEW_BULK_DIR="$TEST_TMP/bulk" FAKE_GH_DIR="$TEST_TMP/gh" CC_REVIEW_POST_RECHECK_DELAY=0 \
+    with_fake_gh bash "$BULK_APPLY" "$@")
+}
+
+# tstate <args>: triage-state.sh for acme/widget and the login me
+tstate() {
+  TRIAGE_REPOSITORY=acme/widget TRIAGE_USER=me TRIAGE_STATE_FILE="$TEST_TMP/triage-state.json" \
+    bash "$SCRIPTS/triage-state.sh" "$@"
 }
 
 # review_run_pr7 <head-sha>: a review run with PR #7 analyzed at <head-sha>
@@ -2738,15 +2790,18 @@ test_bulk_apply_marker_validates_completion_evidence() {
   : > "$TEST_TMP/gh.log"
   assert_contains "valid completion is posted" "$(bapply marker "$run" 7)" "POSTED"
   input="$(sed -n 's/^INPUT //p' "$TEST_TMP/gh.log")"
-  assert_json "no-findings review carries completion evidence" "$input" '.body | contains("cc-review-scope:v1")' "true"
+  assert_json "no-findings review carries completion evidence" "$input" '.body | split("\n") | last | startswith("<!-- cc-review:run-id:'"$run"'/pr-7 base=") and endswith("parent=- -->")' "true"
+  assert_json "the record keeps the range" "$(cat "$TEST_TMP/record.json")" '.reviews["7"][0] | "\(.review_id) \(.complete) \(.coverage_key | length)"' "1001 true 64"
   run="$(review_run_pr7 "$head")"
   mkdir -p "$TEST_TMP/bulk/$run/pr-7/scope"
   printf '{"complete":false,"marker":""}\n' > "$TEST_TMP/bulk/$run/pr-7/scope/completion.json"
   : > "$TEST_TMP/gh.log"
   bapply marker "$run" 7 >/dev/null
   input="$(sed -n 's/^INPUT //p' "$TEST_TMP/gh.log")"
-  assert_json "incomplete review is labeled" "$input" '.body | contains("cc-review-incomplete:v1")' "true"
-  assert_json "incomplete work has no baseline marker" "$input" '.body | contains("cc-review-scope:v1")' "false"
+  assert_json "incomplete review is labeled" "$input" '.body' "cc-review could not complete all checks at \`${head:0:7}\`.
+
+<!-- cc-review:run-id:$run/pr-7 incomplete -->"
+  assert_json "incomplete work is recorded without a range" "$(cat "$TEST_TMP/record.json")" '.reviews["7"] | last | "\(.complete) \(.base_oid)"' "false null"
 }
 
 test_platform_thread_collection_discloses_truncation() {
@@ -2774,7 +2829,7 @@ test_bulk_apply_marker_posts_comment_with_commit_id() {
   assert_json "pinned to the reviewed commit" "$input" '.commit_id' "$head"
   assert_json "no inline comments" "$input" '.comments | length' "0"
   assert_json "states the result at the short sha" "$input" '.body | startswith("cc-review found no issues at `abcdef1`.")' "true"
-  assert_json "carries this run's marker" "$input" '.body | contains("<!-- cc-review:run-id:'"$run"'/pr-7 -->")' "true"
+  assert_json "carries this run's marker" "$input" '.body | contains("<!-- cc-review:run-id:'"$run"'/pr-7 incomplete -->")' "true"
   assert_eq "review id recorded" "1001" "$(bstate pr-get "$run" 7 .actions.review_id)"
   : > "$TEST_TMP/gh.log"
   assert_eq "a recorded marker is not posted again" "RECORDED 1001" "$(bapply marker "$run" 7)"
@@ -2788,10 +2843,52 @@ test_bulk_apply_marker_skips_when_present() {
   reviews_fixture "$TEST_TMP/gh" 7 '[
     {databaseId: 1, body: "<!-- cc-review:run-id:'"$run"'/pr-70 -->", author: {login: "me"}, commit: {oid: "x"}, comments: {nodes: []}},
     {databaseId: 2, body: "<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "mallory"}, commit: {oid: "x"}, comments: {nodes: []}},
-    {databaseId: 555, body: "cc-review found no issues.\n\n<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "me"}, commit: {oid: "x"}, comments: {nodes: []}}]'
-  assert_eq "this run's marker by the user is found, not a copy by someone else" "FOUND 555" "$(bapply marker "$run" 7)"
+    {databaseId: 3, body: "Earlier head.\n\n<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "me"}, commit: {oid: "x"}, comments: {nodes: []}},
+    {databaseId: 555, body: "cc-review found no issues.\n\n<!-- cc-review:run-id:'"$run"'/pr-7 -->", author: {login: "me"}, commit: {oid: "abcdef1234567890abcdef1234567890abcdef12"}, comments: {nodes: []}}]'
+  assert_eq "this run's marker by the user at the reviewed commit is found, not a copy by someone else" "FOUND 555" "$(bapply marker "$run" 7)"
   assert_not_contains "nothing is posted" "$(cat "$TEST_TMP/gh.log")" "--method POST"
   assert_eq "the found id is recorded" "555" "$(bstate pr-get "$run" 7 .actions.review_id)"
+}
+
+# Marker-free: no hidden line; the local record finds the review again
+test_bulk_apply_marker_free() {
+  local run head input rc=0
+  make_bulk_repo
+  head="abcdef1234567890abcdef1234567890abcdef12"
+  run="$(review_run_pr7 "$head")"
+  jq '.options = ["--no-markers"]' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
+  assert_eq "the run keeps its mode" "marker-free" "$(bstate posting-mode "$run")"
+  reviews_fixture "$TEST_TMP/gh" 7 '[]'
+  assert_eq "the review is posted" "POSTED 1001" "$(bapply marker "$run" 7)"
+  input="$(sed -n 's/^INPUT //p' "$TEST_TMP/gh.log")"
+  assert_json "no hidden line" "$input" '.body' "cc-review found no issues at \`${head:0:7}\`."
+  # Interrupted between the post and the run state: found through the record
+  bstate pr-set "$run" 7 '.actions.review_id=null' >/dev/null
+  : > "$TEST_TMP/gh.log"
+  assert_eq "the record finds it" "FOUND 1001" "$(bapply marker "$run" 7)"
+  assert_not_contains "nothing is posted twice" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  # Interrupted right after the post: the record catches up, with the range
+  jq '.attempts = {(.posts["1001"].attempt_id): (.posts["1001"] + {review: (.reviews["7"][0] | del(.review_id, .submitted_at))})} | .posts = {} | .reviews = {}' \
+    "$TEST_TMP/record.json" > "$TEST_TMP/r.json" && mv "$TEST_TMP/r.json" "$TEST_TMP/record.json"
+  bstate pr-set "$run" 7 '.actions.review_id=null' >/dev/null
+  reviews_fixture "$TEST_TMP/gh" 7 "$(jq -nc --arg h "$head" '[{databaseId:1001,body:("cc-review found no issues at `" + $h[:7] + "`."),
+    author:{login:"me"},commit:{oid:$h},state:"COMMENTED",submittedAt:(now | floor | todate),comments:{nodes:[]}}]')"
+  assert_eq "a crash after the post is found by its text" "FOUND 1001" "$(bapply marker "$run" 7)"
+  assert_json "and what it covered is recorded" "$(cat "$TEST_TMP/record.json")" '.reviews["7"][0] | "\(.review_id) \(.head_oid)"' "1001 $head"
+  reviews_fixture "$TEST_TMP/gh" 7 '[]'
+  # An answer that never arrived: ask, never guess
+  run="$(review_run_pr7 "$head")"
+  jq '.options = ["--no-markers"]' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
+  rm -f "$TEST_TMP/record.json"
+  CC_REVIEW_POST_RECHECK_DELAY=0 FAKE_GH_FAIL='api repos/acme/widget/pulls/7/reviews --method*' FAKE_GH_FAIL_MSG='connection reset by peer' \
+    bapply marker "$run" 7 >/dev/null 2>&1 || rc=$?
+  assert_eq "an unclear answer fails" "1" "$rc"
+  : > "$TEST_TMP/gh.log"
+  assert_contains "the next call asks" "$(bapply marker "$run" 7)" "UNSETTLED 20"
+  assert_not_contains "nothing is posted on a guess" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  assert_contains "the user says it is there" "$(bapply marker "$run" 7 --earlier-attempt posted)" "CONFIRMED 20"
+  assert_not_contains "a confirmed review is not posted" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  assert_eq "another answer is a usage error" "2" "$(bapply marker "$run" 7 --earlier-attempt maybe >/dev/null 2>&1; echo $?)"
 }
 
 test_bulk_apply_marker_head_moved() {
@@ -2864,12 +2961,12 @@ TRIAGE_THREADS='[
 triage_plan() {
   jq -n --argjson c "$(if [ "$2" = null ]; then echo null; else jq -n --arg c "$2" '$c'; fi)" --argjson h "$(jq -nc "${3:-[]}")" '{pr: 7, prepared_commit: $c, base_head: null,
     replies: [
-      {comment_id: 101, thread_id: "PRRT_1", author: "copilot", path: "a.sh", line: 3, body: "Right, quoted now.\n\n<!-- cc-review-triage -->", action: "accepted", resolve: true, self_resolves: false},
-      {comment_id: 102, thread_id: "PRRT_2", author: "coderabbitai", path: "b.sh", line: 9, body: "The list has one entry (b.sh:9).\n\n<!-- cc-review-triage -->", action: "rejected", resolve: true, self_resolves: true}],
+      {comment_id: 101, thread_id: "PRRT_1", author: "copilot", path: "a.sh", line: 3, body: "Right, quoted now.", action: "accepted", resolve: true, self_resolves: false},
+      {comment_id: 102, thread_id: "PRRT_2", author: "coderabbitai", path: "b.sh", line: 9, body: "The list has one entry (b.sh:9).", action: "rejected", resolve: true, self_resolves: true}],
     cc_review_threads: [], stale_resolutions: [], human: $h, ci_note: null}' > "$TEST_TMP/bulk/$1/pr-7/triage-plan.json"
 }
 
-# btriage <run>: bulk-apply.sh triage for PR #7 with a test triage state file.
+# btriage <run> [options]: bulk-apply.sh triage for PR #7 with a test triage state file.
 # Records the user's approval of the current plan first (the Approve Pass),
 # unless BTRIAGE_NO_APPROVAL is set; an unreadable plan gets no approval, so
 # the script reports the plan error itself
@@ -2879,7 +2976,7 @@ btriage() {
     && fp="$(python3 -B "$SCRIPTS/triage_preview.py" fingerprint --plan "$TEST_TMP/bulk/$1/pr-7/triage-plan.json" 2>/dev/null)"; then
     FP="$fp" bstate pr-set "$1" 7 '.approval={answer: "approved", fingerprint: env.FP}' >/dev/null || return 1
   fi
-  TRIAGE_STATE_FILE="$TEST_TMP/triage-state.json" bapply triage "$1" 7
+  TRIAGE_STATE_FILE="$TEST_TMP/triage-state.json" bapply triage "$1" 7 "${@:2}"
 }
 
 test_bulk_apply_triage_full() {
@@ -2905,7 +3002,9 @@ test_bulk_apply_triage_full() {
   assert_json "reply ids recorded" "$out" '.actions.replies | keys | join(",")' "101,102"
   assert_json "both threads resolved" "$out" '.actions.resolved | sort | join(",")' "PRRT_1,PRRT_2"
   assert_json "status actioned" "$out" '.status' "actioned"
-  assert_json "the triage state knows the replies" "$(cat "$TEST_TMP/triage-state.json")" '."7".comments | "\(."101".action) \(."102".action)"' "accepted rejected"
+  assert_json "the triage state knows the replies" "$(record_json '.threads."7"')" '"\(."101".action) \(."102".action) \(."101".resolved)"' "accepted rejected true"
+  assert_not_contains "no reply has a hidden line" "$(cat "$TEST_TMP/gh.log")" "<!--"
+  assert_eq "the checkout file of earlier versions is not written" "false" "$([ -e "$TEST_TMP/triage-state.json" ] && echo true || echo false)"
 }
 
 test_bulk_apply_triage_requires_approval() {
@@ -3064,7 +3163,7 @@ test_bulk_apply_reviewer_exact_marker_recovers_post_before_local_record() {
   activity="$(printf '%s' "$thread" | python3 -B -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; t=json.load(sys.stdin); print(json.dumps(r.fingerprint(t,sys.argv[2],"me",json.loads(sys.argv[3]))))' "$SCRIPTS/reviewer_activity.py" "$sha" "$identity")"
   signed_body="$(printf 'Verified.\n\n<!-- cc-review-triage -->')"
   marker="$(jq -nc --argjson identity "$identity" --argjson activity "$activity" --arg body "$signed_body" '{identity:$identity,activity:$activity,body:$body}' \
-    | python3 -B -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; v=json.load(sys.stdin); print(r.activity_marker(v["identity"],v["activity"],v["body"]))' "$SCRIPTS/reviewer_activity.py")"
+    | python3 -B -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; v=json.load(sys.stdin); print("<!-- cc-review-activity:v1 "+r._json({"identity":v["identity"],"activity":v["activity"],"reply_digest":r._hash(v["body"])})+" -->")' "$SCRIPTS/reviewer_activity.py")"
   reply="$(jq -nc --arg marker "$marker" '{id:"PRRC_reply",databaseId:202,author:{login:"me"},body:("Verified.\n\n<!-- cc-review-triage -->\n"+$marker),updatedAt:"2026-10-21T00:00:00Z"}')"
   thread="$(printf '%s' "$thread" | jq --argjson reply "$reply" '.comments.nodes += [$reply] | .comments.totalCount=2')"
   jq -n --argjson thread "$thread" '{data:{repository:{pullRequest:{reviewThreads:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[$thread]}}}}}' \
@@ -3132,7 +3231,7 @@ test_bulk_apply_triage_human_decisions() {
   log="$(cat "$TEST_TMP/gh.log")"
   assert_contains "approved reply posted" "$log" "comments/103/replies -f body=Because of X."
   assert_contains "edited reply posted with the edit" "$log" "comments/104/replies -f body=Renamed in the next commit."
-  assert_eq "unsigned human replies get the signature" "2" "$(grep -c '^<!-- cc-review-triage -->' "$TEST_TMP/gh.log")"
+  assert_not_contains "human replies have no hidden line" "$log" "<!--"
   assert_not_contains "skipped comment untouched" "$log" "comments/105/"
   assert_not_contains "undecided comment untouched" "$log" "comments/106/"
   assert_not_contains "human threads are not resolved" "$log" "resolveReviewThread"
@@ -3145,7 +3244,7 @@ test_bulk_apply_triage_partial() {
   run="$(triage_run_pr7 "$(make_pr 7)")"
   triage_plan "$run" null
   triage_threads "$TRIAGE_THREADS"
-  out="$(FAKE_GH_FAIL='api repos/*/replies*' FAKE_GH_FAIL_AFTER=1 btriage "$run" 2>/dev/null)"
+  out="$(FAKE_GH_FAIL='api repos/*/replies*' FAKE_GH_FAIL_AFTER=1 FAKE_GH_FAIL_MSG='HTTP 422: Validation Failed' btriage "$run" 2>/dev/null)"
   assert_contains "a failed reply leaves the PR partially applied" "$out" "PARTIAL"
   out="$(bstate pr-get "$run" 7)"
   assert_json "status partially-applied" "$out" '.status' "partially-applied"
@@ -3409,9 +3508,11 @@ test_bulk_apply_triage_cc_review_threads_and_stale_resolutions() {
       {comment_id: 104, thread_id: "PRRT_4", author: "bob", path: "d.sh", line: 7, body: "", resolve: true}]
     | .stale_resolutions = ["PRRT_2"]' "$plan" > "$plan.tmp" && mv "$plan.tmp" "$plan"
   triage_threads "$TRIAGE_THREADS"
+  tstate set 7 102 rejected 900 >/dev/null
   out="$(btriage "$run" 2>&1)"
   assert_contains "the PR is actioned" "$out" "ACTIONED"
   log="$(cat "$TEST_TMP/gh.log")"
+  assert_not_contains "a signature in an older plan is not posted" "$log" "cc-review-triage"
   assert_contains "the cc-review thread reply is posted" "$log" "comments/103/replies"
   assert_not_contains "an empty cc-review reply is not posted" "$log" "comments/104/replies"
   out="$(bstate pr-get "$run" 7)"
@@ -3466,12 +3567,152 @@ test_bulk_apply_triage_repairs_shared_state() {
   triage_plan "$run" "$commit"
   triage_threads "$TRIAGE_THREADS"
   btriage "$run" >/dev/null
-  # An interruption between the two writes: the shared triage state lost a reply
-  jq 'del(."7".comments."102")' "$TEST_TMP/triage-state.json" > "$TEST_TMP/ts.tmp" && mv "$TEST_TMP/ts.tmp" "$TEST_TMP/triage-state.json"
+  # An interruption between the two writes: the local record lost the thread
+  jq 'del(.threads."7"."102")' "$TEST_TMP/record.json" > "$TEST_TMP/ts.tmp" && mv "$TEST_TMP/ts.tmp" "$TEST_TMP/record.json"
   : > "$TEST_TMP/gh.log"
   btriage "$run" >/dev/null
   assert_not_contains "nothing is posted again" "$(cat "$TEST_TMP/gh.log")" "replies"
-  assert_json "the shared state has the recorded reply again" "$(cat "$TEST_TMP/triage-state.json")" '."7".comments."102".action' "rejected"
+  assert_json "the shared state has the recorded reply again" "$(record_json '.threads."7"."102"')" '.action' "rejected"
+}
+
+test_fetch_threads_pages_in_zsh() {
+  local sh out
+  mkdir -p "$TEST_TMP/pages"
+  cat > "$TEST_TMP/pages/gh" <<'SH'
+#!/usr/bin/env bash
+more=true id=A
+for a in "$@"; do case "$a" in cursor=*) more=false id=B ;; esac; done
+printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":%s,"endCursor":"c1"},"nodes":[{"id":"%s","comments":{"nodes":[]}}]}}}}}\n' "$more" "$id"
+SH
+  chmod +x "$TEST_TMP/pages/gh"
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    out="$(PATH="$TEST_TMP/pages:$PATH" CC_REVIEW_PLATFORM=github "$sh" -c '. "$1"; fetch_pr_threads 7 acme widget' _ "$SCRIPTS/platform.sh" 2>&1)"
+    assert_json "$sh: both pages are read" "$out" 'map(.id) | join(",")' "A,B"
+  done
+}
+
+test_triage_state() {
+  # Threads that an earlier version kept in the checkout are read once
+  printf '{"7":{"comments":{"101":{"handledAt":"2026-01-01T00:00:00Z","action":"accepted","ourReplyId":"900"}}}}' > "$TEST_TMP/triage-state.json"
+  assert_eq "init counts the known threads" "INIT pr=7 recorded=1" "$(tstate init 7)"
+  assert_json "an imported thread" "$(tstate get 7 101)" '"\(.action) \(.ourReplyId)"' "accepted 900"
+  assert_eq "an unknown thread" "NOT_FOUND" "$(tstate get 7 102)"
+  tstate set 7 102 skipped none >/dev/null
+  assert_json "a skipped thread has no reply" "$(tstate get 7 102)" '"\(.action) \(.ourReplyId)"' "skipped null"
+  assert_eq "a thread with a reply may be resolved" "YES" "$(tstate may-resolve 7 101)"
+  assert_eq "a thread without a reply may not" "NO|1" "$(tstate may-resolve 7 102)|$?"
+  assert_eq "an unknown thread may not" "NO|1" "$(tstate may-resolve 7 103)|$?"
+  assert_eq "unhandled threads" "[103]" "$(tstate list-unhandled 7 '[101,102,103]' | jq -c .)"
+  tstate resolved 7 101 >/dev/null
+  assert_json "a resolved thread" "$(tstate get 7 101)" '.resolved' "true"
+  assert_json "the checkout file is unchanged" "$(cat "$TEST_TMP/triage-state.json")" '."7".comments | keys | join(",")' "101"
+  assert_eq "missing arguments are a usage error" "2" "$(tstate set 7 101 >/dev/null 2>&1; echo $?)"
+}
+
+# A reply whose answer from GitHub never arrived: found by its text, or asked
+test_bulk_apply_triage_unsettled_reply() {
+  local run out started
+  make_bulk_repo
+  run="$(triage_run_pr7 "$(make_pr 7)")"
+  triage_plan "$run" null
+  triage_threads "$TRIAGE_THREADS"
+  out="$(FAKE_GH_FAIL='api repos/*/replies*' FAKE_GH_FAIL_AFTER=1 FAKE_GH_FAIL_MSG='HTTP 502' btriage "$run" 2>/dev/null)"
+  assert_contains "an unclear answer leaves the PR partially applied" "$out" "PARTIAL failed=1 replies=1"
+  started="$(record_json '.attempts | to_entries[0].value.started_at' | tr -d '"')"
+  : > "$TEST_TMP/gh.log"
+  out="$(btriage "$run" 2>/dev/null)"
+  assert_contains "the next run asks" "$out" "UNSETTLED 102 $started"
+  assert_contains "and reports what is open" "$out" "PARTIAL unsettled=1"
+  assert_not_contains "nothing is posted without an answer" "$(cat "$TEST_TMP/gh.log")" "/replies"
+  assert_not_contains "a thread without a recorded reply is not resolved" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
+  assert_json "the PR waits for the answer" "$(bstate pr-get "$run" 7)" '.status' "partially-applied"
+  cp "$TEST_TMP/record.json" "$TEST_TMP/record.open"
+  # The user found the reply on the PR
+  out="$(btriage "$run" --earlier-attempt 102=posted 2>/dev/null)"
+  assert_contains "a confirmed reply finishes the PR" "$out" "ACTIONED replies=0 resolved=1"
+  assert_not_contains "a confirmed reply is not posted" "$(cat "$TEST_TMP/gh.log")" "/replies"
+  # The reply is not there
+  cp "$TEST_TMP/record.open" "$TEST_TMP/record.json"
+  bstate pr-set "$run" 7 '.status="partially-applied"' '.actions.resolved=["PRRT_1"]' >/dev/null
+  out="$(btriage "$run" --earlier-attempt 102=retry 2>/dev/null)"
+  assert_contains "a retry posts the reply" "$out" "ACTIONED replies=1 resolved=1"
+  assert_eq "a retry posts once" "1" "$(grep -c 'comments/102/replies' "$TEST_TMP/gh.log")"
+  # Unattended runs never ask
+  cp "$TEST_TMP/record.open" "$TEST_TMP/record.json"
+  bstate pr-set "$run" 7 '.status="partially-applied"' '.actions.resolved=["PRRT_1"]' 'del(.actions.replies."102")' >/dev/null
+  jq '.mode="unattended"' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
+  out="$(btriage "$run" 2>/dev/null)"
+  assert_contains "unattended: the reply is withheld" "$out" "WITHHELD unsettled=1"
+  assert_json "unattended: the PR is reported" "$(bstate pr-get "$run" 7)" '.status' "withheld"
+  assert_contains "the summary says what is withheld" "$(cat "$(bstate summary "$run")")" "triage replies withheld"
+  assert_eq "a wrong option is a usage error" "2" "$(bapply triage "$run" 7 --earlier-attempt 102=maybe >/dev/null 2>&1; echo $?)"
+}
+
+# SC-003: the reply reached GitHub, the run died before it was recorded
+test_bulk_apply_triage_crash_after_post() {
+  local run out now
+  make_bulk_repo
+  run="$(triage_run_pr7 "$(make_pr 7)")"
+  triage_plan "$run" null
+  triage_threads "$TRIAGE_THREADS"
+  FAKE_GH_FAIL='api repos/*/comments/101/replies*' FAKE_GH_FAIL_MSG='connection reset by peer' btriage "$run" >/dev/null 2>&1
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  triage_threads "$(printf '%s' "$TRIAGE_THREADS" | sed "s/body: \"Quote this.\"}/body: \"Quote this.\"}, {databaseId: 900, createdAt: \"$now\", author: {login: \"me\"}, body: \"Right, quoted now.\"}/")"
+  : > "$TEST_TMP/gh.log"
+  out="$(btriage "$run" 2>/dev/null)"
+  assert_contains "the run finishes" "$out" "ACTIONED"
+  assert_not_contains "the reply is not posted twice" "$(cat "$TEST_TMP/gh.log")" "/replies"
+  assert_eq "the found reply is recorded" "900" "$(bstate pr-get "$run" 7 '.actions.replies."101"')"
+  assert_json "the thread knows its reply" "$(tstate get 7 101)" '.ourReplyId' "900"
+}
+
+# A new run after the reply was posted but its thread not resolved: same activity,
+# other words, no second reply
+test_bulk_apply_reviewer_new_run_keeps_the_reply() {
+  reviewer_permission_fixture
+  local first="$REVIEWER_RUN" run out now
+  out="$(FAKE_GH_FAIL='api graphql*resolveReviewThread*' FAKE_GH_FAIL_MSG='HTTP 500' btriage "$first" 2>&1)"
+  assert_contains "the reply is posted, the resolution fails" "$out" "PARTIAL stale=1 replies=1"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  jq --arg now "$now" '.data.repository.pullRequest.reviewThreads.nodes[0].comments |= (.totalCount = 2
+    | .nodes += [{id:"PRRC_reply",databaseId:1001,author:{login:"me"},body:"Verified.",createdAt:$now,updatedAt:$now}])' \
+    "$TEST_TMP/gh/graphql-threads-7.json" > "$TEST_TMP/t.json" && mv "$TEST_TMP/t.json" "$TEST_TMP/gh/graphql-threads-7.json"
+  run="$(triage_run_pr7 "$(jq -r .expected_head "$TEST_TMP/bulk/$first/pr-7/triage-plan.json")")"
+  bstate pr-set "$run" 7 '.triage_role="reviewer"' '.author="alice"' '.authored_by_user=false' >/dev/null
+  mkdir -p "$TEST_TMP/bulk/$run/pr-7"
+  jq '.cc_review_threads[0].body = "I checked it, this is fixed."' "$TEST_TMP/bulk/$first/pr-7/triage-plan.json" > "$TEST_TMP/bulk/$run/pr-7/triage-plan.json"
+  : > "$TEST_TMP/gh.log"
+  assert_contains "the new run only resolves" "$(btriage "$run" 2>&1)" "ACTIONED replies=0 resolved=1"
+  assert_not_contains "no second reply" "$(cat "$TEST_TMP/gh.log")" "/replies"
+}
+
+# Stale handled threads: resolved with a recorded reply only; without any record
+# of the PR the user's own reply counts
+test_bulk_apply_triage_never_resolves_unanswered() {
+  local run plan out own
+  make_bulk_repo
+  run="$(triage_run_pr7 "$(make_pr 7)")"
+  triage_plan "$run" null
+  plan="$TEST_TMP/bulk/$run/pr-7/triage-plan.json"
+  jq '.replies = [] | .stale_resolutions = ["PRRT_1", "PRRT_2"]' "$plan" > "$plan.tmp" && mv "$plan.tmp" "$plan"
+  own='[
+    {id: "PRRT_1", isResolved: false, isOutdated: false, path: "a.sh", line: 3, comments: {nodes: [{databaseId: 101, author: {login: "copilot"}, body: "Quote this."}]}},
+    {id: "PRRT_2", isResolved: false, isOutdated: false, path: "b.sh", line: 9, comments: {nodes: [{databaseId: 102, author: {login: "coderabbitai"}, body: "Use a loop."},
+      {databaseId: 900, author: {login: "me"}, body: "Not needed."}]}}]'
+  triage_threads "$own"
+  tstate set 7 555 accepted 901 >/dev/null
+  out="$(btriage "$run" 2>&1)"
+  assert_not_contains "with a record, unrecorded threads stay open" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
+  assert_contains "the open threads are named" "$out" "thread PRRT_2 on PR #7 has no recorded reply"
+  assert_json "the reason says so" "$(bstate pr-get "$run" 7)" '.reason' "2 threads left open: no recorded reply"
+  rm "$TEST_TMP/record.json"
+  out="$(btriage "$run" 2>&1)"
+  # The authorship fallback holds for a resume, when the record is not empty any more
+  bstate pr-set "$run" 7 '.status="partially-applied"' '.actions.resolved=[]' >/dev/null
+  tstate set 7 555 accepted 901 >/dev/null
+  out="$(btriage "$run" 2>&1)"
+  assert_json "without a record the user's own reply counts" "$(bstate pr-get "$run" 7)" '.actions.resolved | join(",")' "PRRT_2"
 }
 
 test_bulk_state_resume_plan_edge_branches() {
@@ -3779,7 +4020,7 @@ test_review_md_payload_has_commit_id() {
   local block out
   assert_contains "Step 1 reads the reviewed head" "$(md_section "$REVIEW_MD" "Step 1: Determine Changed Files")" "--json headRefOid"
   assert_contains "bulk passes the expected head" "$(md_section "$REVIEW_MD" "Step 1: Determine Changed Files")" 'REVIEWED_HEAD="${EXPECTED_HEAD:-}"'
-  assert_contains "marker line uses RUN_MARKER" "$(md_section "$REVIEW_MD" "7.5k: Assemble Review Submission")" "<!-- cc-review:run-id:{RUN_MARKER} -->"
+  assert_contains "marker line uses RUN_MARKER" "$(md_section "$REVIEW_MD" "7.5k: Assemble Review Submission")" "<!-- cc-review:run-id:{RUN_MARKER} base="
   assert_contains "RUN_MARKER defaults to the run id" "$(md_section "$REVIEW_MD" "7.5a: Extract PR Context")" 'RUN_MARKER="${RUN_MARKER:-$RUN_ID}"'
   assert_contains "recovery search is post-review.sh's" "$(md_section "$REVIEW_MD" "7.5m: Error Recovery")" '`post-review.sh` already waits about 20 seconds'
   assert_contains "the post passes RUN_MARKER to the recovery search" "$(md_section "$REVIEW_MD" "7.5l: Post Review")" '--run-marker "$RUN_MARKER"'
@@ -3794,7 +4035,7 @@ test_review_md_payload_has_commit_id() {
   done
   assert_contains "7.5f only collects thread actions" "$(md_section "$REVIEW_MD" "7.5f: Resolve Fixed Threads")" '$DRAFT_DIR/thread-actions.json'
   overlap="$(md_section "$REVIEW_MD" "7.5l2: Thread Actions")"
-  for needle in 'activity_marker(identity, activity, reply_body)' 'reviewer_activity.py record' \
+  for needle in 'post-once.sh' 'reviewer_activity.py record' \
     'Only after the reply and resolution succeed' 'resolve_thread "$THREAD_NODE_ID"' 'approved `reply_body`'; do
     assert_contains "resolved review thread lifecycle includes $needle" "$overlap" "$needle"
   done
@@ -3809,14 +4050,15 @@ test_review_md_payload_has_commit_id() {
   jq '.commit_id = "abc123"' "$ROOT/tests/fixtures/review-draft/slots-basic.json" > "$TEST_TMP/post/slots.json"
   printf '[{"id":"FINDING-1"},{"id":"FINDING-2"},{"id":"FINDING-3"}]\n' > "$TEST_TMP/post/findings-to-post.json"
   DRAFT_TOOL="$SCRIPTS/review_draft.py" DRAFT_DIR="$TEST_TMP/post" FACTS_FILE="$TEST_TMP/facts.json" REVIEWED_HEAD=abc123 \
-    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 bash "$block" >/dev/null
+    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 POSTING_MODE=marker-free SCOPE_DIR="$TEST_TMP/none" bash "$block" >/dev/null
   out="$(cat "$TEST_TMP/post/payload.json")"
   assert_json "payload carries commit_id" "$out" '.commit_id' "abc123"
+  assert_json "a marker-free review has no hidden line" "$out" '.body | contains("<!--")' "false"
   assert_json "payload keeps body, event, comments" "$out" '[(.body | startswith("## cc-review Summary")), .event, (.comments | length)] | map(tostring) | join(",")' "true,COMMENT,2"
   assert_eq "the block renders the preview" "yes" "$([ -f "$TEST_TMP/post/preview.md" ] && echo yes)"
   jq 'del(.commit_id)' "$ROOT/tests/fixtures/review-draft/slots-basic.json" > "$TEST_TMP/post/slots.json"
   DRAFT_TOOL="$SCRIPTS/review_draft.py" DRAFT_DIR="$TEST_TMP/post" FACTS_FILE="$TEST_TMP/facts.json" REVIEWED_HEAD= \
-    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 bash "$block" >/dev/null
+    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 POSTING_MODE=marker-free SCOPE_DIR="$TEST_TMP/none" bash "$block" >/dev/null
   assert_json "no commit_id without a known head" "$(cat "$TEST_TMP/post/payload.json")" 'has("commit_id")' "false"
 }
 
@@ -4056,7 +4298,7 @@ test_triage_md_prepare_mode_section() {
   for needle in 'TRIAGE_ROLE' 'persisted, trusted PR selection' 'reviewer_activity.py fingerprint' \
     'and `check`' 'isolated checkout' 'unresolved cc-review thread' \
     'unanswered questions' 'never edits or commits code' 'Never identify a reviewer target by path' \
-    'Single-PR lifecycle' 'activity_marker(identity, activity, reply_body)' 'reviewer_activity.py record' \
+    'Single-PR lifecycle' 'posting block of [Step 8]' 'reviewer_activity.py record' \
     'Immediately before every reply and every resolution' 'verified no-post `still-present` outcome'; do
     assert_contains "reviewer mode contract includes $needle" "$section" "$needle"
   done
@@ -4095,18 +4337,11 @@ test_bulk_md_triage_blocks() {
     bulk_md_block 'COMMENT_ID' "$run" | sed -e 's|{COMMENT_ID}|9|' > "$block"
     printf '%s' 'Edited, with "quotes" and $(touch '"$TEST_TMP"'/pwned).' > "$TEST_TMP/reply-9.txt"
     DECISION=edit BODY_FILE="$TEST_TMP/reply-9.txt" "$sh" "$block"
-    assert_json "$sh: human decision written into the plan, signed" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'edit: Edited, with "quotes" and $(touch '"$TEST_TMP"'/pwned).
-
-<!-- cc-review-triage -->'
+    assert_json "$sh: human decision written into the plan as given" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'edit: Edited, with "quotes" and $(touch '"$TEST_TMP"'/pwned).'
     [ ! -e "$TEST_TMP/pwned" ] && _pass || _fail "$sh: an edited body is never evaluated by the shell"
     DECISION=approve "$sh" "$block"
-    assert_json "$sh: approve copies the drafted reply from the plan, signed" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'approve: Because.
-
-<!-- cc-review-triage -->'
+    assert_json "$sh: approve copies the drafted reply from the plan unchanged" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'approve: Because.'
     "$sh" "$block" >/dev/null 2>&1 && _fail "$sh: a missing DECISION is rejected" || _pass
-    jq '.human[0].draft = "Signed.\n\n<!-- cc-review-triage -->"' "$plan" > "$plan.tmp" && mv "$plan.tmp" "$plan"
-    DECISION=approve "$sh" "$block"
-    assert_json "$sh: a signed body is not signed twice" "$(cat "$plan")" '.human[0].body | [scan("cc-review-triage")] | length' "1"
     DECISION=skip "$sh" "$block"
     assert_json "$sh: skip records no body" "$(cat "$plan")" '.human[0] | "\(.decision) \(.body)"' "skip null"
   done
@@ -4452,7 +4687,7 @@ DRAFT_MARKER=20261102-120000-review/pr-7
 draft_setup() {
   local f="$DRAFT_FIXTURES"
   if [ -d "$TEST_TMP/repo" ]; then BULK_REPO="$TEST_TMP/repo"; else make_bulk_repo; fi
-  rm -rf "$TEST_TMP/scope" "$TEST_TMP/gh" "$TEST_TMP/draft" "$TEST_TMP/gh-state" "$TEST_TMP/gh.log"
+  rm -rf "$TEST_TMP/scope" "$TEST_TMP/gh" "$TEST_TMP/draft" "$TEST_TMP/gh-state" "$TEST_TMP/gh.log" "$TEST_TMP/record.json"
   mkdir -p "$TEST_TMP/scope" "$TEST_TMP/gh" "$TEST_TMP/draft"
   cp "$f"/scope/*.json "$TEST_TMP/scope/"
   printf '{"state":"OPEN","headRefOid":"%s"}\n' "$DRAFT_HEAD" > "$TEST_TMP/gh/pr-view-7.json"
@@ -4468,9 +4703,12 @@ draft_setup() {
       reviews_complete:true,threads_complete:true,comments_complete:true}' > "$TEST_TMP/scope/history-input.json"
   jq '. + {review_comment_ids:[]}' "$TEST_TMP/scope/history-input.json" > "$TEST_TMP/history-selected.json"
   python3 -B "$SCRIPTS/review_continuity.py" prepare --input "$TEST_TMP/history-selected.json" > "$TEST_TMP/scope/history.json"
+  jq -n --arg h "$DRAFT_HEAD" --arg r "$DRAFT_MARKER" --slurpfile s "$TEST_TMP/scope/scope.json" \
+    '{complete:true,reasons:[],evidence:{identity:$s[0].identity,run_id:$r,head_oid:$h,base_oid:("b"*40),
+      coverage_key:("c"*64),complete:true,mode:"full",parent_run_id:null,root_run_id:$r}}' > "$TEST_TMP/scope/completion.json"
   cp "$f/slots-basic.json" "$TEST_TMP/draft/slots.json"
   python3 -B "$REVIEW_DRAFT" assemble --slots "$TEST_TMP/draft/slots.json" --facts "$f/facts-uncurated.json" \
-    --out "$TEST_TMP/draft" --inputs-key k >/dev/null
+    --out "$TEST_TMP/draft" --inputs-key k --mode "${DRAFT_MODE:-markers}" --completion "$TEST_TMP/scope/completion.json" >/dev/null
   DRAFT_FP="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")"
 }
 
@@ -4494,7 +4732,21 @@ draft_reviews() {
 post_draft() {
   (cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" CC_REVIEW_POST_RETRY_DELAY=0 CC_REVIEW_POST_RECHECK_DELAY=0 \
     with_fake_gh bash "$POST_REVIEW" --draft "$TEST_TMP/draft" --owner acme --repo widget --pr 7 --user me \
-    --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" "$@")
+    --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" --mode "${DRAFT_MODE:-markers}" "$@")
+}
+
+# own_review_after_post <id> [<seconds from now>]: once a request was recorded, GitHub
+# shows the drafted review as posted by the user, whatever the POST answered
+own_review_after_post() {
+  jq --argjson id "$1" --argjson delta "${2:-0}" --arg h "$DRAFT_HEAD" --slurpfile p "$TEST_TMP/draft/payload.json" \
+    '.data.repository.pullRequest.reviews.nodes += [{databaseId:$id,body:$p[0].body,author:{login:"me"},state:"COMMENTED",
+      commit:{oid:$h},submittedAt:((now + $delta) | floor | todate),comments:{nodes:[]}}]' \
+    "$TEST_TMP/gh/graphql-reviews-7.json" > "$TEST_TMP/gh/graphql-reviews-7-after-post.json"
+}
+
+# record_json <jq filter>: a value of the test's local record
+record_json() {
+  jq -c "$1" "$TEST_TMP/record.json"
 }
 
 # posted_count: number of request bodies the fake gh recorded
@@ -4551,7 +4803,7 @@ test_post_review_guards() {
   out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
   assert_eq "an approving review is refused" "REFUSED payload|1" "$out|$rc"
   draft_setup
-  jq --arg m "$DRAFT_MARKER" '.body |= sub("<!-- cc-review:run-id:" + $m + " -->"; "")' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" \
+  jq '.body |= sub("<!-- cc-review:run-id:[^\n]*-->"; "")' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" \
     && mv "$TEST_TMP/p.json" "$TEST_TMP/draft/payload.json"
   out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
   assert_eq "a payload without the run marker is refused" "REFUSED payload|1" "$out|$rc"
@@ -4645,6 +4897,168 @@ test_post_review_posts_exact_bytes() {
   assert_eq "a timeout without the review writes the recovery file" "yes" "$([ -e "$TEST_TMP/draft/recovery.json" ] && echo yes)"
 }
 
+test_post_review_marker_free() {
+  local out rc DRAFT_MODE=marker-free
+  draft_setup
+  assert_not_contains "the marker-free draft has no hidden line" "$(cat "$TEST_TMP/draft/payload.json")" "<!--"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a marker-free review is posted" "POSTED 1001 https://github.com/acme/widget/pull/7#pullrequestreview-1001|0" "$out|$rc"
+  assert_eq "the post is recorded" '["1001","pr/7","review","response","marker-free"]' \
+    "$(record_json '.posts["1001"] | [.post_id,.item,.surface,.settled_by,.mode]')"
+  assert_eq "the reviewed range is recorded" "[\"1001\",\"$DRAFT_MARKER\",\"$DRAFT_HEAD\",true,\"marker-free\"]" \
+    "$(record_json '.reviews["7"][0] | [.review_id,.run_id,.head_oid,.complete,.mode]')"
+  assert_eq "no attempt stays open" "0" "$(record_json '.attempts | length')"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a repeated post is found through the record" "FOUND 1001|0" "$out|$rc"
+  assert_eq "one POST in all" "1" "$(posted_count)"
+  # A hidden line never goes out in marker-free mode
+  draft_setup
+  jq --arg m "$DRAFT_MARKER" '.body += "\n<!-- cc-review:run-id:" + $m + " -->"' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" \
+    && mv "$TEST_TMP/p.json" "$TEST_TMP/draft/payload.json"
+  out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
+  assert_eq "a payload with a hidden line is refused" "REFUSED payload|1" "$out|$rc"
+  # A timeout although GitHub created the review: found by its text
+  draft_setup
+  own_review_after_post 5151
+  out="$(FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a timeout with the review created is found by its text" "FOUND 5151|0" "$out|$rc"
+  assert_eq "the found review is recorded" '["5151","text-match"]' "$(record_json '.posts["5151"] | [.post_id,.settled_by]')"
+  assert_eq "the found review has its range recorded" '"5151"' "$(record_json '.reviews["7"][0].review_id')"
+  assert_eq "no second POST" "1" "$(posted_count)"
+  # A review that only a later run sees: the retry finds it and does not post
+  draft_setup
+  out="$(FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_contains "a timeout without the review fails" "$out" "FAILED other "
+  assert_eq "the attempt stays open" "1" "$(record_json '.attempts | length')"
+  own_review_after_post 5252
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "the retry finds the late review" "FOUND 5252|0" "$out|$rc"
+  assert_eq "the retry posts nothing" "1" "$(posted_count)"
+}
+
+test_post_review_unsettled_attempt() {
+  local out rc started DRAFT_MODE=marker-free
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  started="$(record_json '.attempts | to_entries[0].value.started_at' | tr -d '"')"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "an earlier attempt without a trace is unsettled" "UNSETTLED $started|1" "$out|$rc"
+  assert_eq "an unsettled attempt posts nothing" "1" "$(posted_count)"
+  # The user says it is there
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" --earlier-attempt posted 2>&1)"; rc=$?
+  assert_eq "the user confirms the post" "CONFIRMED $started|0" "$out|$rc"
+  assert_eq "a confirmed review has its range recorded" "true" "$(record_json '.reviews["7"][0].complete')"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a confirmed review stays confirmed" "CONFIRMED $started|0" "$out|$rc"
+  assert_eq "nothing was posted again" "1" "$(posted_count)"
+  # The user wants it posted now
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" --earlier-attempt retry 2>&1)"; rc=$?
+  assert_contains "post it now posts" "$out" "POSTED 1001"
+  assert_eq "post it now closes the attempt" "0" "$(record_json '.attempts | length')"
+  # A refusal by GitHub proves that nothing was posted: no attempt stays open
+  for refusal in 'HTTP 422: commit_id is not part of the pull request' 'HTTP 401: Bad credentials' \
+      'HTTP 403: API rate limit exceeded' 'HTTP 404: Not Found'; do
+    draft_setup
+    FAKE_GH_FAIL='api repos/acme/widget/pulls/7/reviews*' FAKE_GH_FAIL_MSG="$refusal" \
+      post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+    assert_eq "refused post, no open attempt: $refusal" "0" "$(record_json '.attempts | length')"
+  done
+  # Anything else is unclear, so the attempt stays open
+  draft_setup
+  out="$(FAKE_GH_FAIL='api repos/acme/widget/pulls/7/reviews*' FAKE_GH_FAIL_MSG='connection reset by peer' \
+    post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"
+  assert_contains "a lost connection fails" "$out" "FAILED other "
+  assert_eq "a lost connection leaves the attempt open" "1" "$(record_json '.attempts | length')"
+  # Another run that is posting the same review right now
+  draft_setup
+  jq -j .body "$TEST_TMP/draft/payload.json" > "$TEST_TMP/body.md"
+  python3 -B "$SCRIPTS/local_record.py" begin --repo acme/widget --user me --item pr/7 --surface review --target "$DRAFT_HEAD" \
+    --body-file "$TEST_TMP/body.md" --command review --run-id other --mode marker-free >/dev/null
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"; rc=$?
+  assert_eq "a busy post is not repeated" "1" "$rc"
+  assert_contains "a busy post says why" "$out" "FAILED other another run opened an attempt"
+  assert_eq "a busy post sends nothing" "0" "$(posted_count)"
+}
+
+# once <kind> <body> [args...]: post-once.sh for PR 7 with the fake gh
+once() {
+  local kind="$1"
+  printf '%s' "$2" > "$TEST_TMP/once.md"
+  shift 2
+  (cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" CC_REVIEW_POST_RECHECK_DELAY=0 with_fake_gh \
+    bash "$SCRIPTS/post-once.sh" "$kind" --owner acme --repo widget --pr 7 --user me --command review \
+    --run-id "$DRAFT_MARKER" --mode marker-free --body-file "$TEST_TMP/once.md" "$@" 2>"$TEST_TMP/once.err")
+}
+
+test_post_once() {
+  local out rc started
+  draft_setup
+  out="$(once pr-comment 'Still open.' --source review:9001)"; rc=$?
+  assert_eq "a PR comment is posted" "POSTED 1001|0" "$out|$rc"
+  assert_eq "the comment is exactly the body" "Still open." "$(jq -r .body "$TEST_TMP/gh-state/requests/001.json")"
+  assert_eq "a repeated PR comment is found" "FOUND 1001|0" "$(once pr-comment 'Still open.' --source review:9001)|$?"
+  assert_eq "the same run does not comment twice on one source" "FOUND 1001" "$(once pr-comment 'Other words.' --source review:9001)"
+  assert_eq "another source gets its own comment" "POSTED 1002" "$(once pr-comment 'Still open.' --source review:9002)"
+  out="$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)"; rc=$?
+  assert_eq "a reply is posted in the thread" "POSTED 1003 101|0" "$out|$rc"
+  assert_eq "a repeated reply is found" "FOUND 1003 101|0" "$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)|$?"
+  assert_eq "the reply is recorded for its thread" '["101","thread-reply"]' "$(record_json '.posts["1003"] | [.target,.surface]')"
+  assert_contains "an unknown thread fails" "$(once thread-reply x --thread PRRT_none)" "FAILED thread PRRT_none is not on the PR"
+  # An answer that never arrived: found by its text, or unsettled
+  draft_setup
+  out="$(FAKE_GH_FAIL='api repos/*/pulls/7/comments/101/replies*' FAKE_GH_FAIL_MSG='HTTP 502' \
+    once thread-reply 'Still open.' --thread PRRT_kwDOA1)"; rc=$?
+  assert_contains "a timeout without the reply fails" "$out" "FAILED "
+  started="$(record_json '.attempts | to_entries[0].value.started_at' | tr -d '"')"
+  assert_eq "the retry is unsettled" "UNSETTLED $started|1" "$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)|$?"
+  draft_threads "$(jq -c '.[0].comments.nodes += [{id:"PRRC_mine",databaseId:1002,body:"Still open.",
+    createdAt:(now | floor | todate),author:{login:"me",__typename:"User"}}]' "$DRAFT_FIXTURES/scope/threads.json")"
+  assert_eq "the late reply is found by its text" "FOUND 1002 101" "$(once thread-reply 'Still open.' --thread PRRT_kwDOA1)"
+  # A post of an earlier version is recognized by its marker
+  draft_setup
+  draft_comments "$(jq -c '. + [{id:"IC_mine",databaseId:77,body:"Old\n\n<!-- cc-review-continuation:v1 r review:9001 -->",
+    author:{login:"me",__typename:"User"}}]' "$DRAFT_FIXTURES/scope/comments.json")"
+  assert_eq "an old marker is recognized" "FOUND 77" \
+    "$(once pr-comment 'New words.' --source review:9001 --old-marker '<!-- cc-review-continuation:v1 r review:9001 -->')"
+  # A refusal leaves nothing open; a rate limit pauses
+  out="$(FAKE_GH_FAIL='api repos/*/issues/7/comments*' FAKE_GH_FAIL_MSG='HTTP 403: secondary rate limit' once pr-comment 'Hi.')"; rc=$?
+  assert_eq "a rate limit exits 75" "75" "$rc"
+  assert_eq "a rate limit leaves no attempt" "0" "$(record_json '.attempts // {} | length')"
+  assert_eq "missing arguments are a usage error" "2" "$(bash "$SCRIPTS/post-once.sh" pr-comment >/dev/null 2>&1; echo $?)"
+}
+
+# The coverage a posted review is recorded with is the one of its own commit and draft
+test_post_review_records_what_was_posted() {
+  local out rc DRAFT_MODE=marker-free head_a="$DRAFT_HEAD" head_b
+  head_b="$(printf 'e%.0s' {1..40})"
+  # The evidence was written again after the draft: the draft's own evidence counts
+  draft_setup
+  printf '{"complete":false,"reasons":["later"]}\n' > "$TEST_TMP/scope/completion.json"
+  post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  assert_eq "the review is recorded as drafted" "true" "$(record_json '.reviews["7"][0].complete')"
+  # A timeout at head A, the review appears late, the same run goes on at head B
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  own_review_after_post 5252
+  jq --arg h "$head_b" '.commit_id = $h' "$TEST_TMP/draft/payload.json" > "$TEST_TMP/p.json" && mv "$TEST_TMP/p.json" "$TEST_TMP/draft/payload.json"
+  printf '{"state":"OPEN","headRefOid":"%s"}\n' "$head_b" > "$TEST_TMP/gh/pr-view-7.json"
+  DRAFT_HEAD="$head_b"
+  out="$(post_draft --approved-fingerprint "$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TEST_TMP/draft")" 2>&1)"; rc=$?
+  DRAFT_HEAD="$head_a"
+  assert_contains "the review of the new head is posted" "$out" "POSTED "
+  assert_eq "only the new head is recorded for it" "[\"$head_b\"]" "$(record_json '[.reviews["7"][].head_oid]')"
+  # Another run words the same review differently: ask, do not post
+  draft_setup
+  FAKE_GH_POST_STATUS=502 post_draft --approved-fingerprint "$DRAFT_FP" >/dev/null 2>&1
+  jq '.attempts |= with_entries(.value.started_at = "2026-12-01T10:00:00Z" | .value.run_id = "earlier" | .value.body_sha256 = "x")' \
+    "$TEST_TMP/record.json" > "$TEST_TMP/r.json" && mv "$TEST_TMP/r.json" "$TEST_TMP/record.json"
+  out="$(post_draft --approved-fingerprint "$DRAFT_FP" 2>&1)"
+  assert_eq "an open attempt of another run is asked about" "UNSETTLED 2026-12-01T10:00:00Z" "$out"
+  assert_eq "nothing was posted a second time" "1" "$(posted_count)"
+}
+
 test_post_review_check_only() {
   local out rc fp reviews
   draft_setup
@@ -4708,7 +5122,7 @@ test_post_review_outside_repo() {
     (cd "$elsewhere" && FAKE_GH_DIR="$TEST_TMP/gh" FAKE_GH_EXPECT_REPO=acme/widget \
       CC_REVIEW_POST_RETRY_DELAY=0 CC_REVIEW_POST_RECHECK_DELAY=0 \
       with_fake_gh bash "$POST_REVIEW" --draft "$TEST_TMP/draft" --owner acme --repo widget --pr 7 --user me \
-      --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" "$@")
+      --expected-head "$DRAFT_HEAD" --run-marker "$DRAFT_MARKER" --scope "$TEST_TMP/scope" --mode markers "$@")
   }
   # The fake really rejects a read that resolves the repository from the directory
   out="$(cd "$elsewhere" && FAKE_GH_DIR="$TEST_TMP/gh" FAKE_GH_EXPECT_REPO=acme/widget CC_REVIEW_PLATFORM=github \
@@ -4740,8 +5154,11 @@ bulk_post_setup() {
   mkdir -p "$POST_RUN_DIR/pr-7/post"
   cp -R "$TEST_TMP/scope" "$POST_RUN_DIR/pr-7/scope"
   jq --arg m "$POST_RUN/pr-7" '.run_marker = $m' "$DRAFT_FIXTURES/slots-basic.json" > "$POST_RUN_DIR/pr-7/post/slots.json"
+  rm -f "$TEST_TMP/record.json"
+  jq --arg r "$POST_RUN/pr-7" '.evidence.run_id = $r | .evidence.root_run_id = $r' "$TEST_TMP/scope/completion.json" \
+    > "$POST_RUN_DIR/pr-7/scope/completion.json"
   python3 -B "$REVIEW_DRAFT" assemble --slots "$POST_RUN_DIR/pr-7/post/slots.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
-    --out "$POST_RUN_DIR/pr-7/post" --inputs-key k7 >/dev/null
+    --out "$POST_RUN_DIR/pr-7/post" --inputs-key k7 --mode markers --completion "$POST_RUN_DIR/pr-7/scope/completion.json" >/dev/null
   fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$POST_RUN_DIR/pr-7/post")"
   CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$POST_RUN" 7 '.status="applying"' \
     '.decision=["post"]' ".expected_head=\"$DRAFT_HEAD\"" ".draft={fingerprint:\"$fp\",inputs_key:\"k7\"}" \
@@ -4796,6 +5213,7 @@ test_bulk_post_pass_block() {
     printf '{"state":"OPEN","headRefOid":"%s"}\n' "$DRAFT_HEAD" > "$TEST_TMP/gh/pr-view-7.json"
     bset '.actions.pushed_sha=null'
     # pr_posting.ignore_authors from the project config reaches the check
+    rm -f "$TEST_TMP/record.json"
     draft_comments "$(jq -c '. + [{id:"IC_robot",body:"/retest",author:{login:"k8s-ci-robot",__typename:"User"}}]' \
       "$DRAFT_FIXTURES/scope/comments.json")"
     assert_contains "$sh: a robot user withholds by default" "$(run_bulk_block "$sh" "$block")" "comment IC_robot by k8s-ci-robot"
@@ -4855,7 +5273,7 @@ test_review_noninteractive_policy_block() {
     rm -rf "$d"; mkdir -p "$d"
     cp "$DRAFT_FIXTURES/slots-basic.json" "$d/slots.json"
     python3 -B "$REVIEW_DRAFT" assemble --slots "$d/slots.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
-      --out "$d" --inputs-key k >/dev/null
+      --out "$d" --inputs-key k --mode marker-free >/dev/null
     printf '[]\n' > "$d/lint.json"
     out="$(DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" "$sh" "$block" 2>&1)"
     assert_eq "$sh: a clean draft is approved by policy" "APPROVAL policy" "$out"
@@ -5007,7 +5425,7 @@ test_unattended_policy_withholds() {
       && mv "$TEST_TMP/s.json" "$dir/pr-11/post/slots.json"
     for n in 10 11; do
       python3 -B "$REVIEW_DRAFT" assemble --slots "$dir/pr-$n/post/slots.json" --facts "$dir/pr-$n/facts.json" \
-        --out "$dir/pr-$n/post" --inputs-key "k$n" >/dev/null
+        --out "$dir/pr-$n/post" --inputs-key "k$n" --mode markers >/dev/null
       # a clean lint.json left by the worker does not count: the block checks again
       printf '[]\n' > "$dir/pr-$n/post/lint.json"
     done
@@ -5023,7 +5441,7 @@ test_unattended_policy_withholds() {
     CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$run" 10 '.approval=null' >/dev/null
     jq '.event = "REQUEST_CHANGES"' "$dir/pr-10/post/slots.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$dir/pr-10/post/slots.json"
     python3 -B "$REVIEW_DRAFT" assemble --slots "$dir/pr-10/post/slots.json" --facts "$dir/pr-10/facts.json" \
-      --out "$dir/pr-10/post" --inputs-key k10 >/dev/null
+      --out "$dir/pr-10/post" --inputs-key k10 --mode markers >/dev/null
     "$sh" "$block" >/dev/null 2>&1
     assert_json "$sh: a request for changes is withheld" "$(cat "$dir/state.json")" '.prs[0] | "\(.status) \(.reason)"' \
       "withheld the draft is not a plain comment"
@@ -5094,7 +5512,7 @@ test_bulk_thread_actions_without_review() {
     bulk_md_block 'N" thread_actions_done' "$TO_RUN" > "$done_block"
     # Drafting worker: thread actions alone, no payload left, no approval
     printf '{"event":"COMMENT","body":"stale"}\n' > "$TO_DIR/pr-7/post/payload.json"
-    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" 2>&1)"
+    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" 2>&1)"
     fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TO_DIR/pr-7/post")"
     assert_eq "$sh: the worker drafts the thread actions alone" \
       "STATUS ok draft=$TO_DIR/pr-7/post fingerprint=$fp lint=0 thread-actions-only" "$out"
@@ -5102,7 +5520,7 @@ test_bulk_thread_actions_without_review() {
     assert_eq "$sh: the worker records no approval" "no" "$([ -e "$TO_DIR/pr-7/post/approval.json" ] && echo yes || echo no)"
     assert_json "$sh: draft.json marks thread actions alone" "$(cat "$TO_DIR/pr-7/post/draft.json")" '.thread_actions_only' "true"
     assert_contains "$sh: the worker renders the preview" "$(cat "$TO_DIR/pr-7/post/preview.md")" "no review will be posted"
-    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$TO_RUN/pr-7" "$sh" "$reuse" 2>&1)"
+    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$TO_RUN/pr-7" POSTING_MODE=markers "$sh" "$reuse" 2>&1)"
     assert_eq "$sh: a resumed worker reuses the thread actions with the contract line" \
       "STATUS ok draft=$TO_DIR/pr-7/post fingerprint=$fp lint=0 thread-actions-only" "$out"
     # Prepare pass records the draft
@@ -5146,7 +5564,7 @@ test_bulk_thread_actions_without_review() {
     assert_not_contains "$sh: the summary has no review link" "$md" "pullrequestreview-"
     # Unattended: the policy approves thread actions alone, an empty draft is withheld
     bulk_thread_only_setup unattended
-    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" >/dev/null 2>&1
+    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" >/dev/null 2>&1
     bulk_md_block 'DRAFT #' "$TO_RUN" > "$rec"
     "$sh" "$rec" >/dev/null 2>&1
     policy="$TEST_TMP/to-policy.sh"
@@ -5193,7 +5611,7 @@ test_continuation_thread_actions() {
   done
   assert_contains "the drafting worker drafts continuation responses in 7.5f" "$(md_section "$REVIEW_MD" "(g) Drafting worker")" \
     "are drafted in 7.5f into"
-  for needle in 'post_pr_comment "$OWNER" "$REPO" "$PR_NUMBER"' 'cc-review-continuation:v1' '**Continuation replies**' '**PR conversation comments**'; do
+  for needle in 'post-once.sh' 'thread-reply --owner' 'pr-comment --owner' '--old-marker "<!-- cc-review-continuation:v1' '**Continuation replies**' '**PR conversation comments**'; do
     assert_contains "7.5l2 sends continuation responses: $needle" "$(md_section "$REVIEW_MD" "7.5l2: Thread Actions")" "$needle"
   done
   assert_contains "7.5k3 edits continuation text" "$(md_section "$REVIEW_MD" "7.5k3: Preview and Approve")" '`kind`, `thread_id`, `source_id`, `source_url` and `activity` are not editable'
@@ -5215,7 +5633,7 @@ test_continuation_thread_actions() {
     # Drafting worker: the continuation text is checked; a dash is a finding
     bulk_thread_only_setup unattended
     continuation_actions "$TO_DIR/pr-7/post/thread-actions.json" "$(jq -rn '"The default is still unset \u2014 see the summary."')"
-    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" 2>&1)"
+    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" 2>&1)"
     fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TO_DIR/pr-7/post")"
     assert_eq "$sh: the worker reports the check findings of the continuation text" \
       "STATUS ok draft=$TO_DIR/pr-7/post fingerprint=$fp lint=1 thread-actions-only" "$out"
@@ -5237,12 +5655,12 @@ test_continuation_thread_actions() {
     # A clean draft is approved by policy; an unbacked claim is not
     CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$TO_RUN" 7 '.status="applying"' '.reason=null' >/dev/null
     continuation_actions "$TO_DIR/pr-7/post/thread-actions.json"
-    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" >/dev/null 2>&1
+    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" >/dev/null 2>&1
     "$sh" "$rec" >/dev/null 2>&1
     assert_eq "$sh: clean continuation text is approved by policy" "#7: policy approval" "$("$sh" "$policy" 2>&1)"
     CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$TO_RUN" 7 '.approval=null' >/dev/null
     continuation_actions "$TO_DIR/pr-7/post/thread-actions.json" 'I verified the default and all tests pass.'
-    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" >/dev/null 2>&1
+    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" >/dev/null 2>&1
     "$sh" "$rec" >/dev/null 2>&1
     "$sh" "$policy" >/dev/null 2>&1
     assert_json "$sh: claim and result rules apply to a PR comment" "$(cat "$TO_DIR/state.json")" '.prs[0] | "\(.status) \(.reason)"' \
@@ -5259,7 +5677,7 @@ test_continuation_thread_actions() {
     continuation_actions "$d/thread-actions.json" 'Still open.See the summary.'
     md_block "$REVIEW_MD" 'no payload, the check covers the reply text' > "$block"
     DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" FACTS_FILE="$DRAFT_FIXTURES/facts-uncurated.json" REVIEWED_HEAD="$DRAFT_HEAD" \
-      RUN_MARKER="$DRAFT_MARKER" "$sh" "$block" >/dev/null 2>&1
+      RUN_MARKER="$DRAFT_MARKER" POSTING_MODE="${REUSE_MODE:-markers}" "$sh" "$block" >/dev/null 2>&1
     assert_contains "$sh: single PR previews the PR comment" "$(cat "$d/preview.md")" '- PR conversation comment, continues `review:9001`'
     md_block "$REVIEW_MD" 'the user approved the preview' > "$TEST_TMP/ct-approve.sh"
     out="$(DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" ANSWER=policy "$sh" "$TEST_TMP/ct-approve.sh" 2>&1)"
@@ -5268,46 +5686,44 @@ test_continuation_thread_actions() {
     assert_eq "$sh: no approval for withheld thread actions" "no" "$([ -e "$d/approval.json" ] && echo yes || echo no)"
     continuation_actions "$d/thread-actions.json"
     DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" FACTS_FILE="$DRAFT_FIXTURES/facts-uncurated.json" REVIEWED_HEAD="$DRAFT_HEAD" \
-      RUN_MARKER="$DRAFT_MARKER" "$sh" "$block" >/dev/null 2>&1
+      RUN_MARKER="$DRAFT_MARKER" POSTING_MODE="${REUSE_MODE:-markers}" "$sh" "$block" >/dev/null 2>&1
     out="$(DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" ANSWER=policy "$sh" "$TEST_TMP/ct-approve.sh" 2>&1)"
     assert_eq "$sh: clean thread actions are approved by policy" "APPROVAL policy thread actions" "$out"
     assert_json "$sh: the approval binds the thread actions alone" "$(cat "$d/approval.json")" \
       '"\(.thread_actions_only) \(.fingerprint)"' "true $(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$d")"
-    # Post phase: the PR comment is posted once, with its marker
+    # Post phase: the PR comment is posted once, without a marker
+    rm -f "$TEST_TMP/record.json"
     md_block "$REVIEW_MD" 'PR conversation comment: entry I' > "$TEST_TMP/ct-pr-comment.sh"
     md_block "$REVIEW_MD" 'Continuation reply: entry I' > "$TEST_TMP/ct-continuation.sh"
     rm -rf "$TEST_TMP/gh-state" "$TEST_TMP/gh.log"
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=2 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
     assert_eq "$sh: the PR comment is posted" "PR-COMMENT POSTED 1001" "$out"
     assert_contains "$sh: the PR comment goes to the PR conversation" "$(cat "$TEST_TMP/gh.log")" "api repos/acme/widget/issues/7/comments --method POST"
-    assert_json "$sh: the posted comment is the approved text with the marker" "$(cat "$TEST_TMP/gh-state/requests/001.json")" '.body' \
-      "The config default from the earlier summary is still unset.
-
-<!-- cc-review-continuation:v1 $DRAFT_MARKER review:9001 -->"
-    draft_comments "$(jq -c --arg b "$(jq -r .body "$TEST_TMP/gh-state/requests/001.json")" \
-      '. + [{id:"IC_mine",databaseId:1001,body:$b,author:{login:"me",__typename:"User"}}]' "$DRAFT_FIXTURES/scope/comments.json")"
+    assert_json "$sh: the posted comment is exactly the approved text" "$(cat "$TEST_TMP/gh-state/requests/001.json")" '.body' \
+      "The config default from the earlier summary is still unset."
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=2 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
     assert_eq "$sh: a retried PR comment is found, not posted again" "PR-COMMENT FOUND 1001" "$out"
     assert_eq "$sh: one PR comment request in all" "1" "$(posted_count)"
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=1 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
     assert_eq "$sh: the PR comment block refuses another kind" "PR-COMMENT FAILED entry 1 is not a pr-comment entry" "$out"
     # Post phase: the continuation reply goes to the existing thread, never resolves it
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=1 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
     assert_eq "$sh: the continuation reply is posted in the thread" "CONTINUATION POSTED 1002 101" "$out"
     assert_contains "$sh: it replies to the root comment" "$(cat "$TEST_TMP/gh.log")" "pulls/7/comments/101/replies"
-    assert_contains "$sh: the reply carries the continuation marker" "$(cat "$TEST_TMP/gh.log")" \
-      "cc-review-continuation:v1 $DRAFT_MARKER thread:PRRT_kwDOA1"
+    assert_not_contains "$sh: the reply has no continuation marker" "$(cat "$TEST_TMP/gh.log")" "cc-review-continuation:v1"
     assert_not_contains "$sh: a continuation never resolves" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
+    # A reply that an earlier version posted is found by its marker, without a record
+    rm -f "$TEST_TMP/record.json"
     draft_threads "$(jq -c --arg m "<!-- cc-review-continuation:v1 $DRAFT_MARKER thread:PRRT_kwDOA1 -->" \
       '.[0].comments.nodes += [{id:"PRRC_mine",databaseId:1002,body:("Still open.\n" + $m),author:{login:"me",__typename:"User"}}]' \
       "$DRAFT_FIXTURES/scope/threads.json")"
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=1 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
-    assert_eq "$sh: a retried continuation reply is found, not posted again" "CONTINUATION FOUND 1002" "$out"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
+    assert_eq "$sh: a retried continuation reply is found, not posted again" "CONTINUATION FOUND 1002 101" "$out"
   done
   # Bulk state: a PR comment is recorded once, counts as acted and is linked
   run="$(new_run review)"
@@ -5365,12 +5781,12 @@ test_review_worker_reuses_unchanged_draft() {
     cp "$DRAFT_FIXTURES/facts-uncurated.json" "$prd/facts.json"
     jq '[.[] | select(.resolution != "fixed" and .scope != "carried")]' "$prd/findings.json" > "$prd/post/findings-to-post.json"
     cp "$DRAFT_FIXTURES/slots-basic.json" "$prd/post/slots.json"
-    python3 -B "$REVIEW_DRAFT" assemble --slots "$prd/post/slots.json" --facts "$prd/facts.json" --out "$prd/post" \
+    python3 -B "$REVIEW_DRAFT" assemble --slots "$prd/post/slots.json" --facts "$prd/facts.json" --out "$prd/post" --mode markers \
       --inputs-key "$(python3 -B "$REVIEW_DRAFT" inputs-key --expected-head "$DRAFT_HEAD" \
         --findings "$prd/post/findings-to-post.json" --facts "$prd/facts.json")" >/dev/null
     fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$prd/post")"
     run_reuse() {
-      PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="${1:-$DRAFT_HEAD}" RUN_MARKER="$DRAFT_MARKER" "$sh" "$block" 2>&1
+      PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="${1:-$DRAFT_HEAD}" RUN_MARKER="$DRAFT_MARKER" POSTING_MODE="${REUSE_MODE:-markers}" "$sh" "$block" 2>&1
     }
     out="$(run_reuse)"
     assert_eq "$sh: an unchanged draft is reused with the contract line" "STATUS ok draft=$prd/post fingerprint=$fp lint=0" "$out"
@@ -5379,11 +5795,11 @@ test_review_worker_reuses_unchanged_draft() {
     # A reuse ends the worker: nothing after the block runs (no drafting)
     cp "$block" "$TEST_TMP/reuse-then-draft.sh"
     printf 'echo ITEM-2\n' >> "$TEST_TMP/reuse-then-draft.sh"
-    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" \
+    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" POSTING_MODE=markers \
       "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
     assert_not_contains "$sh: the worker stops after a reuse" "$out" "ITEM-2"
     out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD=ffffffffffffffffffffffffffffffffffffffff \
-      RUN_MARKER="$DRAFT_MARKER" "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" POSTING_MODE=markers "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
     assert_eq "$sh: without a reuse the worker goes on to drafting" "ITEM-2" "$out"
     # A reused draft whose pinned commit is not the expected head is stale
     cp "$prd/post/payload.json" "$TEST_TMP/payload.keep"
@@ -5392,7 +5808,7 @@ test_review_worker_reuses_unchanged_draft() {
     # A check that cannot run (usage error 2) gives no status line with an
     # empty count: the worker drafts again
     printf '[{"thread_id":"PRRT_1","kind":"retry","reply_body":"x"}]\n' > "$prd/post/thread-actions.json"
-    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" \
+    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" POSTING_MODE=markers \
       "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
     assert_eq "$sh: a reused draft whose check fails to run is drafted again" "ITEM-2" "$out"
     assert_eq "$sh: no check result is left behind" "no" "$([ -e "$prd/post/lint.json" ] && echo yes || echo no)"
@@ -5400,6 +5816,7 @@ test_review_worker_reuses_unchanged_draft() {
     cp "$TEST_TMP/payload.keep" "$prd/post/payload.json"
     out="$(run_reuse ffffffffffffffffffffffffffffffffffffffff)"
     assert_eq "$sh: another head is not reused" "" "$out"
+    assert_eq "$sh: a draft of the other posting mode is not reused" "" "$(REUSE_MODE=marker-free run_reuse)"
     python3 -B "$REVIEW_DRAFT" facts-set --facts "$prd/facts.json" \
       --executed '{"round":1,"command":"go test ./...","outcome":"passed"}'
     out="$(run_reuse)"
@@ -5583,7 +6000,7 @@ test_inbox_auto() {
 
 test_reply_unattended() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_reply_unattended.py" 2>&1)"; then
+  if output="$(env -u CC_REVIEW_RECORD_FILE python3 -B "$ROOT/tests/test_reply_unattended.py" 2>&1)"; then
     _pass
   else
     _fail "unattended reply suite" "$output"
@@ -5669,7 +6086,7 @@ test_local_record() {
 
 test_ci() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_diff_hunks.py" 2>&1 && python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
+  if output="$(python3 -B "$ROOT/tests/test_diff_hunks.py" 2>&1 && env -u CC_REVIEW_RECORD_FILE python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
 }
 
 test_assessment_module() {
@@ -5688,7 +6105,7 @@ test_issue_assessment() {
 
 test_issue_bulk() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_issue_bulk.py" 2>&1)"; then
+  if output="$(env -u CC_REVIEW_RECORD_FILE python3 -B "$ROOT/tests/test_issue_bulk.py" 2>&1)"; then
     _pass
   else
     _fail "bulk issue tests" "$output"
@@ -5761,6 +6178,7 @@ test_bulk_apply_reviewer_summary_posts_once() {
   printf '{"data":{"repository":{"pullRequest":{"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' > "$TEST_TMP/gh/graphql-comments-7.json"
   out="$(btriage "$run" 2>&1)"
   assert_contains "summary completes" "$out" "ACTIONED"
+  assert_not_contains "the summary has no hidden line" "$(cat "$TEST_TMP/gh-state/requests/"*.json)" "<!--"
   assert_contains "summary posts as one PR comment" "$(cat "$TEST_TMP/gh.log")" "issues/7/comments --method POST"
   assert_not_contains "summary has no inline replies" "$(cat "$TEST_TMP/gh.log")" "/replies"
   assert_not_contains "summary does not resolve" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
@@ -5793,7 +6211,7 @@ test_bulk_apply_reviewer_summary_failure_and_recovery() {
     '{plan:$plan[0],current_pr:($pr[0]|{state,head_oid:.headRefOid,author:.author.login}),threads:$threads[0].data.repository.pullRequest.reviewThreads.nodes,comments:[]}' \
     | python3 -B "$SCRIPTS/reviewer_summary.py" check)
   jq -n --arg body "$(printf '%s' "$input" | jq -r .body)" \
-    '{data:{repository:{pullRequest:{comments:{pageInfo:{hasNextPage:false},nodes:[{databaseId:222,author:{login:"me"},body:$body}]}}}}}' > "$TEST_TMP/gh/graphql-comments-7.json"
+    '{data:{repository:{pullRequest:{comments:{pageInfo:{hasNextPage:false},nodes:[{databaseId:222,createdAt:(now|floor|todate),author:{login:"me"},body:$body}]}}}}}' > "$TEST_TMP/gh/graphql-comments-7.json"
   : > "$TEST_TMP/gh.log"
   out="$(btriage "$REVIEWER_RUN" 2>&1)"
   assert_contains "remote summary is recovered" "$out" "ACTIONED"
@@ -5928,6 +6346,12 @@ JSON
   python3 -B "$ROOT/review/core/scripts/assessment.py" render --input "$src" \
     --mode markers --assessment-marker yes --output "$out.marker" >/dev/null
   assert_contains "markers-mode render still ends with the marker line" "$(cat "$out.marker")" "<!-- cc-review:assessment -->"
+  # Phase 2: the review (test_bulk_apply_marker_free covers the no-findings review)
+  python3 -B "$REVIEW_DRAFT" assemble --slots "$DRAFT_FIXTURES/slots-basic.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
+    --out "$TEST_TMP/mf-review" --inputs-key k --mode marker-free >/dev/null
+  # Phase 3: the triage commands show no hidden line in any reply (the triage tests check the posted ones)
+  assert_not_contains "triage replies have no signature line" "$(grep -hE '^ *<!-- cc-review-triage' "$TRIAGE_MD" "$ROOT/review/core/commands/bulk.md" "$ROOT/review/core/commands/review.md" 2>/dev/null)" "cc-review-triage"
+  assert_not_contains "marker-free review payload has no cc-review comment" "$(cat "$TEST_TMP/mf-review/payload.json")" "<!-- cc-review"
 }
 
 test_markers_doc_complete() {
@@ -5938,7 +6362,7 @@ test_markers_doc_complete() {
     return
   fi
   sources="$(cat "$ROOT"/review/core/scripts/*.py "$ROOT"/review/core/scripts/*.sh "$ROOT"/review/core/commands/*.md)"
-  names="$( { printf '%s\n' "$sources" | grep -oE '<!-- cc-review[a-z0-9:-]*' | sed -E 's/^<!-- //; s/[:-]+$//';
+  names="$( { printf '%s\n' "$sources" | grep -oE '<!-- cc-review[a-z0-9:-]*' | sed -E 's/^<!-- //; s/[:-]+$//' | grep -vx 'cc-review';
               printf '%s\n' "$sources" | grep -oE 'cc-review-[a-z-]+:v1|cc-review:[a-z-]+:v1'; } | sort -u)"
   if [ -z "$names" ]; then
     _fail "marker names extracted" "none found"
@@ -6080,6 +6504,7 @@ main() {
   run_test test_bulk_select_refetches_truncated_reviews
   run_test test_bulk_apply_marker_posts_comment_with_commit_id
   run_test test_bulk_apply_marker_skips_when_present
+  run_test test_bulk_apply_marker_free
   run_test test_bulk_apply_marker_head_moved
   run_test test_bulk_apply_review_push_records_sha
   run_test test_bulk_apply_triage_full
@@ -6106,6 +6531,12 @@ main() {
   run_test test_bulk_apply_triage_reposted_bot_comment_and_missing_thread
   run_test test_bulk_apply_triage_head_moved_before_replies
   run_test test_bulk_apply_triage_repairs_shared_state
+  run_test test_triage_state
+  run_test test_bulk_apply_triage_unsettled_reply
+  run_test test_bulk_apply_triage_crash_after_post
+  run_test test_bulk_apply_triage_never_resolves_unanswered
+  run_test test_bulk_apply_reviewer_new_run_keeps_the_reply
+  run_test test_fetch_threads_pages_in_zsh
   run_test test_bulk_state_resume_plan_edge_branches
   run_test test_bulk_select_triage_keeps_only_own_prs
   run_test test_bulk_select_explicit_list
@@ -6176,6 +6607,10 @@ main() {
   run_test test_review_draft
   run_test test_post_review_guards
   run_test test_post_review_posts_exact_bytes
+  run_test test_post_review_marker_free
+  run_test test_post_review_unsettled_attempt
+  run_test test_post_once
+  run_test test_post_review_records_what_was_posted
   run_test test_post_review_check_only
   run_test test_post_review_ignored_authors
   run_test test_post_review_outside_repo
@@ -6195,6 +6630,7 @@ main() {
   run_test test_bulk_resume_reasks_changed_draft
   run_test test_bulk_apply_marker_validates_completion_evidence
   run_test test_platform_thread_collection_discloses_truncation
+  run_test test_bulk_select_reads_new_line_and_local_record
   run_test test_bulk_select_full_override
   run_test test_review_adapters_pass_full_scope
   run_test test_bulk_select_incomplete_current_head

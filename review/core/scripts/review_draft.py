@@ -2,8 +2,8 @@
 """Draft, check and fingerprint a cc-review PR review before it is posted.
 
 The review text is assembled from a slots file: the prose rewrite may change
-slot text only, so labels, footers, counts, the attribution statement, the run
-marker and the completion lines are produced here, by construction. Nothing in
+slot text only, so labels, footers, counts, the attribution statement and, in
+marker mode, the review line are produced here, by construction. Nothing in
 this module talks to the hosting service; every file is written atomically.
 
 Exit codes: 0 success, 1 validation failure (lint findings, new conversation
@@ -19,9 +19,11 @@ import re
 import sys
 import tempfile
 
+import reviewer_activity as activity
 
 SEVERITIES = ('Critical', 'Important', 'Minor', 'Notable')
 OUTCOMES = ('passed', 'failed', 'no-test-command')
+MODES = ('marker-free', 'markers')
 EVENTS = ('COMMENT', 'REQUEST_CHANGES')
 SECTION_ORDER = ('## cc-review Summary', '### Follow-up progress', '### What Went Well',
                  '### Findings', '### Review Details')
@@ -341,7 +343,31 @@ def plan(slots, max_comments=None):
     return active, summary_only, removed
 
 
-def summary_body(slots, facts, active, summary_only, removed):
+def usable_completion(completion, slots):
+    """completion.json when it belongs to this run and commit. Any other evidence (for
+    example from before a fix round) proves nothing about this review: it is incomplete."""
+    if not isinstance(completion, dict):
+        return dict(complete=False, reasons=['no coverage evidence was recorded'])
+    evidence, commit = completion.get('evidence'), _text(slots.get('commit_id'))
+    if evidence is None and completion.get('complete') is not True:
+        return completion
+    if (not isinstance(evidence, dict) or evidence.get('run_id') != _text(slots['run_marker'])
+            or commit and evidence.get('head_oid') != commit):
+        return dict(complete=False, reasons=['the coverage was not determined for this run and commit'])
+    return completion
+
+
+def review_line(completion, slots):
+    """The one-line marker of marker mode, from completion.json. Without completion
+    evidence (or with an incomplete review) the line says incomplete."""
+    try:
+        return activity.review_line(_text(slots['run_marker']), completion.get('evidence'),
+                                    completion.get('complete') is True)
+    except (ValueError, TypeError) as error:
+        raise UsageError(str(error))
+
+
+def summary_body(slots, facts, active, summary_only, removed, mode, completion=None):
     lines = ['## cc-review Summary', '']
     follow_up = _text(slots.get('follow_up'))
     if follow_up:
@@ -377,11 +403,14 @@ def summary_body(slots, facts, active, summary_only, removed):
               '- **Findings posted**: {}'.format(len(active) + len(summary_only)),
               '- **Findings reviewed and not posted**: {}'.format(rejected + removed),
               '- **Gate outcome**: {}'.format(_text(slots.get('gate')) or 'unknown'),
-              '- **Participating reviewers**: {}'.format(', '.join(reviewers) or 'none'),
-              '', '<!-- cc-review:run-id:{} -->'.format(_text(slots['run_marker']))]
-    completion = _text(slots.get('completion'))
-    if completion:
-        lines.append(completion)
+              '- **Participating reviewers**: {}'.format(', '.join(reviewers) or 'none')]
+    completion = usable_completion(completion, slots)
+    line = review_line(completion, slots)
+    reasons = [_text(r) for r in completion.get('reasons') or [] if _text(r)]
+    if completion.get('complete') is not True:
+        lines.append('- **Coverage**: incomplete ({})'.format('; '.join(reasons) or 'no reason was recorded'))
+    if mode == 'markers':
+        lines += ['', line]
     return '\n'.join(lines)
 
 
@@ -393,10 +422,10 @@ def payload_comment(comment):
     return dict(path=comment['path'], line=comment['line'], side='RIGHT', body=comment_body(comment))
 
 
-def assemble(slots, facts, max_comments=None):
+def assemble(slots, facts, max_comments=None, mode='marker-free', completion=None):
     _validate_slots(slots)
     active, summary_only, removed = plan(slots, max_comments)
-    payload = dict(body=summary_body(slots, facts, active, summary_only, removed),
+    payload = dict(body=summary_body(slots, facts, active, summary_only, removed, mode, completion),
                    event=slots['event'], comments=[payload_comment(c) for c in active])
     if _text(slots.get('commit_id')):
         payload['commit_id'] = _text(slots['commit_id'])
@@ -474,8 +503,11 @@ def cmd_assemble(args):
     limit = args.max_comments if args.max_comments is not None else previous.get('max_comments')
     if limit is not None and (not _int(limit) or limit < 0):
         raise UsageError('--max-comments must be a non-negative integer')
-    payload, summary_only = assemble(slots, facts, limit)
+    completion = _load(args.completion, None) if args.completion else None
+    payload, summary_only = assemble(slots, facts, limit, args.mode, completion)
     _write_json(out / 'payload.json', payload)
+    # What this text was written from; post-review.sh records it with the post
+    _write_json(out / 'completion.json', usable_completion(completion, slots))
     if not (out / 'thread-actions.json').exists():
         _write_json(out / 'thread-actions.json', [])
     # The check result and the preview belong to the previous payload
@@ -485,7 +517,7 @@ def cmd_assemble(args):
         except FileNotFoundError:
             pass
     sha = fingerprint(out)
-    _write_json(out / 'draft.json', dict(inputs_key=args.inputs_key, fingerprint=sha,
+    _write_json(out / 'draft.json', dict(inputs_key=args.inputs_key, fingerprint=sha, mode=args.mode,
                                          lint_attempts=attempts if _int(attempts) else 0,
                                          max_comments=limit, summary_only=summary_only))
     print('FINGERPRINT ' + sha)
@@ -719,7 +751,27 @@ def _claim_rules(add, facts, claim_texts, result_texts):
                     break
 
 
-def lint(draft, facts, expected_head, run_marker):
+def _hidden_lines(text):
+    return [line.strip() for line in _without_fences(text or '').splitlines() if line.strip().startswith('<!-- cc-review')]
+
+
+def _lint_marker(add, body, texts, run_marker, mode):
+    """Marker mode has the review line of this run, once and last; marker-free mode
+    has no cc-review line anywhere (FR-020)."""
+    if mode == 'marker-free':
+        for where, text in texts:
+            for line in _hidden_lines(text):
+                add('marker', where, 'hidden line {} in marker-free mode'.format(line))
+        return
+    marker = activity.review_marker(body)
+    last = next((line for line in reversed(body.splitlines()) if line.strip()), '')
+    if marker is None or marker['run_id'] != run_marker:
+        add('marker', 'summary body', 'the review line of run {} is missing'.format(run_marker))
+    elif len(_hidden_lines(body)) != 1 or not activity.REVIEW_LINE.fullmatch(last):
+        add('marker', 'summary body', 'the review line must be the only hidden line and the last line')
+
+
+def lint(draft, facts, expected_head, run_marker, mode):
     """Check findings of the draft: the review (payload.json, when the draft
     holds one) and the proposed thread actions. A draft of thread actions
     alone has no payload: only its thread-action text is checked."""
@@ -734,7 +786,10 @@ def lint(draft, facts, expected_head, run_marker):
         findings.append(dict(rule=rule, location=location, message=message))
 
     if has_payload:
-        _lint_review(draft, facts, expected_head, run_marker, add)
+        _lint_review(draft, facts, expected_head, run_marker, mode, add)
+    if mode == 'marker-free':
+        _lint_marker(add, '', [(_action_where(i, a), a.get('reply_body')) for i, a in enumerate(actions, 1)],
+                     run_marker, mode)
     # Every reply text gets the prose rules; the continuation responses are
     # generated text, so they also get the claim and result rules (FR-009 to
     # FR-011). A resolution reply states the verified outcome of
@@ -748,7 +803,7 @@ def lint(draft, facts, expected_head, run_marker):
     return findings
 
 
-def _lint_review(draft, facts, expected_head, run_marker, add):
+def _lint_review(draft, facts, expected_head, run_marker, mode, add):
     payload = _load(draft / 'payload.json')
     slots = _load(draft / 'slots.json', None)
     if not isinstance(payload, dict):
@@ -756,9 +811,9 @@ def _lint_review(draft, facts, expected_head, run_marker, add):
     body = payload.get('body') if isinstance(payload.get('body'), str) else ''
     comments = payload.get('comments') if isinstance(payload.get('comments'), list) else []
 
-    marker = '<!-- cc-review:run-id:{} -->'.format(run_marker)
-    if marker not in [line.strip() for line in body.splitlines()]:
-        add('marker', 'summary body', 'run marker line {} is missing'.format(marker))
+    _lint_marker(add, body, [('summary body', body)] + [
+        ('comment {} ({}:{})'.format(i, c.get('path'), c.get('line')), c.get('body'))
+        for i, c in enumerate(comments, 1)], run_marker, mode)
     if payload.get('event') not in EVENTS:
         add('event', 'payload', 'review type {} is not COMMENT or REQUEST_CHANGES'.format(
             json.dumps(payload.get('event'))))
@@ -834,7 +889,7 @@ def _lint_review(draft, facts, expected_head, run_marker, add):
 
 def cmd_lint(args):
     draft = Path(args.draft)
-    findings = lint(draft, load_facts(args.facts), args.expected_head, args.run_marker)
+    findings = lint(draft, load_facts(args.facts), args.expected_head, args.run_marker, args.mode)
     _write_json(draft / 'lint.json', findings)
     if args.count_attempt and (draft / 'draft.json').exists():
         meta = _load(draft / 'draft.json')
@@ -1004,6 +1059,8 @@ def parser():
     p.add_argument('--facts', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--inputs-key', required=True)
+    p.add_argument('--mode', required=True, choices=MODES, help='the posting mode of the run')
+    p.add_argument('--completion', help='completion.json of review_scope.py marker')
     p.add_argument('--max-comments', type=int)
     p.set_defaults(func=cmd_assemble)
 
@@ -1021,6 +1078,7 @@ def parser():
     p.add_argument('--facts', required=True)
     p.add_argument('--expected-head', required=True)
     p.add_argument('--run-marker', required=True)
+    p.add_argument('--mode', required=True, choices=MODES, help='the posting mode of the run')
     p.add_argument('--count-attempt', action='store_true')
     p.set_defaults(func=cmd_lint)
 

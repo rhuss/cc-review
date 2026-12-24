@@ -7,6 +7,7 @@
 #   bulk-state.sh set-prs <run> <prs-json> <excluded-json>
 #   bulk-state.sh pr-set <run> <n> <jq-assignment>...
 #   bulk-state.sh pr-get <run> <n> [<jq-path>]
+#   bulk-state.sh posting-mode <run>      marker-free or markers, as recorded
 #   bulk-state.sh record <run> <n> pending_push|pushed_sha|review_id <value>
 #   bulk-state.sh record <run> <n> reply <comment_id> <reply_id>
 #   bulk-state.sh record <run> <n> resolved <thread_id>
@@ -344,6 +345,15 @@ do_pr_get() {
   fi
 }
 
+# The posting mode a run keeps from its start to every resume. A run recorded
+# before posting modes existed has neither flag; its drafts carry the marker.
+do_posting_mode() {
+  [ $# -eq 1 ] || { echo "Usage: bulk-state.sh posting-mode <run>" >&2; exit 2; }
+  local dir
+  dir=$(run_dir "$1")
+  jq -r 'if ((.options // []) | index("--no-markers")) then "marker-free" else "markers" end' "$dir/state.json"
+}
+
 do_record() {
   local usage="Usage: bulk-state.sh record <run> <n> {pending_push <sha>|pushed_sha <sha>|review_id <id>|reply <comment_id> <reply_id>|reviewer_reply <activity_key> <reply_id>|reviewer_resolved <activity_key>|reviewer_summary <summary_key> <comment_id>|reviewer_resolution_skipped <activity_key> <reason>|resolved <thread_id>|pr_comment <source_id> <comment_id>|thread_actions_done}"
   [ $# -ge 3 ] || { echo "$usage" >&2; exit 2; }
@@ -642,9 +652,10 @@ do_summary() {
   # the user's attention; with a recorded review_id the review is on the PR and
   # only its thread replies and resolutions were held back; a draft of thread
   # actions alone had no review to post
-  attention=$(jq -r '.prs[] | select(.status == "withheld")
+  attention=$(jq -r '.command as $command | .prs[] | select(.status == "withheld")
     | "- #\(.number) \(if .actions.review_id != null then "review posted, thread replies withheld"
         elif .draft.thread_actions_only == true then "no review to post, thread replies withheld"
+        elif $command == "triage" then "triage replies withheld"
         else "review withheld" end): \(.reason // "no reason recorded")"' "$state")
   [ -z "$attention" ] || attention+=$'\n'
   if [ "$(jq -r '.command' "$state")" = review ] && [ -n "$attention" ]; then
@@ -687,6 +698,8 @@ case "${1:-}" in
     shift; do_pr_set "$@" ;;
   pr-get)
     shift; do_pr_get "$@" ;;
+  posting-mode)
+    shift; do_posting_mode "$@" ;;
   record)
     shift; do_record "$@" ;;
   set-status)
@@ -710,6 +723,6 @@ case "${1:-}" in
   cut-short)
     shift; do_cut_short "$@" ;;
   *)
-    echo "Usage: bulk-state.sh {init|find-unfinished|set-prs|pr-set|pr-get|record|set-status|reanalyze|open-prs|finish|abandon|resume-plan|cut-short|render|validate|summary}" >&2
+    echo "Usage: bulk-state.sh {init|find-unfinished|set-prs|pr-set|pr-get|posting-mode|record|set-status|reanalyze|open-prs|finish|abandon|resume-plan|cut-short|render|validate|summary}" >&2
     exit 2 ;;
 esac
