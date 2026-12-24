@@ -590,7 +590,7 @@ test_bundled_reviewers_discovery() {
   # timeouts and severity vocabulary.
   assert_json "coderabbit detection, invocation, timeout" "$(entry coderabbit)" \
     '[.command.detect, .command.auth_check, .command.invoke, (.command.timeout_seconds | tostring)] | join("|")' \
-    "command -v coderabbit|coderabbit auth status|coderabbit review --agent --base {base_branch} --committed|540"
+    "command -v coderabbit|coderabbit auth status|coderabbit review --agent --base {base_branch} --committed --fresh|540"
   assert_json "codex detection is only command -v codex (no auth_check)" "$(entry codex)" \
     '[.command.detect, (.command.auth_check | tostring), .command.invoke, (.command.timeout_seconds | tostring)] | join("|")' \
     "command -v codex|null|codex review --base {base_branch}|600"

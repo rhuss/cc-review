@@ -6,7 +6,7 @@ category: external
 enabled: true
 detect: "command -v coderabbit"
 auth_check: "coderabbit auth status"
-invoke: "coderabbit review --agent --base {base_branch} --committed"
+invoke: "coderabbit review --agent --base {base_branch} --committed --fresh"
 timeout_seconds: 540
 severity_map:
   critical: Critical
@@ -40,5 +40,8 @@ cc-review's `json` finding shape:
   an empty array. A stream with an `error` or `action_required` object, or
   without a `complete` object (failed or truncated run), makes the parser exit
   non-zero, which the review reports as a parse error instead of a clean run.
+- `--fresh` is required: without it CodeRabbit reuses the checkpoint of an earlier
+  review of this checkout and can report `findings: 0` for code it did not look
+  at again, which reads like a clean run.
 - Real agent-mode runs take several minutes on a large diff, hence the
   540 second bound (below a 600 second per-call harness limit).

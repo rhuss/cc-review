@@ -390,7 +390,7 @@ CR_RATE_LIMITED=$(gh api "repos/$OWNER/$REPO/issues/$PR_NUM/comments" \
 ```bash
 if command -v coderabbit >/dev/null 2>&1; then
   echo "CodeRabbit PR review was rate-limited. Running local CodeRabbit review as fallback..."
-  coderabbit review 2>&1 || echo "WARNING: Local CodeRabbit review failed"
+  coderabbit review --fresh 2>&1 || echo "WARNING: Local CodeRabbit review failed"
 fi
 ```
 
