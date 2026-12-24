@@ -136,10 +136,10 @@ on 2026-12-16.
 - Format: `<!-- cc-review:ci:v1 {json} -->` inside the `### cc-review CI` status comment.
 - Surface: PR comment (CI only).
 - Reader: `ci.py` status rows, result deduplication, the sweep and `doctor`.
-- Purpose: carry the per-operation status table.
+- Purpose: carry the per-operation status table (without the run id, which nothing read).
 - Effect of removal: CI cannot update or deduplicate its own status; every event would re-run.
 - Marker-free behavior: not applicable (CI always posts markers).
-- Decision: keep, shrink the unread `run_id` field (phase 3).
+- Decision: keep; the unread `run_id` field was dropped (phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 
@@ -157,13 +157,13 @@ on 2026-12-16.
 
 ## cc-review:ci-result:v1
 
-- Format: `<!-- cc-review:ci-result:v1 <sha> -->` at the end of an assess reply, triage reply or CI review body; triage replies also carry a separate `<!-- <sha(thread id)> -->` line until phase 3 folds it in as `thread=<sha>`. Fix commit messages also carry it until phase 3 drops it (no reader).
-- Surface: issue comment, thread reply and PR review body (CI only), and fix commit messages.
+- Format: `<!-- cc-review:ci-result:v1 <sha> -->` at the end of an assess reply or CI review body; a triage reply names its thread in the same line: `<!-- cc-review:ci-result:v1 <sha> thread=<sha(thread id)> -->`. Earlier versions wrote the thread as a separate `<!-- <sha(thread id)> -->` line, which is still read, and put the result line into fix commit messages, where nothing read it.
+- Surface: issue comment, thread reply and PR review body (CI only).
 - Reader: `ci.py` retry deduplication (bot author only).
 - Purpose: recognize what a retry already published, including a CI review on the same analyzed head after an uncertain submission response.
 - Effect of removal: a retried CI operation could post twice.
 - Marker-free behavior: not applicable (CI only); local unattended runs post no result line in either mode.
-- Decision: keep; fold the unnamed thread line into it as `thread=<sha>` and stop writing it into fix commit messages (phase 3).
+- Decision: keep; the unnamed thread line is folded into it as `thread=<sha>`, and fix commit messages no longer carry it (phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 

@@ -894,6 +894,33 @@ class PublisherTests(unittest.TestCase):
         self.assertIn('PR changed before review publication', result['reason'])
         self.assertEqual(1, len(posts))
 
+    def test_triage_reply_carries_one_result_line_and_old_replies_count(self):
+        self.api.evidence['threads'] = review_threads()[:2]
+        request = self.request('triage')
+        context = self.worker.prepare(request)
+        marker = self.ci.result_marker(context['request'])
+        old = marker + '<!-- ' + self.ci.digest('T1') + ' -->'
+        context['snapshot']['threads'][0]['comments']['nodes'].append(
+            {'id': 'old', 'body': 'Answered.\n\n' + old, 'updatedAt': 'z', 'author': {'login': 'github-actions'}})
+        proposal = {'status': 'completed', 'reason': '', 'replies': [
+            {'thread_id': t, 'body': 'Not a defect.', 'resolve': False} for t in ('T1', 'T2')]}
+        self.worker.publish(context['request'], context['snapshot'], proposal)
+        bodies = [p['variables']['body'] for _, _, p in self.api.calls
+                  if 'addPullRequestReviewThreadReply' in (p or {}).get('query', '')]
+        self.assertEqual(1, len(bodies))
+        self.assertEqual('Not a defect.\n\n' + marker[:-4] + ' thread=' + self.ci.digest('T2') + ' -->', bodies[0])
+        context['snapshot']['threads'][1]['comments']['nodes'].append(
+            {'id': 'new', 'body': bodies[0], 'updatedAt': 'z', 'author': {'login': 'github-actions'}})
+        self.api.calls.clear()
+        self.worker.publish(context['request'], context['snapshot'], proposal)
+        self.assertFalse(any('addPullRequestReviewThreadReply' in (p or {}).get('query', '') for _, _, p in self.api.calls))
+
+    def test_status_entry_has_no_run_id(self):
+        self.worker.status(self.api.evidence, dict(self.request(), fingerprint='f'), 'completed')
+        body = next(p['body'] for _, _, p in self.api.calls if 'cc-review:ci:v1' in (p or {}).get('body', ''))
+        self.assertNotIn('"run_id"', body)
+        self.assertIn('"run_url"', body)
+
     def test_triage_thread_failures_do_not_stop_other_threads(self):
         self.api.evidence['threads'] = review_threads()[:2]
         context = self.worker.prepare(self.request('triage'))
@@ -984,6 +1011,7 @@ class PublisherTests(unittest.TestCase):
         link = '[`c0ffee1`](https://github.com/acme/widget/commit/c0ffee1234)'
         self.assertIn(link, result['outcome'])
         commits = [p for m, u, p in self.api.calls if m == 'POST' and u.endswith('/git/commits')]
+        self.assertNotIn('<!--', commits[0]['message'])
         self.assertTrue(commits[0]['message'].startswith('fix: address review thread on src/app.py:3'))
         replies = [p['variables'] for m, u, p in self.api.calls if u == 'graphql' and 'addPullRequestReviewThreadReply' in p['query']]
         self.assertEqual(['T1'], [r['id'] for r in replies])  # the model's T2 is ignored for a scoped fix

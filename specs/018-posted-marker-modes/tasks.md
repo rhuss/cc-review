@@ -248,9 +248,9 @@ Names that several tasks share. A task that defines one must use exactly this si
 
 **Independent Test**: `python3 -B tests/test_ci.py` passes with the trims, and existing CI comments with the old forms are still read.
 
-- [ ] T078 [P] [US3] In `tests/test_ci.py`, add: the status JSON has no per-operation `run_id`; triage replies carry one line `<!-- cc-review:ci-result:v1 <sha> thread=<sha(thread id)> -->` and no separate `<!-- <sha> -->` line; a reply with the old two-line form still counts as done; fix commit messages contain no result line; summary delimiters and `cc-review:fixed:v1` are unchanged
-- [ ] T079 [US3] In `core/scripts/ci.py`, drop `run_id` from the status entry (around line 535), write the folded result line in triage replies (lines 707 and 715) and read both forms (lines 711 to 712), and remove the result line from fix commit messages (line 763); make T078 pass
-- [ ] T080 [P] [US3] Update the CI entries of `docs/markers.md` (rows 11 and 13) and `docs/CI.md` to the trimmed forms
+- [X] T078 [P] [US3] In `tests/test_ci.py`, add: the status JSON has no per-operation `run_id`; triage replies carry one line `<!-- cc-review:ci-result:v1 <sha> thread=<sha(thread id)> -->` and no separate `<!-- <sha> -->` line; a reply with the old two-line form still counts as done; fix commit messages contain no result line; summary delimiters and `cc-review:fixed:v1` are unchanged
+- [X] T079 [US3] In `core/scripts/ci.py`, drop `run_id` from the status entry (around line 535), write the folded result line in triage replies (lines 707 and 715) and read both forms (lines 711 to 712), and remove the result line from fix commit messages (line 763); make T078 pass
+- [X] T080 [P] [US3] Update the CI entries of `docs/markers.md` (rows 11 and 13) and `docs/CI.md` to the trimmed forms
 
 **Checkpoint**: delivery phase 3 is complete.
 
