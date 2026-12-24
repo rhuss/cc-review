@@ -85,49 +85,49 @@ on 2026-12-16.
 
 ## cc-review-triage
 
-- Format: `<!-- cc-review-triage -->` appended to triage thread replies.
+- Format: was `<!-- cc-review-triage -->` appended to triage thread replies. No longer posted in either mode.
 - Surface: thread reply.
-- Reader: `bulk-apply.sh own_reply` crash recovery; the triage rule "never resolve a thread without a signed reply".
+- Reader: `bulk-apply.sh` and `triage.md` still count a reply of an earlier version by its signature; `triage_preview.py` hides it.
 - Purpose: prove a thread was answered by this triage so it is never replied to or resolved twice.
-- Effect of removal: an interrupted bulk triage could reply twice or resolve a thread it did not answer.
+- Effect of removal: none since phase 3 on the machine that posted; on another machine triage goes by authorship.
 - Marker-free behavior: the local record `threads.<pr>` holds own replies; the rule reads "without a reply recorded by this triage", with authorship as fallback.
-- Decision: remove (phase 3).
+- Decision: removed (replaced by the local record, phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 
 ## cc-review-triage:deferred
 
-- Format: `<!-- cc-review-triage:deferred -->` appended to deferred replies.
+- Format: was `<!-- cc-review-triage:deferred -->` appended to deferred replies. No longer posted.
 - Surface: thread reply.
 - Reader: none.
 - Purpose: mark a thread as deferred.
 - Effect of removal: none; no code reads it.
 - Marker-free behavior: identical (it was never read).
-- Decision: remove (phase 3).
+- Decision: removed (replaced by the local record, phase 3).
 - Phase: 3.
 - Decision date: 2026-12-16.
 
 ## cc-review-activity:v1
 
-- Format: `<!-- cc-review-activity:v1 {json} -->` with identity, activity digests and the reply digest.
+- Format: was `<!-- cc-review-activity:v1 {json} -->` with identity, activity digests and the reply digest. No longer posted in either mode.
 - Surface: thread reply.
-- Reader: `reviewer_activity.py` recovery (`matching_activity_reply`) and the fingerprint that drops own replies.
+- Reader: `reviewer_activity.py` still recognizes the reply of an earlier version by this line (`matching_activity_reply`, and the fingerprint that drops own replies).
 - Purpose: recognize the exact reply this machine posted on a reviewer thread.
-- Effect of removal: reviewer triage cannot prove which reply was ours; interrupted runs may reply twice.
-- Marker-free behavior: the reviewer-activity cache (already local) records the reply id; the fingerprint drops replies by id.
-- Decision: remove (phase 3); readers still recognize the old line.
+- Effect of removal: none since phase 3; the recorded reply ids do the same job.
+- Marker-free behavior: the reviewer-activity cache and the local record hold the reply ids; the fingerprint drops those replies while their text is unchanged.
+- Decision: removed (phase 3); readers still recognize the old line.
 - Phase: 3.
 - Decision date: 2026-12-16.
 
 ## cc-review-triage-summary:v1
 
-- Format: `<!-- cc-review-triage-summary:v1 <key> -->` on the triage summary comment.
+- Format: was `<!-- cc-review-triage-summary:v1 <key> -->` on the triage summary comment. No longer posted in either mode.
 - Surface: PR comment.
 - Reader: `reviewer_summary.py` finds the own summary to reuse it or to refuse a second one.
 - Purpose: identify the summary comment across runs.
-- Effect of removal: a new triage run cannot find the earlier summary and posts a second one.
+- Effect of removal: none since phase 3 on the machine that posted; another machine can post a second summary.
 - Marker-free behavior: the local record `summaries.<pr>` holds the comment id.
-- Decision: remove (phase 3); the old line is still recognized.
+- Decision: removed (phase 3); the old line is still recognized.
 - Phase: 3.
 - Decision date: 2026-12-16.
 

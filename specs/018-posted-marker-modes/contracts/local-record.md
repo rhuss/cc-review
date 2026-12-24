@@ -50,6 +50,12 @@ python3 -B <core>/scripts/local_record.py <subcommand> --repo owner/name --user 
   claim  <options of begin> [--target T] [--comments-file F] [--earlier-attempt posted|retry] [--check] [--review-file F]
   put-review --pr N --review-file F             F holds one ReviewRecord
   latest-review --pr N
+  thread-state --pr N [--import-file F]         handled threads; F is .cc-review/.triage-state.json of an earlier version, read once
+  put-thread --pr N --root ID [--action A] [--reply-id R]... [--handled-at T] [--resolved] [--import-file F]
+  settle-threads --pr N --threads-file F        looks for interrupted triage replies among the fetched threads
+  answer-thread --pr N --root ID --answer posted|retry
+  summary --pr N
+  put-summary --pr N --summary-key K --comment-id C [--posted-at T]
 ```
 
 `claim` answers "may this be posted now?" in one step, so every Bash caller follows the same protocol. Its `result` is `posted` (the record or the comments show the post), `confirmed` (the user said an earlier attempt is on GitHub), `unsettled` (an earlier attempt may have gone through: ask, or skip and report, FR-010), `claimed` (an attempt was opened) or, with `--check`, `free`. A post counts as done when the same run made it for the same target, or when the same text is recorded for the same target; the target of a review is the reviewed commit, and its text goes without the review line. For a review, every open attempt at the same commit must be settled first, whatever its run or text; an attempt at another commit is another review. A comment that is already recorded never settles another attempt. `--review-file` holds what the review covers (a ReviewRecord without `review_id` and `submitted_at`); it stays on the attempt and is stored under `reviews` when the attempt becomes a post, whoever settles it. Comments files take the rows of the API or the nodes that the fetch functions of `platform.sh` return.

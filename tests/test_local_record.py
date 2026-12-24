@@ -648,6 +648,87 @@ class LocalRecordTest(unittest.TestCase):
         self.assertEqual('free', self.cli(*self.claim_args('Review text', 'run-1', '--check'))['result'])
         self.assertEqual([], self.cli('open-attempts')['attempts'])
 
+    # ------------------------------------------------------------ threads and summaries
+
+    def test_thread_state_keeps_replies_and_resolution(self):
+        record = self.open()
+        self.assertEqual({}, record.thread_state(7))
+        record.put_thread(7, 101, handled_at='2026-12-24T08:00:00Z', action='accepted', reply_ids=[900], resolved=False)
+        record.put_thread(7, 101, handled_at='2026-12-24T09:00:00Z', action='rejected', reply_ids=[901], resolved=True)
+        record.put_thread(8, 101, handled_at='2026-12-24T09:00:00Z', action='skipped', reply_ids=[], resolved=False)
+        self.assertEqual({'101': {'handled_at': '2026-12-24T09:00:00Z', 'action': 'rejected',
+                                  'reply_ids': ['900', '901'], 'resolved': True}}, self.open().thread_state(7))
+        for bad in (dict(handled_at='yesterday'), dict(action=''), dict(reply_ids=['x y']), dict(resolved='yes')):
+            value = dict(dict(handled_at='2026-12-24T09:00:00Z', action='accepted', reply_ids=[], resolved=False), **bad)
+            with self.assertRaises(self.lr.RecordError):
+                record.put_thread(7, 102, **value)
+        with self.assertRaises(self.lr.RecordError):
+            record.put_thread(7, 'node-id', handled_at=None, action='accepted', reply_ids=[], resolved=False)
+
+    def test_a_triage_reply_counts_before_its_thread_entry_exists(self):
+        # Interrupted between closing the attempt and recording the thread
+        record = self.open()
+        for command, root in (('triage', '101'), ('review', '102')):
+            attempt = record.begin('pr/7', 'thread-reply', 'Fixed.', target=root, command=command, run_id='r', mode='markers')
+            record.finish(attempt, post_id=int(root) + 800, url='u', posted_at='2026-12-24T08:00:00Z')
+        self.assertEqual({'101': {'handled_at': '2026-12-24T08:00:00Z', 'action': 'replied',
+                                  'reply_ids': ['901'], 'resolved': False}}, record.thread_state(7))
+
+    def test_own_thread_replies_with_their_text(self):
+        record = self.open()
+        attempt = record.begin('pr/7', 'thread-reply', 'Fixed.', target='101', command='review', run_id='r', mode='markers')
+        record.finish(attempt, post_id=901, url='u')
+        record.put_thread(7, 101, handled_at=None, action='accepted', reply_ids=[900], resolved=False)
+        replies = record.thread_replies(7, 101)
+        self.assertEqual({'900', '901'}, set(replies))
+        self.assertIsNone(replies['900'])
+        self.assertTrue(self.lr.same_body('Fixed.\r\n', replies['901']))
+        self.assertFalse(self.lr.same_body('Not fixed.', replies['901']))
+
+    def test_summary_is_kept_per_pull_request(self):
+        record = self.open()
+        self.assertIsNone(record.summary(7))
+        record.put_summary(7, summary_key='a' * 64, comment_id=55, posted_at='2026-12-24T08:00:00Z')
+        self.assertEqual({'summary_key': 'a' * 64, 'comment_id': '55', 'posted_at': '2026-12-24T08:00:00Z'},
+                         self.open().summary(7))
+        self.assertIsNone(record.summary(8))
+        with self.assertRaises(self.lr.RecordError):
+            record.put_summary(7, summary_key='short', comment_id=55, posted_at=None)
+
+    def test_checkout_triage_state_is_imported_once(self):
+        old = Path(self._tmp.name) / '.triage-state.json'
+        old.write_text(json.dumps({'7': {'lastRun': 'x', 'comments': {
+            '101': {'handledAt': '2026-12-01T08:00:00Z', 'action': 'accepted', 'ourReplyId': '900'},
+            '102': {'handledAt': '2026-12-01T08:00:00Z', 'action': 'skipped', 'ourReplyId': 'none'},
+            '103': {'handledAt': 'broken', 'action': 'accepted', 'ourReplyId': '1'}}}}))
+        record = self.open()
+        record.put_thread(7, 101, handled_at='2026-12-02T08:00:00Z', action='rejected', reply_ids=[901], resolved=True)
+        self.assertTrue(record.import_triage_state(old))
+        state = record.thread_state(7)
+        self.assertEqual({'101', '102'}, set(state))
+        self.assertEqual('rejected', state['101']['action'])
+        self.assertEqual([], state['102']['reply_ids'])
+        old.write_text(json.dumps({'7': {'comments': {
+            '109': {'handledAt': '2026-12-01T08:00:00Z', 'action': 'accepted', 'ourReplyId': '9'}}}}))
+        self.assertFalse(self.open().import_triage_state(old))
+        self.assertNotIn('109', self.open().thread_state(7))
+        self.assertFalse(record.import_triage_state(Path(self._tmp.name) / 'missing.json'))
+
+    def test_a_damaged_checkout_triage_state_is_named(self):
+        old = Path(self._tmp.name) / '.triage-state.json'
+        old.write_text('{')
+        with self.assertRaises(self.lr.RecordError):
+            self.open().import_triage_state(old)
+
+    def test_cli_threads_and_summaries(self):
+        self.cli('put-thread', '--pr', '7', '--root', '101', '--action', 'accepted', '--reply-id', '900')
+        self.cli('put-thread', '--pr', '7', '--root', '101', '--resolved')
+        entry = self.cli('thread-state', '--pr', '7')['threads']['101']
+        self.assertEqual(('accepted', ['900'], True), (entry['action'], entry['reply_ids'], entry['resolved']))
+        self.cli('put-thread', '--pr', '7', '--root', '102', '--resolved', code=1)
+        self.cli('put-summary', '--pr', '7', '--summary-key', 'b' * 64, '--comment-id', '12')
+        self.assertEqual('12', self.cli('summary', '--pr', '7')['summary']['comment_id'])
+
     def test_constants(self):
         self.assertEqual(120, self.lr.CLOCK_ALLOWANCE)
         self.assertEqual(SURFACES, self.lr.SURFACES)

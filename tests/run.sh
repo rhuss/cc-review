@@ -2748,7 +2748,14 @@ test_bulk_select_refetches_truncated_reviews() {
 
 # bapply <args...>: bulk-apply.sh with the fake gh inside the user's clone
 bapply() {
-  (cd "$BULK_REPO" && CC_REVIEW_BULK_DIR="$TEST_TMP/bulk" FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh bash "$BULK_APPLY" "$@")
+  (cd "$BULK_REPO" && CC_REVIEW_BULK_DIR="$TEST_TMP/bulk" FAKE_GH_DIR="$TEST_TMP/gh" CC_REVIEW_POST_RECHECK_DELAY=0 \
+    with_fake_gh bash "$BULK_APPLY" "$@")
+}
+
+# tstate <args>: triage-state.sh for acme/widget and the login me
+tstate() {
+  TRIAGE_REPOSITORY=acme/widget TRIAGE_USER=me TRIAGE_STATE_FILE="$TEST_TMP/triage-state.json" \
+    bash "$SCRIPTS/triage-state.sh" "$@"
 }
 
 # review_run_pr7 <head-sha>: a review run with PR #7 analyzed at <head-sha>
@@ -2954,12 +2961,12 @@ TRIAGE_THREADS='[
 triage_plan() {
   jq -n --argjson c "$(if [ "$2" = null ]; then echo null; else jq -n --arg c "$2" '$c'; fi)" --argjson h "$(jq -nc "${3:-[]}")" '{pr: 7, prepared_commit: $c, base_head: null,
     replies: [
-      {comment_id: 101, thread_id: "PRRT_1", author: "copilot", path: "a.sh", line: 3, body: "Right, quoted now.\n\n<!-- cc-review-triage -->", action: "accepted", resolve: true, self_resolves: false},
-      {comment_id: 102, thread_id: "PRRT_2", author: "coderabbitai", path: "b.sh", line: 9, body: "The list has one entry (b.sh:9).\n\n<!-- cc-review-triage -->", action: "rejected", resolve: true, self_resolves: true}],
+      {comment_id: 101, thread_id: "PRRT_1", author: "copilot", path: "a.sh", line: 3, body: "Right, quoted now.", action: "accepted", resolve: true, self_resolves: false},
+      {comment_id: 102, thread_id: "PRRT_2", author: "coderabbitai", path: "b.sh", line: 9, body: "The list has one entry (b.sh:9).", action: "rejected", resolve: true, self_resolves: true}],
     cc_review_threads: [], stale_resolutions: [], human: $h, ci_note: null}' > "$TEST_TMP/bulk/$1/pr-7/triage-plan.json"
 }
 
-# btriage <run>: bulk-apply.sh triage for PR #7 with a test triage state file.
+# btriage <run> [options]: bulk-apply.sh triage for PR #7 with a test triage state file.
 # Records the user's approval of the current plan first (the Approve Pass),
 # unless BTRIAGE_NO_APPROVAL is set; an unreadable plan gets no approval, so
 # the script reports the plan error itself
@@ -2969,7 +2976,7 @@ btriage() {
     && fp="$(python3 -B "$SCRIPTS/triage_preview.py" fingerprint --plan "$TEST_TMP/bulk/$1/pr-7/triage-plan.json" 2>/dev/null)"; then
     FP="$fp" bstate pr-set "$1" 7 '.approval={answer: "approved", fingerprint: env.FP}' >/dev/null || return 1
   fi
-  TRIAGE_STATE_FILE="$TEST_TMP/triage-state.json" bapply triage "$1" 7
+  TRIAGE_STATE_FILE="$TEST_TMP/triage-state.json" bapply triage "$1" 7 "${@:2}"
 }
 
 test_bulk_apply_triage_full() {
@@ -2995,7 +3002,9 @@ test_bulk_apply_triage_full() {
   assert_json "reply ids recorded" "$out" '.actions.replies | keys | join(",")' "101,102"
   assert_json "both threads resolved" "$out" '.actions.resolved | sort | join(",")' "PRRT_1,PRRT_2"
   assert_json "status actioned" "$out" '.status' "actioned"
-  assert_json "the triage state knows the replies" "$(cat "$TEST_TMP/triage-state.json")" '."7".comments | "\(."101".action) \(."102".action)"' "accepted rejected"
+  assert_json "the triage state knows the replies" "$(record_json '.threads."7"')" '"\(."101".action) \(."102".action) \(."101".resolved)"' "accepted rejected true"
+  assert_not_contains "no reply has a hidden line" "$(cat "$TEST_TMP/gh.log")" "<!--"
+  assert_eq "the checkout file of earlier versions is not written" "false" "$([ -e "$TEST_TMP/triage-state.json" ] && echo true || echo false)"
 }
 
 test_bulk_apply_triage_requires_approval() {
@@ -3154,7 +3163,7 @@ test_bulk_apply_reviewer_exact_marker_recovers_post_before_local_record() {
   activity="$(printf '%s' "$thread" | python3 -B -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; t=json.load(sys.stdin); print(json.dumps(r.fingerprint(t,sys.argv[2],"me",json.loads(sys.argv[3]))))' "$SCRIPTS/reviewer_activity.py" "$sha" "$identity")"
   signed_body="$(printf 'Verified.\n\n<!-- cc-review-triage -->')"
   marker="$(jq -nc --argjson identity "$identity" --argjson activity "$activity" --arg body "$signed_body" '{identity:$identity,activity:$activity,body:$body}' \
-    | python3 -B -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; v=json.load(sys.stdin); print(r.activity_marker(v["identity"],v["activity"],v["body"]))' "$SCRIPTS/reviewer_activity.py")"
+    | python3 -B -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); sys.path.insert(0,str(p.parent)); import reviewer_activity as r; v=json.load(sys.stdin); print("<!-- cc-review-activity:v1 "+r._json({"identity":v["identity"],"activity":v["activity"],"reply_digest":r._hash(v["body"])})+" -->")' "$SCRIPTS/reviewer_activity.py")"
   reply="$(jq -nc --arg marker "$marker" '{id:"PRRC_reply",databaseId:202,author:{login:"me"},body:("Verified.\n\n<!-- cc-review-triage -->\n"+$marker),updatedAt:"2026-10-21T00:00:00Z"}')"
   thread="$(printf '%s' "$thread" | jq --argjson reply "$reply" '.comments.nodes += [$reply] | .comments.totalCount=2')"
   jq -n --argjson thread "$thread" '{data:{repository:{pullRequest:{reviewThreads:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[$thread]}}}}}' \
@@ -3222,7 +3231,7 @@ test_bulk_apply_triage_human_decisions() {
   log="$(cat "$TEST_TMP/gh.log")"
   assert_contains "approved reply posted" "$log" "comments/103/replies -f body=Because of X."
   assert_contains "edited reply posted with the edit" "$log" "comments/104/replies -f body=Renamed in the next commit."
-  assert_eq "unsigned human replies get the signature" "2" "$(grep -c '^<!-- cc-review-triage -->' "$TEST_TMP/gh.log")"
+  assert_not_contains "human replies have no hidden line" "$log" "<!--"
   assert_not_contains "skipped comment untouched" "$log" "comments/105/"
   assert_not_contains "undecided comment untouched" "$log" "comments/106/"
   assert_not_contains "human threads are not resolved" "$log" "resolveReviewThread"
@@ -3235,7 +3244,7 @@ test_bulk_apply_triage_partial() {
   run="$(triage_run_pr7 "$(make_pr 7)")"
   triage_plan "$run" null
   triage_threads "$TRIAGE_THREADS"
-  out="$(FAKE_GH_FAIL='api repos/*/replies*' FAKE_GH_FAIL_AFTER=1 btriage "$run" 2>/dev/null)"
+  out="$(FAKE_GH_FAIL='api repos/*/replies*' FAKE_GH_FAIL_AFTER=1 FAKE_GH_FAIL_MSG='HTTP 422: Validation Failed' btriage "$run" 2>/dev/null)"
   assert_contains "a failed reply leaves the PR partially applied" "$out" "PARTIAL"
   out="$(bstate pr-get "$run" 7)"
   assert_json "status partially-applied" "$out" '.status' "partially-applied"
@@ -3499,9 +3508,11 @@ test_bulk_apply_triage_cc_review_threads_and_stale_resolutions() {
       {comment_id: 104, thread_id: "PRRT_4", author: "bob", path: "d.sh", line: 7, body: "", resolve: true}]
     | .stale_resolutions = ["PRRT_2"]' "$plan" > "$plan.tmp" && mv "$plan.tmp" "$plan"
   triage_threads "$TRIAGE_THREADS"
+  tstate set 7 102 rejected 900 >/dev/null
   out="$(btriage "$run" 2>&1)"
   assert_contains "the PR is actioned" "$out" "ACTIONED"
   log="$(cat "$TEST_TMP/gh.log")"
+  assert_not_contains "a signature in an older plan is not posted" "$log" "cc-review-triage"
   assert_contains "the cc-review thread reply is posted" "$log" "comments/103/replies"
   assert_not_contains "an empty cc-review reply is not posted" "$log" "comments/104/replies"
   out="$(bstate pr-get "$run" 7)"
@@ -3556,12 +3567,111 @@ test_bulk_apply_triage_repairs_shared_state() {
   triage_plan "$run" "$commit"
   triage_threads "$TRIAGE_THREADS"
   btriage "$run" >/dev/null
-  # An interruption between the two writes: the shared triage state lost a reply
-  jq 'del(."7".comments."102")' "$TEST_TMP/triage-state.json" > "$TEST_TMP/ts.tmp" && mv "$TEST_TMP/ts.tmp" "$TEST_TMP/triage-state.json"
+  # An interruption between the two writes: the local record lost the thread
+  jq 'del(.threads."7"."102")' "$TEST_TMP/record.json" > "$TEST_TMP/ts.tmp" && mv "$TEST_TMP/ts.tmp" "$TEST_TMP/record.json"
   : > "$TEST_TMP/gh.log"
   btriage "$run" >/dev/null
   assert_not_contains "nothing is posted again" "$(cat "$TEST_TMP/gh.log")" "replies"
-  assert_json "the shared state has the recorded reply again" "$(cat "$TEST_TMP/triage-state.json")" '."7".comments."102".action' "rejected"
+  assert_json "the shared state has the recorded reply again" "$(record_json '.threads."7"."102"')" '.action' "rejected"
+}
+
+test_triage_state() {
+  # Threads that an earlier version kept in the checkout are read once
+  printf '{"7":{"comments":{"101":{"handledAt":"2026-01-01T00:00:00Z","action":"accepted","ourReplyId":"900"}}}}' > "$TEST_TMP/triage-state.json"
+  assert_eq "init counts the known threads" "INIT pr=7 recorded=1" "$(tstate init 7)"
+  assert_json "an imported thread" "$(tstate get 7 101)" '"\(.action) \(.ourReplyId)"' "accepted 900"
+  assert_eq "an unknown thread" "NOT_FOUND" "$(tstate get 7 102)"
+  tstate set 7 102 skipped none >/dev/null
+  assert_json "a skipped thread has no reply" "$(tstate get 7 102)" '"\(.action) \(.ourReplyId)"' "skipped null"
+  assert_eq "a thread with a reply may be resolved" "YES" "$(tstate may-resolve 7 101)"
+  assert_eq "a thread without a reply may not" "NO|1" "$(tstate may-resolve 7 102)|$?"
+  assert_eq "an unknown thread may not" "NO|1" "$(tstate may-resolve 7 103)|$?"
+  assert_eq "unhandled threads" "[103]" "$(tstate list-unhandled 7 '[101,102,103]' | jq -c .)"
+  tstate resolved 7 101 >/dev/null
+  assert_json "a resolved thread" "$(tstate get 7 101)" '.resolved' "true"
+  assert_json "the checkout file is unchanged" "$(cat "$TEST_TMP/triage-state.json")" '."7".comments | keys | join(",")' "101"
+  assert_eq "missing arguments are a usage error" "2" "$(tstate set 7 101 >/dev/null 2>&1; echo $?)"
+}
+
+# A reply whose answer from GitHub never arrived: found by its text, or asked
+test_bulk_apply_triage_unsettled_reply() {
+  local run out started
+  make_bulk_repo
+  run="$(triage_run_pr7 "$(make_pr 7)")"
+  triage_plan "$run" null
+  triage_threads "$TRIAGE_THREADS"
+  out="$(FAKE_GH_FAIL='api repos/*/replies*' FAKE_GH_FAIL_AFTER=1 FAKE_GH_FAIL_MSG='HTTP 502' btriage "$run" 2>/dev/null)"
+  assert_contains "an unclear answer leaves the PR partially applied" "$out" "PARTIAL failed=1 replies=1"
+  started="$(record_json '.attempts | to_entries[0].value.started_at' | tr -d '"')"
+  : > "$TEST_TMP/gh.log"
+  out="$(btriage "$run" 2>/dev/null)"
+  assert_contains "the next run asks" "$out" "UNSETTLED 102 $started"
+  assert_contains "and reports what is open" "$out" "PARTIAL unsettled=1"
+  assert_not_contains "nothing is posted without an answer" "$(cat "$TEST_TMP/gh.log")" "/replies"
+  assert_not_contains "a thread without a recorded reply is not resolved" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
+  assert_json "the PR waits for the answer" "$(bstate pr-get "$run" 7)" '.status' "partially-applied"
+  cp "$TEST_TMP/record.json" "$TEST_TMP/record.open"
+  # The user found the reply on the PR
+  out="$(btriage "$run" --earlier-attempt 102=posted 2>/dev/null)"
+  assert_contains "a confirmed reply finishes the PR" "$out" "ACTIONED replies=0 resolved=1"
+  assert_not_contains "a confirmed reply is not posted" "$(cat "$TEST_TMP/gh.log")" "/replies"
+  # The reply is not there
+  cp "$TEST_TMP/record.open" "$TEST_TMP/record.json"
+  bstate pr-set "$run" 7 '.status="partially-applied"' '.actions.resolved=["PRRT_1"]' >/dev/null
+  out="$(btriage "$run" --earlier-attempt 102=retry 2>/dev/null)"
+  assert_contains "a retry posts the reply" "$out" "ACTIONED replies=1 resolved=1"
+  assert_eq "a retry posts once" "1" "$(grep -c 'comments/102/replies' "$TEST_TMP/gh.log")"
+  # Unattended runs never ask
+  cp "$TEST_TMP/record.open" "$TEST_TMP/record.json"
+  bstate pr-set "$run" 7 '.status="partially-applied"' '.actions.resolved=["PRRT_1"]' 'del(.actions.replies."102")' >/dev/null
+  jq '.mode="unattended"' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
+  out="$(btriage "$run" 2>/dev/null)"
+  assert_contains "unattended: the reply is withheld" "$out" "WITHHELD unsettled=1"
+  assert_json "unattended: the PR is reported" "$(bstate pr-get "$run" 7)" '.status' "withheld"
+  assert_contains "the summary says what is withheld" "$(cat "$(bstate summary "$run")")" "triage replies withheld"
+  assert_eq "a wrong option is a usage error" "2" "$(bapply triage "$run" 7 --earlier-attempt 102=maybe >/dev/null 2>&1; echo $?)"
+}
+
+# SC-003: the reply reached GitHub, the run died before it was recorded
+test_bulk_apply_triage_crash_after_post() {
+  local run out now
+  make_bulk_repo
+  run="$(triage_run_pr7 "$(make_pr 7)")"
+  triage_plan "$run" null
+  triage_threads "$TRIAGE_THREADS"
+  FAKE_GH_FAIL='api repos/*/comments/101/replies*' FAKE_GH_FAIL_MSG='connection reset by peer' btriage "$run" >/dev/null 2>&1
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  triage_threads "$(printf '%s' "$TRIAGE_THREADS" | sed "s/body: \"Quote this.\"}/body: \"Quote this.\"}, {databaseId: 900, createdAt: \"$now\", author: {login: \"me\"}, body: \"Right, quoted now.\"}/")"
+  : > "$TEST_TMP/gh.log"
+  out="$(btriage "$run" 2>/dev/null)"
+  assert_contains "the run finishes" "$out" "ACTIONED"
+  assert_not_contains "the reply is not posted twice" "$(cat "$TEST_TMP/gh.log")" "/replies"
+  assert_eq "the found reply is recorded" "900" "$(bstate pr-get "$run" 7 '.actions.replies."101"')"
+  assert_json "the thread knows its reply" "$(tstate get 7 101)" '.ourReplyId' "900"
+}
+
+# Stale handled threads: resolved with a recorded reply only; without any record
+# of the PR the user's own reply counts
+test_bulk_apply_triage_never_resolves_unanswered() {
+  local run plan out own
+  make_bulk_repo
+  run="$(triage_run_pr7 "$(make_pr 7)")"
+  triage_plan "$run" null
+  plan="$TEST_TMP/bulk/$run/pr-7/triage-plan.json"
+  jq '.replies = [] | .stale_resolutions = ["PRRT_1", "PRRT_2"]' "$plan" > "$plan.tmp" && mv "$plan.tmp" "$plan"
+  own='[
+    {id: "PRRT_1", isResolved: false, isOutdated: false, path: "a.sh", line: 3, comments: {nodes: [{databaseId: 101, author: {login: "copilot"}, body: "Quote this."}]}},
+    {id: "PRRT_2", isResolved: false, isOutdated: false, path: "b.sh", line: 9, comments: {nodes: [{databaseId: 102, author: {login: "coderabbitai"}, body: "Use a loop."},
+      {databaseId: 900, author: {login: "me"}, body: "Not needed."}]}}]'
+  triage_threads "$own"
+  tstate set 7 555 accepted 901 >/dev/null
+  out="$(btriage "$run" 2>&1)"
+  assert_not_contains "with a record, unrecorded threads stay open" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
+  assert_contains "the open threads are named" "$out" "thread PRRT_2 on PR #7 has no recorded reply"
+  assert_json "the reason says so" "$(bstate pr-get "$run" 7)" '.reason' "2 threads left open: no recorded reply"
+  rm "$TEST_TMP/record.json"
+  out="$(btriage "$run" 2>&1)"
+  assert_json "without a record the user's own reply counts" "$(bstate pr-get "$run" 7)" '.actions.resolved | join(",")' "PRRT_2"
 }
 
 test_bulk_state_resume_plan_edge_branches() {
@@ -3884,7 +3994,7 @@ test_review_md_payload_has_commit_id() {
   done
   assert_contains "7.5f only collects thread actions" "$(md_section "$REVIEW_MD" "7.5f: Resolve Fixed Threads")" '$DRAFT_DIR/thread-actions.json'
   overlap="$(md_section "$REVIEW_MD" "7.5l2: Thread Actions")"
-  for needle in 'activity_marker(identity, activity, reply_body)' 'reviewer_activity.py record' \
+  for needle in 'post-once.sh' 'reviewer_activity.py record' \
     'Only after the reply and resolution succeed' 'resolve_thread "$THREAD_NODE_ID"' 'approved `reply_body`'; do
     assert_contains "resolved review thread lifecycle includes $needle" "$overlap" "$needle"
   done
@@ -4147,7 +4257,7 @@ test_triage_md_prepare_mode_section() {
   for needle in 'TRIAGE_ROLE' 'persisted, trusted PR selection' 'reviewer_activity.py fingerprint' \
     'and `check`' 'isolated checkout' 'unresolved cc-review thread' \
     'unanswered questions' 'never edits or commits code' 'Never identify a reviewer target by path' \
-    'Single-PR lifecycle' 'activity_marker(identity, activity, reply_body)' 'reviewer_activity.py record' \
+    'Single-PR lifecycle' 'posting block of [Step 8]' 'reviewer_activity.py record' \
     'Immediately before every reply and every resolution' 'verified no-post `still-present` outcome'; do
     assert_contains "reviewer mode contract includes $needle" "$section" "$needle"
   done
@@ -4186,18 +4296,11 @@ test_bulk_md_triage_blocks() {
     bulk_md_block 'COMMENT_ID' "$run" | sed -e 's|{COMMENT_ID}|9|' > "$block"
     printf '%s' 'Edited, with "quotes" and $(touch '"$TEST_TMP"'/pwned).' > "$TEST_TMP/reply-9.txt"
     DECISION=edit BODY_FILE="$TEST_TMP/reply-9.txt" "$sh" "$block"
-    assert_json "$sh: human decision written into the plan, signed" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'edit: Edited, with "quotes" and $(touch '"$TEST_TMP"'/pwned).
-
-<!-- cc-review-triage -->'
+    assert_json "$sh: human decision written into the plan as given" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'edit: Edited, with "quotes" and $(touch '"$TEST_TMP"'/pwned).'
     [ ! -e "$TEST_TMP/pwned" ] && _pass || _fail "$sh: an edited body is never evaluated by the shell"
     DECISION=approve "$sh" "$block"
-    assert_json "$sh: approve copies the drafted reply from the plan, signed" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'approve: Because.
-
-<!-- cc-review-triage -->'
+    assert_json "$sh: approve copies the drafted reply from the plan unchanged" "$(cat "$plan")" '.human[0] | "\(.decision): \(.body)"' 'approve: Because.'
     "$sh" "$block" >/dev/null 2>&1 && _fail "$sh: a missing DECISION is rejected" || _pass
-    jq '.human[0].draft = "Signed.\n\n<!-- cc-review-triage -->"' "$plan" > "$plan.tmp" && mv "$plan.tmp" "$plan"
-    DECISION=approve "$sh" "$block"
-    assert_json "$sh: a signed body is not signed twice" "$(cat "$plan")" '.human[0].body | [scan("cc-review-triage")] | length' "1"
     DECISION=skip "$sh" "$block"
     assert_json "$sh: skip records no body" "$(cat "$plan")" '.human[0] | "\(.decision) \(.body)"' "skip null"
   done
@@ -6034,6 +6137,7 @@ test_bulk_apply_reviewer_summary_posts_once() {
   printf '{"data":{"repository":{"pullRequest":{"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' > "$TEST_TMP/gh/graphql-comments-7.json"
   out="$(btriage "$run" 2>&1)"
   assert_contains "summary completes" "$out" "ACTIONED"
+  assert_not_contains "the summary has no hidden line" "$(cat "$TEST_TMP/gh-state/requests/"*.json)" "<!--"
   assert_contains "summary posts as one PR comment" "$(cat "$TEST_TMP/gh.log")" "issues/7/comments --method POST"
   assert_not_contains "summary has no inline replies" "$(cat "$TEST_TMP/gh.log")" "/replies"
   assert_not_contains "summary does not resolve" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
@@ -6066,7 +6170,7 @@ test_bulk_apply_reviewer_summary_failure_and_recovery() {
     '{plan:$plan[0],current_pr:($pr[0]|{state,head_oid:.headRefOid,author:.author.login}),threads:$threads[0].data.repository.pullRequest.reviewThreads.nodes,comments:[]}' \
     | python3 -B "$SCRIPTS/reviewer_summary.py" check)
   jq -n --arg body "$(printf '%s' "$input" | jq -r .body)" \
-    '{data:{repository:{pullRequest:{comments:{pageInfo:{hasNextPage:false},nodes:[{databaseId:222,author:{login:"me"},body:$body}]}}}}}' > "$TEST_TMP/gh/graphql-comments-7.json"
+    '{data:{repository:{pullRequest:{comments:{pageInfo:{hasNextPage:false},nodes:[{databaseId:222,createdAt:(now|floor|todate),author:{login:"me"},body:$body}]}}}}}' > "$TEST_TMP/gh/graphql-comments-7.json"
   : > "$TEST_TMP/gh.log"
   out="$(btriage "$REVIEWER_RUN" 2>&1)"
   assert_contains "remote summary is recovered" "$out" "ACTIONED"
@@ -6204,6 +6308,8 @@ JSON
   # Phase 2: the review (test_bulk_apply_marker_free covers the no-findings review)
   python3 -B "$REVIEW_DRAFT" assemble --slots "$DRAFT_FIXTURES/slots-basic.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
     --out "$TEST_TMP/mf-review" --inputs-key k --mode marker-free >/dev/null
+  # Phase 3: the triage commands show no hidden line in any reply (the triage tests check the posted ones)
+  assert_not_contains "triage replies have no signature line" "$(grep -hE '^ *<!-- cc-review-triage' "$TRIAGE_MD" "$ROOT/review/core/commands/bulk.md" "$ROOT/review/core/commands/review.md" 2>/dev/null)" "cc-review-triage"
   assert_not_contains "marker-free review payload has no cc-review comment" "$(cat "$TEST_TMP/mf-review/payload.json")" "<!-- cc-review"
 }
 
@@ -6384,6 +6490,10 @@ main() {
   run_test test_bulk_apply_triage_reposted_bot_comment_and_missing_thread
   run_test test_bulk_apply_triage_head_moved_before_replies
   run_test test_bulk_apply_triage_repairs_shared_state
+  run_test test_triage_state
+  run_test test_bulk_apply_triage_unsettled_reply
+  run_test test_bulk_apply_triage_crash_after_post
+  run_test test_bulk_apply_triage_never_resolves_unanswered
   run_test test_bulk_state_resume_plan_edge_branches
   run_test test_bulk_select_triage_keeps_only_own_prs
   run_test test_bulk_select_explicit_list

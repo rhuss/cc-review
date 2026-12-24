@@ -12,9 +12,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'review/core/scripts/posting_mode.py'
 COMMANDS = ('review', 'triage', 'bulk', 'issue', 'issue-bulk', 'unattended-issue', 'reply')
-REVIEW_STILL_POSTS = ['cc-review-triage', 'cc-review-activity:v1']
-TRIAGE_STILL_POSTS = ['cc-review-triage', 'cc-review-triage:deferred', 'cc-review-activity:v1',
-                      'cc-review-triage-summary:v1']
 
 
 def load():
@@ -204,19 +201,13 @@ class PostingModeTest(unittest.TestCase):
         result = self.pm.resolve('rhuss/cc-review', 'issue', flag='marker-free')
         self.assertEqual(('markers', 'ci'), (result['mode'], result['source']))
 
-    def test_still_posts_and_header_continuation(self):
+    def test_no_command_still_posts_markers_in_marker_free_mode(self):
         self.write_user_config('')
-        review = self.pm.resolve('rhuss/cc-review', 'review')
-        self.assertEqual(REVIEW_STILL_POSTS, review['still_posts'])
-        self.assertEqual('Posting mode: marker-free (default). This command still posts these markers: '
-                         + ', '.join(REVIEW_STILL_POSTS) + '.', review['header'])
-        triage = self.pm.resolve('rhuss/cc-review', 'triage')
-        self.assertEqual(TRIAGE_STILL_POSTS, triage['still_posts'])
-        bulk = self.pm.resolve('rhuss/cc-review', 'bulk')
-        self.assertEqual(TRIAGE_STILL_POSTS, bulk['still_posts'])
-        for command in ('issue', 'issue-bulk', 'unattended-issue', 'reply'):
-            self.assertEqual([], self.pm.resolve('rhuss/cc-review', command)['still_posts'], command)
-        # Marker mode never lists markers it still posts.
+        for command in COMMANDS:
+            result = self.pm.resolve('rhuss/cc-review', command)
+            self.assertEqual([], result['still_posts'], command)
+            self.assertEqual('Posting mode: marker-free (default).', result['header'])
+        # A command that is not converted would name its markers; marker mode never lists markers it still posts.
         self.write_user_config('posting:\n  mode: markers\n')
         marked = self.pm.resolve('rhuss/cc-review', 'review')
         self.assertEqual([], marked['still_posts'])

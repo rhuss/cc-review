@@ -135,4 +135,4 @@ Key differences from `spex-deep-review`:
 | Harness support | cc-spex only | Claude Code, spec-kit, Codex, OpenCode |
 | Configuration | In-memory | `.cc-review/config.yml` with project/user levels |
 | Review hints | None | `.cc-review/review-hints.md` |
-| Triage state | None | Persistent `.cc-review/.triage-state.json` |
+| Triage state | None | Persistent local record under `~/.local/state/cc-review/records/` |

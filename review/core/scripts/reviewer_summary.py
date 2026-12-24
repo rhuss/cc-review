@@ -10,9 +10,11 @@ import json
 import re
 import sys
 
+import local_record
 import reviewer_activity as activity
 
 
+# Earlier versions ended a summary with this hidden line; it is no longer posted, only read.
 PREFIX = "<!-- cc-review-triage-summary:v1 "
 
 
@@ -65,6 +67,18 @@ def prepare(plan):
     return plan
 
 
+def recorded_comment(identity, key, body, comments):
+    """The comment id of this summary: recorded on this machine, or found by its text among the
+    user's comments created since an attempt to post it started."""
+    record = local_record.open_record(identity["host"], identity["repository"], identity["user"])
+    entry = record.summary(identity["pr"])
+    if entry and entry["summary_key"] == key:
+        return int(entry["comment_id"])
+    post = record.find_post("pr/" + str(identity["pr"]), "pr-comment", "summary:" + key,
+                            local_record.comment_rows(comments))
+    return int(post["post_id"]) if post and str(post["post_id"]).isdigit() else None
+
+
 def check(plan, current_pr, threads, comments, published_comment_id=None):
     summary = plan["resolution_summary"]
     identity = plan["activity_identity"]
@@ -76,14 +90,14 @@ def check(plan, current_pr, threads, comments, published_comment_id=None):
         raise ValueError("summary changed; refresh approval")
     marker = PREFIX + key + " -->"
     signed = body + "\n\n" + marker
-    if len(signed) > 65536:
+    if len(body) > 65536:
         raise ValueError("summary exceeds the PR comment size limit")
     items = [i for i in plan["cc_review_threads"] if i["activity"]["activity_key"] in keys]
     if len(items) != len(keys) or len({i["activity"]["activity_key"] for i in items}) != len(keys):
         raise ValueError("summary coverage does not match the prepared activities")
     if published_comment_id is not None and (type(published_comment_id) is not int or published_comment_id < 1):
         raise ValueError("recorded summary comment ID must be a positive integer")
-    found = published_comment_id
+    found = published_comment_id or recorded_comment(identity, key, body, comments)
     for comment in comments:
         if activity.author(comment) != identity["user"]:
             continue
@@ -108,7 +122,7 @@ def check(plan, current_pr, threads, comments, published_comment_id=None):
         result = activity.check_activity(identity, item["activity"], current_pr, t)
         if not result["allowed"] or not result["complete"]:
             raise ValueError(result["reason"])
-    return dict(body=signed, summary_key=key, comment_id=found, items=items)
+    return dict(body=body, summary_key=key, comment_id=found, items=items)
 
 
 def main():

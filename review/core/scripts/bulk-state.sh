@@ -652,9 +652,10 @@ do_summary() {
   # the user's attention; with a recorded review_id the review is on the PR and
   # only its thread replies and resolutions were held back; a draft of thread
   # actions alone had no review to post
-  attention=$(jq -r '.prs[] | select(.status == "withheld")
+  attention=$(jq -r '.command as $command | .prs[] | select(.status == "withheld")
     | "- #\(.number) \(if .actions.review_id != null then "review posted, thread replies withheld"
         elif .draft.thread_actions_only == true then "no review to post, thread replies withheld"
+        elif $command == "triage" then "triage replies withheld"
         else "review withheld" end): \(.reason // "no reason recorded")"' "$state")
   [ -z "$attention" ] || attention+=$'\n'
   if [ "$(jq -r '.command' "$state")" = review ] && [ -n "$attention" ]; then

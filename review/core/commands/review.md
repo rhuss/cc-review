@@ -64,7 +64,7 @@ python3 -B '<core>/scripts/posting_mode.py' resolve --repo 'owner/name' --comman
 
 It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `header`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop.
 
-Set `POSTING_MODE` to the resolver's `mode` (`marker-free` or `markers`) in every block below that names it. In marker mode the review ends with one hidden line that names the run and the reviewed range; in marker-free mode it has none. In both modes the local record on this machine keeps what was posted and what it covered. In marker-free mode the header names the markers that resolution and continuation replies still carry; a later delivery phase removes them.
+Set `POSTING_MODE` to the resolver's `mode` (`marker-free` or `markers`) in every block below that names it. In marker mode the review ends with one hidden line that names the run and the reviewed range; in marker-free mode it has none. In both modes the local record on this machine keeps what was posted and what it covered. Replies and PR comments carry no hidden line in either mode.
 
 ### Core Directory
 
@@ -1306,7 +1306,7 @@ A continuation response says what is still open and why, with concrete code evid
  {"kind": "pr-comment", "source_id": "{review:<id> or comment:<id>}", "source_url": "{the source's url}", "reply_body": "{linked response to the summary-only discussion}"}]
 ```
 
-An entry without `kind` is a resolution entry (entries written before the continuation kinds keep their meaning). `reply_body` is the visible text of every kind, without hidden lines (7.5l2 appends the ones a reply still carries); it is part of the draft, shown in the preview, checked by `lint` and covered by the approval fingerprint, so the approved text is posted unchanged. `resolve` is true only for an exact resolution candidate as defined above; a `continuation` or `pr-comment` entry never resolves (`review_draft.py` refuses such an entry), and a `pr-comment` entry has no `thread_id`. At most one entry per thread.
+An entry without `kind` is a resolution entry (entries written before the continuation kinds keep their meaning). `reply_body` is the visible text of every kind, without hidden lines; it is part of the draft, shown in the preview, checked by `lint` and covered by the approval fingerprint, so the approved text is posted unchanged. `resolve` is true only for an exact resolution candidate as defined above; a `continuation` or `pr-comment` entry never resolves (`review_draft.py` refuses such an entry), and a `pr-comment` entry has no `thread_id`. At most one entry per thread.
 
 ### 7.5g: Interactive Local Review
 
@@ -1717,25 +1717,35 @@ Only `OK` lets the action go ahead. With any other result, perform no further th
 Each entry is performed by its `kind`, in order; the text of every reply and comment is the entry's approved `reply_body`, used unchanged. **Resolution entries** (no `kind`, or `resolution`), where the explanation in item 2 is the approved `reply_body`:
 
 1. If the handled reviewer activity guard found an exact complete cache match, skip the duplicate reply and resolution for that thread.
-2. Otherwise, only reply or resolve when exact current PR/thread activity still passes the freshness check. Explain the actual verified fix or approved reasoning with concrete evidence; absence from review is never the explanation. Append `activity_marker(identity, activity, reply_body)` for the exact fingerprint and posted body:
+2. Otherwise, only reply or resolve when exact current PR/thread activity still passes the freshness check. Explain the actual verified fix or approved reasoning with concrete evidence; absence from review is never the explanation. Post it with this block, with `I` set to the entry's index in `thread-actions.json` (0-based); it asks the local record and the thread first and never posts the reply twice:
+   ```bash
+   # Resolution reply: entry I of the approved thread-actions.json, in its thread
+   ENTRY=$(jq -c --argjson i "$I" '.[$i] | select((.kind // "resolution") == "resolution")' "$DRAFT_DIR/thread-actions.json") \
+     && [ -n "$ENTRY" ] || { echo "RESOLUTION FAILED entry $I is not a resolution entry"; exit 1; }
+   printf '%s' "$ENTRY" | jq -j '.reply_body' > "$DRAFT_DIR/resolution-$I.md" || exit 1
+   set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" --command review \
+     --run-id "$RUN_MARKER" --mode "$POSTING_MODE" --body-file "$DRAFT_DIR/resolution-$I.md" \
+     --thread "$(printf '%s' "$ENTRY" | jq -r '.thread_id')"
+   [ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+   RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$DRAFT_DIR/resolution-$I.err"); RC=$?
+   [ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$DRAFT_DIR/resolution-$I.err")"
+   echo "RESOLUTION $RESULT"
+   [ "$RC" -eq 0 ]
    ```
-   {Concrete explanation of the verified fix or approved reasoning.}
-   <!-- cc-review-triage -->
-   <!-- cc-review-activity:v1 {exact marker generated by reviewer_activity.py} -->
-   ```
+   The results mean the same as for the continuation replies below. Resolve the thread only after `POSTED`, `FOUND` or `CONFIRMED`; after `UNSETTLED` or `FAILED` it stays open.
 3. Recheck the current PR head and exact conversation after the reply, then resolve the exact thread via GraphQL:
    ```bash
    resolve_thread "$THREAD_NODE_ID"
    ```
 4. Only after the reply and resolution succeed, record the exact completed verified outcome and evidence with `reviewer_activity.py record`. Keep recovery states separate; a successful reply is not posted again while retrying fresh resolution. Skipped, rejected, deferred, unclear and question-only items are never handled. Record verified no-post still-present outcomes without implying resolution or clearing review work.
 
-**Continuation replies** (`kind` `continuation`) continue an open concern in its existing review thread; they never resolve it and are not recorded as handled reviewer activity (the concern stays open). Skip a thread for which the handled reviewer activity guard found an exact complete cache match. After the check above answered `OK`, run this block with `I` set to the entry's index in `thread-actions.json` (0-based). It reads the approved text from the draft (never through a shell literal), appends the `<!-- cc-review-triage -->` signature and posts it with `post-once.sh`, which asks the local record and the thread first, so a retry or a resumed run never posts the reply twice. The old marker lets a run that an earlier version started recognize its own reply:
+**Continuation replies** (`kind` `continuation`) continue an open concern in its existing review thread; they never resolve it and are not recorded as handled reviewer activity (the concern stays open). Skip a thread for which the handled reviewer activity guard found an exact complete cache match. After the check above answered `OK`, run this block with `I` set to the entry's index in `thread-actions.json` (0-based). It reads the approved text from the draft (never through a shell literal) and posts it unchanged with `post-once.sh`, which asks the local record and the thread first, so a retry or a resumed run never posts the reply twice. The old marker lets a run that an earlier version started recognize its own reply:
 
 ```bash
 # Continuation reply: entry I of the approved thread-actions.json, in its existing thread
 ENTRY=$(jq -c --argjson i "$I" '.[$i] | select(.kind == "continuation")' "$DRAFT_DIR/thread-actions.json") \
   && [ -n "$ENTRY" ] || { echo "CONTINUATION FAILED entry $I is not a continuation entry"; exit 1; }
-printf '%s' "$ENTRY" | jq -j '.reply_body + "\n\n<!-- cc-review-triage -->"' > "$DRAFT_DIR/continuation-$I.md" || exit 1
+printf '%s' "$ENTRY" | jq -j '.reply_body' > "$DRAFT_DIR/continuation-$I.md" || exit 1
 set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUMBER" --user "$GH_USER" --command review \
   --run-id "$RUN_MARKER" --mode "$POSTING_MODE" --body-file "$DRAFT_DIR/continuation-$I.md" \
   --thread "$(printf '%s' "$ENTRY" | jq -r '.thread_id')" \

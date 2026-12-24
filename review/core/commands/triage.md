@@ -68,7 +68,7 @@ python3 -B '<core>/scripts/posting_mode.py' resolve --repo 'owner/name' --comman
 
 It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `header`. Print the resolver's `header` verbatim as the first line of output, before any other text, warning or question. Print each entry of `warnings` next, verbatim. A non-zero exit stops the run before anything is posted: show its one `Error:` line and stop.
 
-In marker-free mode the header names the markers this command still posts; a later delivery phase removes them. Nothing else in this command changes with the mode.
+Set `POSTING_MODE` to the resolver's `mode` in every block below that names it. The mode is recorded with each post; the texts are the same in both modes, because triage replies and summaries carry no hidden lines. The local record on this machine keeps which threads were answered, and by which reply. Replies and summaries of earlier versions, which end with a hidden line, are still recognized.
 
 ## Reviewer Mode
 
@@ -78,7 +78,7 @@ Reviewer triage verifies only the exact feedback activity that prompted triage. 
 
 For each owned unresolved thread, inspect the current code and classify the outcome as `confirmed-fixed`, `still-present`, `accepted-explanation`, `deferred`, or `unclear`. Only verified fixes and explanations accepted under the normal approval/unattended policy can be resolved. Draft an exact-thread reply for approval where required. Deferred work, disagreement, unanswered questions, and uncertain verification remain visible and are not recorded as handled. Reviewer triage never edits or commits code, pushes a branch, invokes author bot-fix or CI-repair steps, or advances a full-review baseline.
 
-**Single-PR lifecycle:** Load the identity-scoped cache with `reviewer_activity.py load`, fingerprint each exact owned thread at the live PR head, and compare the full Activity before deciding it is already handled. Immediately before every reply and every resolution, refresh the PR and thread data and require `reviewer_activity.py check` to allow the same exact open PR, other-author ownership, unresolved thread, root and complete conversation. Append `activity_marker(identity, activity, reply_body)` to an actual reviewer reply so a retry can recover the exact post. After the approved reply and any resolution succeed, record the completed outcome with `reviewer_activity.py record`; record a verified no-post `still-present` outcome too. If replying succeeded but resolving failed transiently, retain the reply result and retry only the resolution after a fresh exact check. Permission denial follows the terminal skip policy below. Never record preparation, skipped work, deferred outcomes, unanswered questions, disagreement, or unclear verification.
+**Single-PR lifecycle:** Load the identity-scoped cache with `reviewer_activity.py load`, fingerprint each exact owned thread at the live PR head, and compare the full Activity before deciding it is already handled. Immediately before every reply and every resolution, refresh the PR and thread data and require `reviewer_activity.py check` to allow the same exact open PR, other-author ownership, unresolved thread, root and complete conversation. Post an actual reviewer reply with the posting block of [Step 8](#step-8-post-replies), so the local record lets a retry recover the exact post. After the approved reply and any resolution succeed, record the completed outcome with `reviewer_activity.py record`; record a verified no-post `still-present` outcome too. If replying succeeded but resolving failed transiently, retain the reply result and retry only the resolution after a fresh exact check. Permission denial follows the terminal skip policy below. Never record preparation, skipped work, deferred outcomes, unanswered questions, disagreement, or unclear verification.
 
 ### Resolution permission and grouped notifications
 
@@ -94,7 +94,7 @@ python3 "$CORE_DIR/scripts/reviewer_summary.py" prepare < "$TRIAGE_PLAN" > "$TRI
 
 This prepares at most one `.resolution_summary` per PR with `body`, exact `activity_keys` and `summary_key`. It covers verified outcomes with unavailable resolution permission, sets their `resolve:false` and clears their individual reply bodies. Show the full draft and counts before approval, as message text per [Showing Text to the User](#showing-text-to-the-user): for example, "0 resolutions; 1 PR summary covering 12 verified threads; author must resolve." In bulk mode the triage Approve Pass of `commands/bulk.md` renders this with `triage_preview.py`; in single-PR mode you may render the plan the same way (`python3 -B "$CORE_DIR/scripts/triage_preview.py" render --plan "$TRIAGE_PLAN" --role reviewer`) and show the resulting file in full. Apply/Skip and existing unattended policy govern publication. Preserve approved summary actions if permission is later granted; do not add resolutions.
 
-**Single-PR apply:** use the same shared helper as bulk. Collect complete PR issue comments through `fetch_issue_comments`, complete exact review threads through `fetch_pr_threads`, and the live PR state/head/author. Supply `reviewer_summary.py check` with `{plan, current_pr:{state,head_oid,author}, threads, comments}`. A failed or incomplete collection cannot establish that a summary is absent. The helper checks every covered exact activity and returns the signed `body`, summary key, covered items and an existing `comment_id` when it recovers the authenticated user's exact publication. Withhold the entire group on stale activity or a conflicting edited marker. Otherwise, post the returned body once to `repos/$OWNER/$REPO/issues/$PR_NUM/comments` only when `comment_id` is null. Record the returned issue-comment ID immediately; record each covered activity through `reviewer_activity.py record` with `reply_id:null`, `resolved:false` and `summary_comment_id`. Do not record preparation or failed publication as handled. Never create a full-review scope marker from a triage summary.
+**Single-PR apply:** use the same shared helper as bulk. Collect complete PR issue comments through `fetch_issue_comments`, complete exact review threads through `fetch_pr_threads`, and the live PR state/head/author. Supply `reviewer_summary.py check` with `{plan, current_pr:{state,head_oid,author}, threads, comments}`. A failed or incomplete collection cannot establish that a summary is absent. The helper checks every covered exact activity and returns the `body`, summary key, covered items and an existing `comment_id` when it recovers the authenticated user's exact publication. Withhold the entire group on stale activity or a conflicting edited summary. Otherwise, only when `comment_id` is null, post the returned body once with the posting block of [Step 8](#step-8-post-replies), with `pr-comment` and `--source "summary:<summary_key>"` instead of `thread-reply` and `--thread`. Record the returned issue-comment ID immediately with `python3 -B "$CORE_DIR/scripts/local_record.py" put-summary --repo "$OWNER/$REPO" --user "$GH_USER" --pr "$PR_NUM" --summary-key "<summary_key>" --comment-id "<comment id>"`; record each covered activity through `reviewer_activity.py record` with `reply_id:null`, `resolved:false` and `summary_comment_id`. Do not record preparation or failed publication as handled. Never create a full-review scope marker from a triage summary.
 
 **Permission loss and old plans:** immediately before each ordinary reviewer resolution, refresh exact activity and permission. Explicit denial (including "does not have the correct permissions" from `ResolveReviewThread`) is final for that activity in this run: retain successful reply records, skip resolution, report the thread still open, and continue. Do not synthesize a new summary that was not approved. Skipped resolution outcomes remain eligible for a fresh triage pass; do not cache them as completed. Keep skipped activity keys and reasons for the current single-PR pass; bulk persists these for resume. Generic API failures remain retryable and rate limits retain existing pause behavior.
 
@@ -118,12 +118,12 @@ Before reviewer preparation, fetch and store the **current PR head** as `expecte
 | `--pr <n>` | the PR to triage (Step 1 uses it directly) |
 | `TRIAGE_ROOT` | absolute path of the PR's worktree, detached at the PR head |
 | `TRIAGE_PLAN` | absolute path of the plan file to write, `<bulk run dir>/pr-<n>/triage-plan.json` |
-| `TRIAGE_STATE_FILE` | the invoking repository's triage state, `<PROJECT_DIR>/.cc-review/.triage-state.json` (FR-014a) |
+| `TRIAGE_STATE_FILE` | where earlier versions kept the triage state, `<PROJECT_DIR>/.cc-review/.triage-state.json`; read once, never written |
 | `PROJECT_DIR`, `CC_REVIEW_CORE_DIR` | the invoking repository and the core directory |
 | `--config`, `--profile` | as in single-PR triage (`--spec` is rejected in bulk mode) |
 
 **Rules:**
-- Every shell block runs in `PROJECT_DIR` (configuration, git remotes and `gh` come from the invoking repository) and starts with `export TRIAGE_STATE_FILE="<value>"`, so every `triage-state.sh` call reads and writes the invoking repository's state, never a file inside the worktree.
+- Every shell block runs in `PROJECT_DIR` (configuration, git remotes and `gh` come from the invoking repository) and starts with `export TRIAGE_STATE_FILE="<value>" TRIAGE_REPOSITORY="$PR_OWNER/$PR_REPO" TRIAGE_USER="$GH_USER"`, so every `triage-state.sh` call uses the local record of the PR's repository and never looks for a file inside the worktree.
 - Every file you read or edit is addressed by its absolute path under `TRIAGE_ROOT` (`$TRIAGE_ROOT/<thread.path>`), and every git command runs as `git -C "$TRIAGE_ROOT" ...`. Never edit, stage or commit in `PROJECT_DIR`.
 - Never push, post a reply, post a review, or resolve a thread. Never ask the user.
 
@@ -164,7 +164,7 @@ plan_add replies "$(jq -n --argjson cid "$COMMENT_DB_ID" --arg tid "$THREAD_NODE
 | Step | In prepare mode |
 |---|---|
 | 1 | `PR_NUM` from `--pr`; owner and repo from `gh repo view` in `PROJECT_DIR` |
-| 2 | runs, with `TRIAGE_STATE_FILE` exported; then create the plan file |
+| 2 | runs, with `TRIAGE_STATE_FILE`, `TRIAGE_REPOSITORY` and `TRIAGE_USER` exported; then create the plan file. For an `UNSETTLED` thread (Step 4) nothing is asked or planned: list it in `triage-summary.md` |
 | 3a, 3b | author role: run unchanged. Reviewer role: collect all pages with thread `viewerCanResolve` and comment `id`, `databaseId`, `updatedAt`, `originalCommit`, `pullRequestReview`, `comments.totalCount` and `comments.pageInfo`; any truncated thread is incomplete and cannot produce an applicable outcome |
 | 3c | **skipped**: the local CodeRabbit fallback posts to the PR. The summary says `CodeRabbit: rate-limited (local fallback not run in bulk mode)` when the rate-limit comment exists |
 | 3d | runs unchanged (read only) |
@@ -172,7 +172,7 @@ plan_add replies "$(jq -n --argjson cid "$COMMENT_DB_ID" --arg tid "$THREAD_NODE
 | 7 | author role: stage and commit in the worktree (`git -C "$TRIAGE_ROOT" add ...`, `git -C "$TRIAGE_ROOT" commit` with the Step 7 message), **no push**. Record the commit as before. Reviewer role: **skip**; `prepared_commit` stays null and no reviewer commit is permitted |
 | 7b | **skipped**: CI is not checked in bulk mode (the bulk summary says so per pushed PR) |
 | 7c | **skipped**: `bulk-apply.sh triage` re-reads the threads after the push and re-maps ids by path, line and author |
-| 8 | author role: each reply is **recorded** in `.replies[]` as before. Reviewer role: record only owned exact-thread work in `.cc_review_threads[]`, with `comment_id` (exact root REST database ID), `thread_id`, exact `activity`, `outcome`, `viewer_can_resolve`, `action`, `resolve`, and signed `body`; retain a verified no-post outcome with an empty body |
+| 8 | author role: each reply is **recorded** in `.replies[]` as before. Reviewer role: record only owned exact-thread work in `.cc_review_threads[]`, with `comment_id` (exact root REST database ID), `thread_id`, exact `activity`, `outcome`, `viewer_can_resolve`, `action`, `resolve`, and `body` (the visible text, without hidden lines); retain a verified no-post outcome with an empty body |
 | 9 | author role: the Step 9 table decides each reply entry's `resolve` and `self_resolves`; reviewer role: **skip**, because only exact verified reviewer outcomes may request resolution |
 | 9b | author role: stale handled thread ids are **recorded** in `.stale_resolutions[]`; reviewer role: **skip** and leave `.stale_resolutions[]` empty |
 | 10, 11 | author role: run unchanged; reviewer role: **skip author bot handling** and continue to Step 11b only for exact owned cc-review threads |
@@ -262,10 +262,17 @@ REPO=$(gh repo view --json name -q .name 2>/dev/null) || REPO=""
 ## Step 2: Initialize State
 
 ```bash
+GH_USER=$(gh api user -q .login) || exit 1
+export TRIAGE_REPOSITORY="$OWNER/$REPO" TRIAGE_USER="$GH_USER"
 "$TRIAGE_STATE" init "$PR_NUM"
+# One id for this triage pass, and a directory for the texts it posts
+TRIAGE_RUN="triage-$PR_NUM-$(date -u +%Y%m%dT%H%M%SZ)"; TRIAGE_TMP=$(mktemp -d)
+echo "TRIAGE_RUN=$TRIAGE_RUN TRIAGE_TMP=$TRIAGE_TMP"
 ```
 
-The state file is stored at `.cc-review/.triage-state.json`.
+Keep the printed `TRIAGE_RUN` and `TRIAGE_TMP` for the whole pass, and set `TRIAGE_REPOSITORY` and `TRIAGE_USER` in every later block that calls `$TRIAGE_STATE`.
+
+The handled threads are kept in the local record of this repository and login (`${XDG_STATE_HOME:-~/.local/state}/cc-review/records/`), shared by every clone and worktree on this machine. `.cc-review/.triage-state.json`, where earlier versions kept them, is read once into the record and no longer written. `INIT ... recorded=0` means that this machine knows nothing about earlier triage of this PR: Step 4 then goes by authorship.
 
 ## Step 3: Fetch Review Threads
 
@@ -484,12 +491,20 @@ Parse the GraphQL response and partition threads into bot and human categories.
 
 For each thread in `reviewThreads.nodes`:
 
+0. **Settle interrupted replies first** (once, before looking at any thread). A reply of an earlier pass may be on the PR although GitHub's answer never arrived:
+   ```bash
+   source "$PLATFORM"; source "$CORE_DIR/scripts/rate-limit.sh"
+   fetch_pr_threads "$PR_NUM" "$OWNER" "$REPO" > "$TRIAGE_TMP/threads.json" || exit 1
+   "$TRIAGE_STATE" settle "$PR_NUM" "$TRIAGE_TMP/threads.json"
+   ```
+   `FOUND <comment id> <reply id>`: the reply is there; the thread is now recorded as answered. `UNSETTLED <comment id> <started_at>`: no matching reply was found. Ask one single-select question per line: "An earlier attempt to reply to <thread link> at <started_at> may have gone through, but no matching reply was found. What should happen?" with the options **It is already there, do not post** (`"$TRIAGE_STATE" answer "$PR_NUM" "<comment id>" posted`) and **Post it now** (the same with `retry`; the thread is then triaged as new). Never answer the question on the user's behalf. Without an answer, leave the thread alone in this pass and report it in Step 13.
 1. **Skip resolved threads**: If `isResolved` is true, skip entirely.
 2. **Check state by exact comment ID**: For the first comment's `databaseId`, run:
    ```bash
    STATE_RESULT=$("$TRIAGE_STATE" get "$PR_NUM" "$COMMENT_DB_ID" 2>/dev/null || echo "")
    ```
-   **Hard rule**: The ONLY way to determine if a comment was already handled is by checking the state file for the specific `databaseId`. Do NOT skip comments based on bot author name, file path, or similarity to previously handled comments. Bots re-post comments with new IDs after PR updates, so the old IDs are no longer valid. If `STATE_RESULT` is empty or "not_found", the comment is NEW and must be processed.
+   **Hard rule**: The ONLY way to determine if a comment was already handled is the local record for the specific `databaseId`, or the authorship rule below. Do NOT skip comments based on bot author name, file path, or similarity to previously handled comments. Bots re-post comments with new IDs after PR updates, so the old IDs are no longer valid. If `STATE_RESULT` is empty or `NOT_FOUND`, the comment is NEW and must be processed.
+   **Authorship rule**: a thread that is not in the local record also counts as handled when its newest comment is by `GH_USER` and either ends with a hidden `<!-- cc-review-triage` line (an earlier version posted it) or Step 2 printed `recorded=0` (another machine, or a deleted record). Say in the Step 13 summary how many threads were recognized by authorship.
    For non-empty state results: if already handled, check for re-evaluation (see Step 10 for loop mode). For non-loop first invocations, skip handled comments.
 3. **Determine author type**: Check the first comment's author. The primary indicator is the GraphQL `... on Bot { id }` fragment: if the author has a `Bot` type in the response, classify as bot. As a secondary fallback (for cases where the GraphQL type fragment is absent), check if the author login ends with `[bot]`. Classify as human only when neither indicator matches. The GraphQL type takes priority.
 
@@ -695,12 +710,25 @@ If a thread cannot be matched (path+line+author combination not found in the re-
 
 ## Step 8: Post Replies
 
-For each bot comment that was processed, post a reply via the REST API (using the updated IDs from Step 7c if applicable):
+For each bot comment that was processed, write the reply text with your file-write tool to `$TRIAGE_TMP/<comment id>.md` (never through a shell literal: replies quote untrusted comments), then post it with this block. `post-once.sh` asks the local record and the thread first, so a retry never posts the reply twice. `THREAD_NODE_ID` and `COMMENT_DB_ID` (the thread's first comment) use the updated IDs from Step 7c if applicable:
 
 ```bash
-gh api "repos/$OWNER/$REPO/pulls/$PR_NUM/comments/$COMMENT_DB_ID/replies" \
-  -f body="$REPLY_BODY"
+export TRIAGE_REPOSITORY="$OWNER/$REPO" TRIAGE_USER="$GH_USER"
+set -- thread-reply --owner "$OWNER" --repo "$REPO" --pr "$PR_NUM" --user "$GH_USER" --command triage \
+  --run-id "$TRIAGE_RUN" --mode "$POSTING_MODE" --body-file "$TRIAGE_TMP/$COMMENT_DB_ID.md" --thread "$THREAD_NODE_ID"
+[ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+RESULT=$("$CORE_DIR/scripts/post-once.sh" "$@" 2>"$TRIAGE_TMP/post.err"); RC=$?
+[ -n "$RESULT" ] || RESULT="FAILED $(tail -n 1 "$TRIAGE_TMP/post.err")"
+echo "REPLY rc=$RC $RESULT"
 ```
+
+- `POSTED <reply id> <comment id>` or `FOUND <reply id> <comment id>` (already on the PR): done; record it as below with that reply id.
+- `CONFIRMED <started_at>`: the user said that the reply is there; record it with the reply id `user-confirmed`.
+- `UNSETTLED <started_at>`: nothing was posted. Ask the question of Step 4 item 0, then run the block again with `EARLIER_ATTEMPT=posted` or `EARLIER_ATTEMPT=retry`.
+- `FAILED <message>`: the reply is not recorded. Leave the thread open, never resolve it, and report it in Step 13.
+- `rc=75`: GitHub's rate limit; stop and tell the user to re-run later.
+
+The reply texts below carry no hidden lines.
 
 ### Acceptance Reply Format
 
@@ -710,8 +738,6 @@ When a fix was applied. Include a brief assessment of why the suggestion is vali
 <1-5 sentence assessment explaining why the suggestion is correct and what it improves.>
 
 Applied in <SHA>.
-
-<!-- cc-review-triage -->
 ```
 
 ### Rejection Reply Format
@@ -720,8 +746,6 @@ When a suggestion was rejected. Every rejection MUST cite specific evidence (lin
 
 ```
 <1-5 sentence justification citing the specific code/line that disproves the claim.>
-
-<!-- cc-review-triage -->
 ```
 
 ### Deferral Reply Format
@@ -730,8 +754,6 @@ When a suggestion has merit but is out of scope:
 
 ```
 Valid point -- this is out of scope for this PR (<1 sentence why: requires larger refactoring / architectural change / etc>). Tracked for follow-up.
-
-<!-- cc-review-triage:deferred -->
 ```
 
 ### Fix Failure Reply Format
@@ -740,21 +762,19 @@ When a fix could not be applied:
 
 ```
 Could not apply this fix automatically (<reason: file changed/line mismatch/etc>). Leaving for manual review.
-
-<!-- cc-review-triage -->
 ```
 
-After each reply is posted, update the state file:
+After each reply is posted, record it:
 
 ```bash
 "$TRIAGE_STATE" set "$PR_NUM" "$COMMENT_DB_ID" "<action>" "$REPLY_ID"
 ```
 
-Where `<action>` is `accepted`, `rejected`, `deferred`, or `skipped`.
+Where `<action>` is `accepted`, `rejected`, `deferred`, or `skipped` (for `skipped`, pass `none` as the reply id).
 
 ## Step 9: Resolve Handled Threads
 
-**Hard rule**: NEVER resolve a thread that has not been replied to with a `<!-- cc-review-triage -->` or `<!-- cc-review-triage:deferred -->` signature. Resolving without a reply silently discards review feedback.
+**Hard rule**: NEVER resolve a thread without a reply recorded by this triage. Resolving without a reply silently discards review feedback. Before every resolution in this file run `"$TRIAGE_STATE" may-resolve "$PR_NUM" "$COMMENT_DB_ID"` and resolve only when it prints `YES`. The one exception is a thread recognized by the authorship rule of Step 4.
 
 A thread is eligible for resolution when BOTH of these are true:
 1. The thread was assessed in Step 6 (valid, invalid, deferred verdict reached), AND
@@ -782,7 +802,7 @@ gh api graphql -f query='
       thread { isResolved }
     }
   }
-' -f id="$THREAD_NODE_ID"
+' -f id="$THREAD_NODE_ID" && "$TRIAGE_STATE" resolved "$PR_NUM" "$COMMENT_DB_ID"
 ```
 
 **Never batch-resolve threads.** Each thread must be resolved individually, only after its own reply has been posted. Do not resolve threads that were skipped, not assessed, or that belong to a different processing batch.
@@ -791,7 +811,7 @@ gh api graphql -f query='
 
 On each triage pass, after processing new threads, check for threads that were handled in a previous pass but are still unresolved. A thread is stale-handled when:
 
-1. It is in the state file as `accepted` or `rejected` (we already replied), AND
+1. It is in the local record as `accepted` or `rejected` with a reply (`may-resolve` prints `YES`), or the authorship rule of Step 4 recognizes our reply, AND
 2. It is still unresolved on GitHub, AND
 3. The last comment in the thread is either from us (the triage reply) or from the bot acknowledging our reply
 
@@ -799,7 +819,7 @@ For each stale-handled thread, resolve it via the same GraphQL mutation above. T
 
 ## Step 10: Re-evaluation for Loop Mode
 
-When processing threads, for comments that are already marked as handled in the state file:
+When processing threads, for comments that are already marked as handled in the local record:
 
 1. Get the `handledAt` timestamp from the state.
 2. Check if any new comments appeared in the thread after `handledAt` (compare `createdAt` of thread comments against `handledAt`).
@@ -823,9 +843,11 @@ After processing bot and spec-aware assessments, handle threads that were posted
 From the full thread list (fetched in Step 3), identify cc-review threads by checking if the first comment's body contains:
 - `_Source: ` followed by a known agent name and ` agent_` (e.g., `_Source: correctness agent_`)
 - `_Source: coderabbit` or other external tool attribution
-- `<!-- cc-review:run-id:` marker in any review body
+- the review it belongs to is yours: its body ends with a review line (`<!-- cc-review:run-id:<run> ... -->`, posted in marker mode and by earlier versions), or the local record holds the review (marker-free mode; `reviewer_activity.py` checks both)
 
-A thread is a cc-review thread if any of these patterns match. Collect these into a separate `cc_review_threads` list. Skip threads already resolved or already handled in the state file.
+When neither the record nor a review line shows any cc-review review of this PR, go by authorship: review threads that `GH_USER` started count as cc-review threads. Say so in the summary.
+
+A thread is a cc-review thread if any of these patterns match. Collect these into a separate `cc_review_threads` list. Skip threads already resolved or already handled in the local record.
 
 ### 11b-2: Check for Replies and Proactive Verification
 
@@ -845,17 +867,15 @@ For each unreplied cc-review thread, check whether the original finding has been
 4. If the issue is resolved in the current code: mark for resolution and post a reply:
    ```
    Resolved: the issue flagged here has been addressed in the current code.
-   <!-- cc-review-triage -->
    ```
    Then resolve the thread.
 5. If the file was deleted or the relevant code was removed entirely: mark for resolution:
    ```
    Resolved: the file or code section no longer exists.
-   <!-- cc-review-triage -->
    ```
 6. If the issue still exists: leave the thread open. No action needed.
 
-Update the state file for each resolved thread. Include results in the Step 11b-6 report under a separate line:
+Post every reply of this step with the block of Step 8, and record each thread as there. Include results in the Step 11b-6 report under a separate line:
 ```
 - Resolved (proactive, code fixed): N
 - Resolved (proactive, code removed): N
@@ -888,7 +908,6 @@ Based on the assessment:
 - **Fixed (confirmed)**: Post a reply and resolve the thread:
   ```
   Resolved: fix confirmed in the current code.
-  <!-- cc-review-triage -->
   ```
   Then resolve via the platform abstraction (source `$PLATFORM` if not already sourced):
   ```bash
@@ -898,7 +917,6 @@ Based on the assessment:
 - **Won't fix (acknowledged)**: If the rejection reasoning is sound (the reply explains why the flagged pattern is intentional), post a reply and resolve:
   ```
   Acknowledged: marking as intentional per author's explanation.
-  <!-- cc-review-triage -->
   ```
   Then resolve the thread.
 
@@ -908,7 +926,7 @@ Based on the assessment:
 
 - **Unclear**: Leave the thread open. No action needed.
 
-Update the state file for each assessed thread:
+Post every reply of this step with the block of Step 8. Record each assessed thread:
 ```bash
 "$TRIAGE_STATE" set "$PR_NUM" "$COMMENT_DB_ID" "<action>" "$REPLY_ID"
 ```
@@ -932,7 +950,7 @@ Include cc-review thread results in the Step 13 summary:
 
 After all bot comments are processed, handle human comment threads.
 
-**Batch shortcut.** With two or more unresolved human threads, first assess and draft a reply for each (items 1 to 3 below), then show all of them in one overview: numbered, each with the comment, its file and line, the verdict and the drafted reply in full (as message text, never through command output). Then ask one question: **Approve all** (post every drafted reply as shown, in order, each with the `<!-- cc-review-triage -->` signature), **One by one** (the per-thread loop below), or **Skip all** (post nothing; every comment stays open). Record each comment's state as in item 5. In the per-thread loop after an overview, also offer **Approve the rest**: post this and every later drafted reply as shown in the overview.
+**Batch shortcut.** With two or more unresolved human threads, first assess and draft a reply for each (items 1 to 3 below), then show all of them in one overview: numbered, each with the comment, its file and line, the verdict and the drafted reply in full (as message text, never through command output). Then ask one question: **Approve all** (post every drafted reply exactly as shown, in order, with the block of Step 8), **One by one** (the per-thread loop below), or **Skip all** (post nothing; every comment stays open). Record each comment's state as in item 5. In the per-thread loop after an overview, also offer **Approve the rest**: post this and every later drafted reply as shown in the overview.
 
 For each unresolved human thread:
 
@@ -948,7 +966,7 @@ For each unresolved human thread:
 3. **Draft a reply**: Compose a proposed reply based on the assessment.
 
 4. **Present for approval**: Present these options to the user:
-   - **Approve**: Post the reply as-is (with `<!-- cc-review-triage -->` signature)
+   - **Approve**: Post the reply exactly as shown, with the block of Step 8
    - **Edit**: Let the user modify the reply, then post the edited version
    - **Skip**: Do not post a reply, leave the comment open for the next triage pass
 
@@ -956,7 +974,7 @@ For each unresolved human thread:
    ```bash
    "$TRIAGE_STATE" set "$PR_NUM" "$COMMENT_DB_ID" "<action>" "$REPLY_ID"
    ```
-   For skipped comments, record action as `skipped`.
+   For skipped comments, record action as `skipped` with the reply id `none`.
 
 ## Step 12b: Status Bot Cross-Reference
 

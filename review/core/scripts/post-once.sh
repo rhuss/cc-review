@@ -7,13 +7,14 @@
 #
 # Options: --owner <o> --repo <r> --pr <n> --user <login> --command <c>
 #          --run-id <id> --mode marker-free|markers --body-file <file>
-#          [--old-marker <text>] [--earlier-attempt posted|retry]
+#          [--old-marker <text>] [--earlier-attempt posted|retry] [--check]
 #
 # The body is posted as it is. Whether it is already on the PR is decided by the
 # local record and by the text of the user's own comments (post-lib.sh);
 # --source is the discussion a PR comment continues: one comment per run and
 # source. --old-marker recognizes a post that an earlier version of cc-review
-# marked with this hidden text.
+# marked with this hidden text. --check posts nothing: it answers FREE when
+# nothing speaks against posting.
 #
 # Stdout is exactly one result line (<root> is the root comment id of the
 # thread, only for thread-reply):
@@ -23,8 +24,9 @@
 #   UNSETTLED <time>          an attempt started at <time> may have gone through, but no
 #                             matching comment was found; nothing was posted. Ask the
 #                             user and run again with --earlier-attempt, or skip and report
+#   FREE                      only with --check
 #   FAILED <message>
-# Exit codes: 0 POSTED, FOUND, CONFIRMED; 1 UNSETTLED and FAILED; 2 usage error;
+# Exit codes: 0 POSTED, FOUND, CONFIRMED, FREE; 1 UNSETTLED and FAILED; 2 usage error;
 # 75 hosting-service rate limit (stderr "Error: RATE_LIMITED").
 #
 # CC_REVIEW_POST_RECHECK_DELAY (default 20): seconds to wait after an unclear
@@ -36,14 +38,15 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RECHECK_DELAY="${CC_REVIEW_POST_RECHECK_DELAY:-20}"
 
 usage() {
-  echo "Usage: post-once.sh thread-reply|pr-comment --owner <o> --repo <r> --pr <n> --user <login> --command <c> --run-id <id> --mode marker-free|markers --body-file <file> [--thread <id>] [--source <id>] [--old-marker <text>] [--earlier-attempt posted|retry]" >&2
+  echo "Usage: post-once.sh thread-reply|pr-comment --owner <o> --repo <r> --pr <n> --user <login> --command <c> --run-id <id> --mode marker-free|markers --body-file <file> [--thread <id>] [--source <id>] [--old-marker <text>] [--earlier-attempt posted|retry] [--check]" >&2
   exit 2
 }
 
 KIND="${1:-}"
 case "$KIND" in thread-reply|pr-comment) shift ;; *) usage ;; esac
-OWNER="" REPO="" PR="" GH_LOGIN="" COMMAND="" RUN_ID="" MODE="" BODY_FILE="" THREAD="" SOURCE="" OLD_MARKER="" EARLIER=""
+OWNER="" REPO="" PR="" GH_LOGIN="" COMMAND="" RUN_ID="" MODE="" BODY_FILE="" THREAD="" SOURCE="" OLD_MARKER="" EARLIER="" CHECK=""
 while [ $# -gt 0 ]; do
+  if [ "$1" = --check ]; then CHECK=--check; shift; continue; fi
   [ $# -ge 2 ] || usage
   case "$1" in
     --owner) OWNER="$2" ;;
@@ -92,10 +95,6 @@ fail() {
   exit 1
 }
 
-last_line() {
-  cat "$@" 2>/dev/null | awk 'NF { line = $0 } END { print substr(line, 1, 200) }'
-}
-
 # read_comments: the comments among which this post would be, in $T/comments.json
 read_comments() {
   if [ "$KIND" = pr-comment ]; then
@@ -116,11 +115,12 @@ claim_args() {
 # lookup: asks the record and opens the attempt; prints the result line and exits
 # when nothing may be posted
 lookup() {
-  claim "$T/comments.json" "${CLAIM_ARGS[@]}" ${EARLIER:+--earlier-attempt "$EARLIER"} || fail "$(cat "$T/claim.err")"
+  claim "$T/comments.json" "${CLAIM_ARGS[@]}" ${EARLIER:+--earlier-attempt "$EARLIER"} $CHECK || fail "$(cat "$T/claim.err")"
   case "$(claimed result)" in
     posted) result FOUND "$(claimed post_id)"; exit 0 ;;
     confirmed) result CONFIRMED "$(claimed started_at)"; exit 0 ;;
     unsettled) echo "UNSETTLED $(claimed started_at)"; exit 1 ;;
+    free) echo FREE; exit 0 ;;
   esac
 }
 

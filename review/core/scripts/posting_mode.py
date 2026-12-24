@@ -83,11 +83,7 @@ def disclosure_safe(body):
 # Markers a command that is not converted yet still posts in marker-free mode
 # (FR-025). Phase 2 removes the review entries, phase 3 empties the table.
 STILL_POSTS = {
-    'review': ['cc-review-triage', 'cc-review-activity:v1'],
-    'triage': ['cc-review-triage', 'cc-review-triage:deferred', 'cc-review-activity:v1',
-               'cc-review-triage-summary:v1'],
-    'bulk': ['cc-review-triage', 'cc-review-triage:deferred', 'cc-review-activity:v1',
-             'cc-review-triage-summary:v1'],
+    'review': [], 'triage': [], 'bulk': [],
     'issue': [], 'issue-bulk': [], 'unattended-issue': [], 'reply': [],
 }
 

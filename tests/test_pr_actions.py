@@ -29,6 +29,12 @@ def thread(tid="T1"):
 IDENTITY = {"host": "github.com", "repository": "acme/widget", "user": "me", "pr": 7}
 
 
+def activity_marker(a, identity, activity, reply_body=""):
+    """The hidden line that earlier versions appended to a reviewer reply."""
+    return "<!-- cc-review-activity:v1 " + a._json({"identity": identity, "activity": activity,
+                                                    "reply_digest": a._hash(reply_body)}) + " -->"
+
+
 def write_record(path, tid):
     os.environ["CC_REVIEW_REVIEWER_STATE_FILE"] = path
     module = importlib.import_module("reviewer_activity")
@@ -43,7 +49,8 @@ class ActivityTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "state" / "cache.json"
-        patcher = mock.patch.dict(os.environ, CC_REVIEW_REVIEWER_STATE_FILE=str(self.path))
+        patcher = mock.patch.dict(os.environ, CC_REVIEW_REVIEWER_STATE_FILE=str(self.path),
+                                  CC_REVIEW_RECORD_FILE=str(self.path.parent / "record.json"))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -87,7 +94,7 @@ class ActivityTests(unittest.TestCase):
     def test_marker_is_bounded_unquoted_and_owned(self):
         t = thread()
         activity = self.a.fingerprint(t, "head", "me")
-        marker = self.a.activity_marker(IDENTITY, activity, "")
+        marker = activity_marker(self.a, IDENTITY, activity, "")
         self.assertEqual(activity, self.a.parse_activity_marker(marker)["activity"])
         for body in ("> " + marker, "`" + marker + "`", marker + "\n" + marker,
                      "<!-- cc-review-activity:v1 {} -->", "```\n" + marker + "\n```"):
@@ -99,11 +106,74 @@ class ActivityTests(unittest.TestCase):
             changed["comments"]["totalCount"] += 1
             self.assertEqual(unchanged, activity == self.a.fingerprint(changed, "head", "me"))
 
+    def conversation(self, *replies):
+        t = thread()
+        for number, author, body in replies:
+            t["comments"]["nodes"].append({"id": "N%d" % number, "databaseId": number, "author": {"login": author},
+                                           "body": body, "updatedAt": "2026-10-22T00:00:00Z"})
+            t["comments"]["totalCount"] += 1
+        return t
+
+    def record_reply(self, number, body):
+        import local_record
+        record = local_record.open_record("github.com", "acme/widget", "me")
+        attempt = record.begin("pr/7", "thread-reply", body, target="101", command="triage", run_id="r%d" % number, mode="markers")
+        record.finish(attempt, post_id=number, url="u")
+
+    def test_recorded_own_reply_is_not_part_of_the_conversation(self):
+        before = self.a.fingerprint(thread(), "head", "me", IDENTITY)
+        answered = self.conversation((777, "me", "Verified."))
+        self.assertNotEqual(before, self.a.fingerprint(answered, "head", "me", IDENTITY))
+        self.record_reply(777, "Verified.")
+        self.assertEqual(before, self.a.fingerprint(answered, "head", "me", IDENTITY))
+        # The user rewrote the reply, or somebody else answered: assess again
+        self.assertNotEqual(before, self.a.fingerprint(self.conversation((777, "me", "Not fixed.")), "head", "me", IDENTITY))
+        self.assertNotEqual(before, self.a.fingerprint(self.conversation((777, "other", "Verified.")), "head", "me", IDENTITY))
+        later = self.conversation((777, "me", "Verified."), (778, "alice", "Why?"))
+        second = self.a.fingerprint(later, "head", "me", IDENTITY)
+        self.assertNotEqual(before, second)
+        self.record_reply(779, "Because.")
+        self.assertEqual(second, self.a.fingerprint(self.conversation(
+            (777, "me", "Verified."), (778, "alice", "Why?"), (779, "me", "Because.")), "head", "me", IDENTITY))
+
+    def test_reply_ids_of_the_activity_cache_are_enough(self):
+        before = self.a.fingerprint(thread(), "head", "me", IDENTITY)
+        outcome = {"status": "still-present", "completed": True, "reply_id": 777}
+        self.a.record_activity("github.com", "acme/widget", "me", 7, before, outcome)
+        first = self.conversation((777, "me", "Still open."))
+        self.assertEqual(before, self.a.fingerprint(first, "head", "me", IDENTITY))
+        self.assertEqual(777, self.a.matching_activity_reply(first, IDENTITY, before))
+        # A second exchange keeps the first reply out as well
+        later = self.conversation((777, "me", "Still open."), (778, "alice", "Now?"))
+        second = self.a.fingerprint(later, "head", "me", IDENTITY)
+        self.a.record_activity("github.com", "acme/widget", "me", 7, second, dict(outcome, reply_id=779))
+        self.assertEqual(second, self.a.fingerprint(self.conversation(
+            (777, "me", "Still open."), (778, "alice", "Now?"), (779, "me", "Yes.")), "head", "me", IDENTITY))
+
+    def test_triage_falls_back_to_authorship_without_a_recorded_review(self):
+        import local_record
+        t = thread()
+        t["root"]["body"] = "An edited finding without its source line."
+        t["root"]["pullRequestReview"] = {"databaseId": 55, "author": {"login": "me"}, "body": "Summary"}
+        self.assertIsNone(self.a.fingerprint(t, "head", "me", IDENTITY))
+        self.assertIsNotNone(self.a.fingerprint(t, "head", "me", IDENTITY, by_author=True))
+        self.assertIsNone(self.a.fingerprint(t, "head", "alice", dict(IDENTITY, user="alice"), by_author=True))
+        review = dict(run_id="r", root_run_id=None, parent_run_id=None, base_oid=None, head_oid="a" * 40,
+                      coverage_key=None, complete=False, submitted_at="2026-12-24T08:00:00Z", mode="marker-free")
+        record = local_record.open_record("github.com", "acme/widget", "me")
+        record.put_review(7, dict(review, review_id="54"))
+        self.assertIsNone(self.a.fingerprint(t, "head", "me", IDENTITY, by_author=True))
+        record.put_review(7, dict(review, review_id="55"))
+        self.assertIsNotNone(self.a.fingerprint(t, "head", "me", IDENTITY))
+
+    def test_no_code_writes_the_activity_marker(self):
+        self.assertFalse(hasattr(self.a, "activity_marker"))
+
     def test_real_marker_after_code_block_is_not_a_quoted_example(self):
         t = thread()
         current = self.a.fingerprint(t, "head", "me")
         body_text = "Fix confirmed:\n```python\nassert valid\n```\n\n<!-- cc-review-triage -->"
-        marker = self.a.activity_marker(IDENTITY, current, body_text)
+        marker = activity_marker(self.a, IDENTITY, current, body_text)
         body = "Fix confirmed:\n```python\nassert valid\n```\n\n<!-- cc-review-triage -->\n" + marker
         self.assertIsNotNone(self.a.parse_activity_marker(body))
         for quoted in ("```html\n" + marker + "\n```", "> " + marker,
@@ -561,7 +631,7 @@ class NormalizationCLITests(unittest.TestCase):
     def test_exact_activity_marker_recovers_only_matching_authenticated_reply(self):
         activity = self.a.fingerprint(thread(), "head", "me")
         conversation = thread()
-        marker = self.a.activity_marker(IDENTITY, activity, "Verified.")
+        marker = activity_marker(self.a, IDENTITY, activity, "Verified.")
         reply = {"id": "reply-node", "databaseId": 777, "author": {"login": "me"},
                  "body": "Verified.", "updatedAt": "2026-10-22T00:00:00Z"}
         reply["body"] += "\n\n" + marker
@@ -587,7 +657,7 @@ class NormalizationCLITests(unittest.TestCase):
         reply["author"] = {"login": "me"}
         wrong_activity = dict(activity, head_oid="different-head")
         wrong_activity["activity_key"] = self.a._hash(["me", {k: v for k, v in wrong_activity.items() if k != "activity_key"}])
-        reply["body"] = "Verified.\n\n" + self.a.activity_marker(IDENTITY, wrong_activity, "Verified.")
+        reply["body"] = "Verified.\n\n" + activity_marker(self.a, IDENTITY, wrong_activity, "Verified.")
         conversation["comments"]["totalCount"] = 3
         self.assertNotEqual(activity, self.a.fingerprint(conversation, "head", "me", IDENTITY))
 

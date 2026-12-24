@@ -17,7 +17,7 @@ This file is executed by the "Bulk Mode" hand-off of `commands/review.md` (`BULK
 
 **Fresh context per PR.** Every judgment about a PR runs in a subagent dispatched for that PR alone: the review prep worker, the reviewer, merge, meta-review and report workers, or the triage worker. You never read a PR's code, diff, description, linked issues, threads or comments yourself, so nothing seen in one PR shapes the analysis of the next.
 
-**The user's checkout is never touched.** Every PR is analyzed in `<run dir>/pr-<n>/wt`, a detached worktree. Nothing in this command checks out, stashes, resets or commits in `PROJECT_DIR` itself, and nothing writes outside `.cc-review/bulk/` in it, apart from the shared triage state `.cc-review/.triage-state.json` that bulk triage updates exactly as single-PR triage does (FR-014a).
+**The user's checkout is never touched.** Every PR is analyzed in `<run dir>/pr-<n>/wt`, a detached worktree. Nothing in this command checks out, stashes, resets or commits in `PROJECT_DIR` itself, and nothing writes outside `.cc-review/bulk/` in it. Handled triage threads are kept in the local record of the repository, exactly as single-PR triage does (FR-014a).
 
 ## Showing Text to the User
 
@@ -243,7 +243,7 @@ python3 -B '<core>/scripts/posting_mode.py' recorded --mode <mode> --repo "$OWNE
 
 Print its `header` verbatim as the first line of output, before any other text, warning or question. A non-zero exit stops the run before anything is posted.
 
-The blocks below read the recorded mode with `bulk-state.sh posting-mode` and pass it on; pass it to every worker as `POSTING_MODE`. In marker mode a review ends with one hidden line that names the run and the reviewed range; in marker-free mode it has none. In both modes the local record on this machine keeps what was posted and what it covered. In marker-free mode the header names the markers that thread replies and triage summaries still carry; a later delivery phase removes them.
+The blocks below read the recorded mode with `bulk-state.sh posting-mode` and pass it on; pass it to every worker as `POSTING_MODE`. In marker mode a review ends with one hidden line that names the run and the reviewed range; in marker-free mode it has none. In both modes the local record on this machine keeps what was posted and what it covered. Thread replies and triage summaries carry no hidden line in either mode.
 
 ## Unfinished-Run Check
 
@@ -542,7 +542,7 @@ For a PR with `CHECKOUT ok`, dispatch **one triage worker** subagent (triage dis
 | `--pr` | `N` |
 | `TRIAGE_ROOT` | the worktree path from `CHECKOUT ok` |
 | `TRIAGE_PLAN` | `$PR_DIR/triage-plan.json` |
-| `TRIAGE_STATE_FILE` | `$PROJECT_DIR/.cc-review/.triage-state.json` (the invoking repository's triage state, FR-014a) |
+| `TRIAGE_STATE_FILE` | `$PROJECT_DIR/.cc-review/.triage-state.json` (where earlier versions kept the triage state; read once) |
 | `PROJECT_DIR`, `CORE_DIR` | as in your header line |
 | `--config`, `--profile` | from the run's recorded options, when present |
 
@@ -1208,7 +1208,7 @@ Only an `analyzed` PR without a decision gets actions (FR-020):
 - **Skip**: post nothing; the comment stays open
 - **Approve the rest** (only after the overview above was shown and while every remaining draft is unchanged since): approve this and every later undecided comment of the overview as shown, with the batch block below (`DECISION=approve`)
 
-Record each answer in the plan right away. `DECISION` is `approve`, `edit` or `skip`. The reply text never passes through a shell literal (it quotes an untrusted comment and could contain `$(...)`): for **Approve** the block copies the drafted reply from the plan itself; for **Edit**, first write the user's text with your file-write tool to `$RUN_DIR/pr-<n>/reply-<comment id>.txt` and set `BODY_FILE` to that path; for **Skip** nothing is posted. A body without the `<!-- cc-review-triage -->` signature (an edited reply) gets it appended, so a resumed apply recognizes the posted reply and never posts it twice:
+Record each answer in the plan right away. `DECISION` is `approve`, `edit` or `skip`. The reply text never passes through a shell literal (it quotes an untrusted comment and could contain `$(...)`): for **Approve** the block copies the drafted reply from the plan itself; for **Edit**, first write the user's text with your file-write tool to `$RUN_DIR/pr-<n>/reply-<comment id>.txt` and set `BODY_FILE` to that path; for **Skip** nothing is posted. The body is posted exactly as recorded; the local record keeps a resumed apply from posting it twice:
 
 ```bash
 export CC_REVIEW_CORE_DIR="{CORE_DIR}"; PROJECT_DIR="{PROJECT_DIR}"; RUN_ID="{RUN_ID}"
@@ -1228,9 +1228,7 @@ jq --argjson cid "$CID" --arg d "$DECISION" --rawfile edited "$EDITED" \
      | (if $d == "edit" then $edited
         elif $d == "approve" then (.draft // "")
         else "" end) as $b
-     | .body = (if $b == "" then null
-         elif ($b | contains("<!-- cc-review-triage")) then $b
-         else $b + "\n\n<!-- cc-review-triage -->" end)
+     | .body = (if $b == "" then null else $b end)
    else . end)' \
   "$PLAN" > "$PLAN.tmp" && mv "$PLAN.tmp" "$PLAN"
 [ "$DECISION" = edit ] || rm -f "$EDITED"
@@ -1249,8 +1247,7 @@ for N in $PRS; do
     '.human |= map(if .decision == null then
        if $d == "skip" then .decision = "skip" | .body = null
        elif ((.draft // "") | length) > 0 then .decision = "approve"
-         | .body = (if (.draft | contains("<!-- cc-review-triage")) then .draft
-             else .draft + "\n\n<!-- cc-review-triage -->" end)
+         | .body = .draft
        else . end
      else . end)' \
     "$PLAN" > "$PLAN.tmp" && mv "$PLAN.tmp" "$PLAN"
@@ -1310,7 +1307,10 @@ export CC_REVIEW_CORE_DIR="{CORE_DIR}"; PROJECT_DIR="{PROJECT_DIR}"; RUN_ID="{RU
 S="$CC_REVIEW_CORE_DIR/scripts"; RUN_DIR="$PROJECT_DIR/.cc-review/bulk/$RUN_ID"; cd "$PROJECT_DIR" || exit 1
 N="{N}"
 export TRIAGE_STATE_FILE="$PROJECT_DIR/.cc-review/.triage-state.json"
-OUT=$("$S/bulk-apply.sh" triage "$RUN_ID" "$N" 2>"$RUN_DIR/pr-$N/apply.err"); RC=$?
+# The user's answers to UNSETTLED lines, for example "102=posted 103=retry"
+set --
+for A in $(printf '%s' "${EARLIER_ATTEMPTS:-}"); do set -- "$@" --earlier-attempt "$A"; done
+OUT=$("$S/bulk-apply.sh" triage "$RUN_ID" "$N" "$@" 2>"$RUN_DIR/pr-$N/apply.err"); RC=$?
 echo "APPLY rc=$RC $OUT"
 [ "$RC" -eq 0 ] || tail -n 1 "$RUN_DIR/pr-$N/apply.err"
 STATUS=$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" .status)
@@ -1320,7 +1320,7 @@ if [ "$RC" -ne 0 ] && [ "$RC" -ne 75 ] && [ "$STATUS" = applying ]; then
   STATUS=partially-applied
 fi
 case "$STATUS" in
-  actioned|stale|cannot-push)
+  actioned|stale|cannot-push|withheld)
     "$S/pr-worktree.sh" remove "$RUN_DIR/pr-$N/wt" && "$S/bulk-state.sh" pr-set "$RUN_ID" "$N" '.worktree=null' >/dev/null ;;
 esac
 echo "STATUS=$STATUS PUSHED=$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" '.actions.pushed_sha // "none"')"
@@ -1330,6 +1330,7 @@ The script itself records every sub-action (push, each reply, each resolution) a
 - `REFUSED approval` (deferred mode): the PR has no approval of its current plan; nothing was pushed or posted. Run the [Approve Pass](#triage-approve-pass) for this PR (show the preview, ask, record), then run this block again only after **Approve**.
 - `ACTIONED ...`: done. When it pushed, tell the user that their local branch of this PR (if they have one) is now behind the remote, and that CI was not checked (the summary suggests `/triage --pr <n>` for CI repair).
 - Permission-denied reviewer resolutions are recorded as terminal skips, reported with the threads still open, and do not keep the run unfinished. `ACTIONED` may include these skips; the summary links any posted PR notification. Legacy plans never acquire an unapproved comment during resume.
+- `UNSETTLED <key> <started_at>` (one line each before the result; `<key>` is a comment id, or `summary`): an earlier attempt may already have posted this reply or summary, but no matching comment was found. It was not posted, and its thread stays open. Deferred mode (`PARTIAL unsettled=<n>`): ask one single-select question per line: "An earlier attempt to reply to <link of the comment> at <started_at> may have gone through, but no matching reply was found. What should happen?" with **It is already there, do not post** (`<key>=posted`) and **Post it now** (`<key>=retry`), then run the block again with all answers in `EARLIER_ATTEMPTS`. Never answer on the user's behalf; without an answer the PR stays `partially-applied`. Unattended mode never asks: `WITHHELD unsettled=<n>` sets the PR to `withheld`, and the summary lists it under "Needs attention".
 - `PARTIAL ...` (some replies, summaries or resolutions failed transiently), or a push or thread-read error: the PR is `partially-applied` and keeps its worktree; a resume retries only what is missing.
 - `STALE` (the branch moved before the push, so nothing was pushed or posted; or it moved right after the push, so the fixes are pushed but no reply was posted) or `DENIED ...` (no push permission, for example a fork; the fixes are not pushed, the replies that do not depend on them are posted, and the PR is `cannot-push`): go to the next PR.
 - `rc=75`: pause the run as in Rate Limits (the PR stays `applying`, so a resume applies it).
@@ -1440,6 +1441,6 @@ Tell the user how many PRs were left for a later run (`OK not-analyzed=<n>`). Wh
 
 **4. Continue.** Tell the user in one line how many PRs are analyzed again, wait for a decision, and are applied. Then run the normal flow from [Analysis Loop](#analysis-loop) on: the analysis loop handles the `reanalyze` PRs (they are `pending` now), the [Pre-Decision Refresh](#pre-decision-refresh) and [Decision Step](#decision-step) cover the undecided analyzed PRs (only undecided PRs are offered; actioned PRs are never decided again), and [Apply](#apply) takes the `apply` list together with the new decisions. Skip each part that has nothing to do.
 
-**Nothing is done twice (FR-028).** Every completed sub-action has its id in the state and is skipped: `bulk-apply.sh` skips recorded pushes, replies and resolutions, and the posting step is skipped when `review_id` is recorded. Thread actions without a review have no `review_id`: once they are all done, `.actions.thread_actions_done` is recorded and the Prepare, Approve and Post passes skip the PR; a Post pass interrupted during them runs the check again and performs only the replies, resolutions and PR comments not yet recorded. A continuation reply or PR conversation comment (Follow-up Continuity, `review.md` 7.5l2) is recorded the moment it is posted (`reply`, or `pr_comment <source_id> <comment id>`), and its block first looks for its continuation marker (`<!-- cc-review-continuation:v1 <run marker> <source_id> -->`) in the thread or the PR conversation, so a comment that was posted before the record was written is found (`FOUND`) instead of posted again. Before posting a review that is not recorded, `post-review.sh` looks for this run's marker on the PR and reports that review instead (`FOUND`); `bulk-apply.sh marker` does the same for the marker, and `bulk-apply.sh triage` records a reply this run already posted (a reply by the user with `<!-- cc-review-triage`, created since the run started) instead of posting it again. A fix push already recorded (`.actions.pushed_sha`) skips the fix rounds.
+**Nothing is done twice (FR-028).** Every completed sub-action has its id in the state and is skipped: `bulk-apply.sh` skips recorded pushes, replies and resolutions, and the posting step is skipped when `review_id` is recorded. Thread actions without a review have no `review_id`: once they are all done, `.actions.thread_actions_done` is recorded and the Prepare, Approve and Post passes skip the PR; a Post pass interrupted during them runs the check again and performs only the replies, resolutions and PR comments not yet recorded. A continuation reply or PR conversation comment (Follow-up Continuity, `review.md` 7.5l2) is recorded the moment it is posted (`reply`, or `pr_comment <source_id> <comment id>`), and its block first asks the local record and looks for its text in the thread or the PR conversation, so a comment that was posted before the record was written is found (`FOUND`) instead of posted again. Before posting a review that is not recorded, `post-review.sh` asks the local record, looks for this run's review on the PR and reports that review instead (`FOUND`); `bulk-apply.sh marker` does the same for the no-findings review, and `bulk-apply.sh triage` for every reply and summary. A fix push already recorded (`.actions.pushed_sha`) skips the fix rounds.
 
 **Drafts and approvals survive a resume (FR-019, FR-019a).** The drafting worker reuses `$PR_DIR/post` when its `draft.json` inputs key (expected head, findings to post, run facts) is unchanged, so the fingerprint of an approved draft stays the same; it drafts again only when the draft is missing or its inputs changed. The Approve pass skips a PR whose recorded `.approval.fingerprint` equals `.draft.fingerprint` and asks again when the draft changed since approval, and the Post pass posts only such a matching approval. Triage approvals work the same way: `.approval.fingerprint` hashes the whole `triage-plan.json` (`triage_preview.py fingerprint`), the triage Approve Pass skips a PR whose plan is unchanged since approval, and `bulk-apply.sh triage` acts only on such a matching approval.

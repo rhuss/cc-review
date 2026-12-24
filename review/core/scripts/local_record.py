@@ -4,8 +4,8 @@
 Path: ${XDG_STATE_HOME:-~/.local/state}/cc-review/records/<host>/<owner>/<name>/<login>.json
 (CC_REVIEW_RECORD_FILE overrides the full path, for tests). Directories are 0700,
 the file is 0600, and nothing is pruned: the record stays until the user deletes it.
-It keeps attempts in progress, posted items, assessments and reviews. A damaged or unreadable file is treated as missing
-with a warning, and the next write moves it to <file>.damaged-<UTC timestamp>.
+It keeps attempts in progress, posted items, assessments, reviews, triaged threads and
+triage summaries. A damaged or unreadable file is treated as missing with a warning, and the next write moves it to <file>.damaged-<UTC timestamp>.
 
 Every write takes flock on <file>.lock for one read-modify-write and replaces the
 file atomically (mkstemp, fsync, os.replace, fsync of the directory), the same
@@ -23,6 +23,15 @@ Usage: local_record.py <subcommand> --repo owner/name --user <login> [--host git
   claim  <the options of begin> [--comments-file F] [--earlier-attempt posted|retry] [--check]
   put-review --pr N --review-file F
   latest-review --pr N
+  thread-state --pr N [--import-file F]
+  put-thread --pr N --root ID [--action A] [--reply-id ID]... [--handled-at T] [--resolved] [--import-file F]
+  settle-threads --pr N --threads-file F
+  answer-thread --pr N --root ID --answer posted|retry
+  summary --pr N
+  put-summary --pr N --summary-key K --comment-id ID [--posted-at T]
+
+--import-file names the .cc-review/.triage-state.json of a checkout, where earlier versions
+kept the handled threads; it is read once and never written.
 
 Every subcommand prints one JSON line; a damaged record adds a "warning" to it.
 
@@ -60,6 +69,8 @@ SURFACES = ('issue-comment', 'pr-comment', 'discussion-comment', 'review', 'thre
 MODES = ('marker-free', 'markers')
 OID_PATTERN = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
 KEY_PATTERN = re.compile(r'[0-9a-f]{64}')
+ID_PATTERN = re.compile(r'[1-9][0-9]*')
+USER_CONFIRMED = 'user-confirmed'   # the user said that the reply exists; its id is unknown.
 RUN_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,255}')
 REVIEW_FIELDS = ('review_id', 'run_id', 'root_run_id', 'parent_run_id', 'base_oid', 'head_oid',
                  'coverage_key', 'complete', 'submitted_at', 'mode')
@@ -175,6 +186,55 @@ def comment_rows(nodes):
     return rows
 
 
+def same_body(body, digest):
+    """True when body is the text whose hash a post or attempt recorded."""
+    return isinstance(body, str) and _hash(normalize(body)) == digest
+
+
+def _pr_number(pr):
+    number = str(pr)
+    if not ID_PATTERN.fullmatch(number):
+        raise RecordError('pr must be a positive integer.')
+    return number
+
+
+def _section(state, name, number):
+    """One pull request's part of a section that an older record may not have."""
+    section = state.get(name)
+    value = section.get(number) if isinstance(section, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _thread_state(state, number):
+    """Handled threads by root comment id: the recorded entries, plus triage replies that were
+    posted but whose thread entry was never written (an interruption between the two)."""
+    threads = {}
+    for root, entry in _section(state, 'threads', number).items():
+        if isinstance(entry, dict) and _parse_time(entry.get('handled_at')) and isinstance(entry.get('reply_ids'), list):
+            threads[root] = dict(entry, reply_ids=list(entry['reply_ids']))
+    for post in state['posts'].values():
+        root = post.get('target')
+        if (post.get('item') != 'pr/' + number or post.get('surface') != 'thread-reply'
+                or post.get('command') != 'triage' or not _matches(ID_PATTERN, root)):
+            continue
+        posted_at = next((t for t in (post.get('posted_at'), post.get('started_at')) if _parse_time(t)), None)
+        if posted_at is None:
+            continue
+        reply = _reply_id(post.get('post_id'))
+        entry = threads.get(root)
+        if entry is None:
+            threads[root] = {'handled_at': posted_at, 'action': 'replied', 'reply_ids': [reply], 'resolved': False}
+        elif reply not in entry['reply_ids']:
+            entry['reply_ids'].append(reply)
+            entry['handled_at'] = max(entry['handled_at'], posted_at, key=_parse_time)
+    return threads
+
+
+def _reply_id(value):
+    text = str(value)
+    return USER_CONFIRMED if text.startswith(USER_CONFIRMED) else text
+
+
 def _hash(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
@@ -263,7 +323,8 @@ class Record:
     def _empty(self):
         state = {'schema_version': SCHEMA_VERSION, 'host': self.host,
                  'repository': self.repository, 'user': self.user,
-                 'attempts': {}, 'posts': {}, 'assessments': {}, 'reviews': {}}
+                 'attempts': {}, 'posts': {}, 'assessments': {}, 'reviews': {},
+                 'threads': {}, 'summaries': {}}
         return state
 
     def _valid(self, state):
@@ -628,6 +689,154 @@ class Record:
         """The most recently submitted recorded review of a pull request, or None."""
         return max(self.reviews(pr), key=lambda review: _parse_time(review['submitted_at']), default=None)
 
+    # ------------------------------------------------------------------ triaged threads
+
+    def thread_state(self, pr):
+        """The handled threads of a pull request: {root comment id: {handled_at, action, reply_ids, resolved}}."""
+        return _thread_state(self._state, _pr_number(pr))
+
+    def put_thread(self, pr, root_id, *, handled_at=None, action=None, reply_ids=(), resolved=None):
+        """Record what triage did with one thread. Reply ids add up; None keeps the earlier value,
+        so a resolution can only be recorded for a thread that has an entry."""
+        number, root = _pr_number(pr), str(root_id)
+        replies = [_reply_id(value) for value in reply_ids]
+        if not ID_PATTERN.fullmatch(root):
+            raise RecordError('the root comment id must be a positive integer.')
+        if handled_at is not None and _parse_time(handled_at) is None:
+            raise RecordError('handled_at must be an RFC 3339 time.')
+        if action is not None and (not isinstance(action, str) or not action):
+            raise RecordError('action must be a nonempty string.')
+        if any(reply != USER_CONFIRMED and not ID_PATTERN.fullmatch(reply) for reply in replies):
+            raise RecordError('reply ids must be positive integers.')
+        if resolved is not None and type(resolved) is not bool:
+            raise RecordError('resolved must be true or false.')
+
+        def change(state):
+            entry = _thread_state(state, number).get(root)
+            if entry is None and action is None:
+                raise RecordError('thread ' + root + ' has no recorded reply.')
+            entry = entry or {'reply_ids': [], 'resolved': False}
+            if action is not None:
+                entry.update(action=action, handled_at=handled_at or _iso(_now()))
+            entry['reply_ids'] += [reply for reply in replies if reply not in entry['reply_ids']]
+            if resolved is not None:
+                entry['resolved'] = resolved
+            if not isinstance(state.get('threads'), dict):
+                state['threads'] = {}
+            state['threads'][number] = dict(_section(state, 'threads', number), **{root: entry})
+            return dict(entry)
+
+        return self._mutate(change)
+
+    def settle_threads(self, pr, threads):
+        """Look for interrupted triage replies in the fetched threads of a pull request.
+        Returns {settled: [{root, post_id}], unsettled: [{root, started_at}]}."""
+        if not isinstance(threads, list):
+            raise RecordError('threads must be a JSON array.')
+        rows = {}
+        for thread in threads:
+            nodes = ((thread or {}).get('comments') or {}).get('nodes') or []
+            if nodes:
+                rows[str((nodes[0] or {}).get('databaseId'))] = comment_rows(nodes)
+        result = {'settled': [], 'unsettled': []}
+        for attempt in self.open_attempts('pr/' + _pr_number(pr), 'thread-reply'):
+            if attempt.get('command') != 'triage':
+                continue
+            post = self.settle(attempt, rows.get(attempt.get('target'), []))
+            if post is None:
+                result['unsettled'].append({'root': attempt.get('target'), 'started_at': attempt.get('started_at')})
+            else:
+                result['settled'].append({'root': attempt.get('target'), 'post_id': post['post_id']})
+        return result
+
+    def answer_thread(self, pr, root_id, answer):
+        """The user's answer about the interrupted replies to a thread: posted or retry."""
+        found = [a for a in self.open_attempts('pr/' + _pr_number(pr), 'thread-reply')
+                 if a.get('target') == str(root_id) and a.get('command') == 'triage']
+        if not found:
+            raise RecordError('thread ' + str(root_id) + ' has no open attempt.')
+        for attempt in found:
+            if answer == 'posted':
+                self.settle_by_user(attempt)
+            else:
+                self.abandon(attempt)
+        return {'answered': len(found)}
+
+    def thread_replies(self, pr, root_id):
+        """The user's own recorded replies in a thread: {comment id: hash of the posted text, or None}."""
+        number, root = _pr_number(pr), str(root_id)
+        entry = _section(self._state, 'threads', number).get(root)
+        found = {reply: None for reply in (entry.get('reply_ids') or [])} if isinstance(entry, dict) else {}
+        for post in self._state['posts'].values():
+            if (post.get('item') == 'pr/' + number and post.get('surface') == 'thread-reply'
+                    and post.get('target') == root):
+                found[str(post.get('post_id'))] = post.get('body_sha256')
+        return {reply: digest for reply, digest in found.items() if ID_PATTERN.fullmatch(str(reply))}
+
+    def import_triage_state(self, path):
+        """Take over the handled threads of a checkout's .triage-state.json, once per file.
+        Entries the record already has win. Returns True when the file was imported now."""
+        path = Path(os.path.abspath(path))
+        if str(path) in (self._state.get('triage_imports') or []) or not path.exists():
+            return False
+        value = _read_json(path)
+        if not isinstance(value, dict):
+            raise RecordError('cannot read ' + str(path) + ': not a triage state file')
+        found = {}
+        for number, entry in value.items():
+            comments = entry.get('comments') if isinstance(entry, dict) else None
+            for root, old in (comments.items() if isinstance(comments, dict) else ()):
+                if (ID_PATTERN.fullmatch(number) and ID_PATTERN.fullmatch(root) and isinstance(old, dict)
+                        and _parse_time(old.get('handledAt')) and old.get('action')):
+                    reply = str(old.get('ourReplyId') or '')
+                    found.setdefault(number, {})[root] = {
+                        'handled_at': old['handledAt'], 'action': str(old['action']),
+                        'reply_ids': [reply] if ID_PATTERN.fullmatch(reply) else [], 'resolved': False}
+
+        def change(state):
+            if not isinstance(state.get('threads'), dict):
+                state['threads'] = {}
+            for number, threads in found.items():
+                state['threads'][number] = dict(threads, **_section(state, 'threads', number))
+            imports = state.get('triage_imports')
+            state['triage_imports'] = (imports if isinstance(imports, list) else []) + [str(path)]
+            return True
+
+        return self._mutate(change)
+
+    # ------------------------------------------------------------------ triage summaries
+
+    def summary(self, pr):
+        """The recorded triage summary comment of a pull request, or None."""
+        entry = _section(self._state, 'summaries', _pr_number(pr))
+        return dict(entry) or None
+
+    def put_summary(self, pr, *, summary_key, comment_id, posted_at=None):
+        number = _pr_number(pr)
+        if not _matches(KEY_PATTERN, summary_key) or not ID_PATTERN.fullmatch(str(comment_id)):
+            raise RecordError('a summary needs its SHA-256 key and a positive comment id.')
+        entry = {'summary_key': summary_key, 'comment_id': str(comment_id), 'posted_at': posted_at or _iso(_now())}
+
+        def change(state):
+            if not isinstance(state.get('summaries'), dict):
+                state['summaries'] = {}
+            state['summaries'][number] = entry
+            return dict(entry)
+
+        return self._mutate(change)
+
+    def find_post(self, item, surface, target, comments):
+        """The post for this target, from the record or from an attempt that the comments settle;
+        None when neither shows one."""
+        for post in self._state['posts'].values():
+            if (post.get('item'), post.get('surface'), post.get('target')) == (item, surface, target):
+                return dict(post)
+        for attempt in self.open_attempts(item, surface):
+            post = self.settle(attempt, comments) if attempt.get('target') == target else None
+            if post is not None:
+                return post
+        return None
+
     # ------------------------------------------------------------------ assessments
 
     def put_assessment(self, number, assessment, *, label, fingerprint, comment_url,
@@ -699,7 +908,26 @@ def _run(record, args):
         return {'attempts': record.open_attempts(args.item, args.surface)}
     if args.subcommand == 'put-review':
         return record.put_review(args.pr, _read_json(args.review_file))
-    return {'review': record.latest_review(args.pr)}
+    if args.subcommand == 'latest-review':
+        return {'review': record.latest_review(args.pr)}
+    if args.subcommand == 'summary':
+        return {'summary': record.summary(args.pr)}
+    if args.subcommand == 'put-summary':
+        return record.put_summary(args.pr, summary_key=args.summary_key, comment_id=args.comment_id,
+                                  posted_at=args.posted_at)
+    if args.subcommand == 'settle-threads':
+        return record.settle_threads(args.pr, _read_json(args.threads_file))
+    if args.subcommand == 'answer-thread':
+        return record.answer_thread(args.pr, args.root, args.answer)
+    if args.import_file:
+        try:
+            record.import_triage_state(args.import_file)
+        except RecordError as error:   # the replies on GitHub still show what was answered
+            print('Warning: ' + str(error), file=sys.stderr)
+    if args.subcommand == 'thread-state':
+        return {'threads': record.thread_state(args.pr)}
+    return record.put_thread(args.pr, args.root, handled_at=args.handled_at, action=args.action,
+                             reply_ids=args.reply_id, resolved=True if args.resolved else None)
 
 
 def _parser():
@@ -747,6 +975,31 @@ def _parser():
     p.add_argument('--review-file', required=True)
     p = add('latest-review', 'the most recent recorded review of a pull request')
     p.add_argument('--pr', required=True)
+    p = add('thread-state', 'the triaged threads of a pull request')
+    p.add_argument('--pr', required=True)
+    p.add_argument('--import-file')
+    p = add('put-thread', 'record what triage did with a thread')
+    p.add_argument('--pr', required=True)
+    p.add_argument('--root', required=True)
+    p.add_argument('--action')
+    p.add_argument('--reply-id', action='append', default=[])
+    p.add_argument('--handled-at')
+    p.add_argument('--resolved', action='store_true')
+    p.add_argument('--import-file')
+    p = add('settle-threads', 'look for interrupted triage replies among fetched threads')
+    p.add_argument('--pr', required=True)
+    p.add_argument('--threads-file', required=True)
+    p = add('answer-thread', "the user's answer about an interrupted triage reply")
+    p.add_argument('--pr', required=True)
+    p.add_argument('--root', required=True)
+    p.add_argument('--answer', required=True, choices=('posted', 'retry'))
+    p = add('summary', 'the triage summary comment of a pull request')
+    p.add_argument('--pr', required=True)
+    p = add('put-summary', 'record a posted triage summary comment')
+    p.add_argument('--pr', required=True)
+    p.add_argument('--summary-key', required=True)
+    p.add_argument('--comment-id', required=True)
+    p.add_argument('--posted-at')
     return parser
 
 
