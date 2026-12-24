@@ -234,7 +234,7 @@ It prints one JSON line with `mode`, `source`, `still_posts`, `warnings` and `he
 
 Record the effective mode in `RECORDED_OPTIONS`: append `--markers` when the resolved mode is `markers`, otherwise `--no-markers`, so a resumed run reuses it.
 
-**Resuming a run** (the unfinished-run check below found the run to continue, or the user chose **Resume it**): read the recorded posting mode from the run's `options` (`--markers` present: `markers`; `--no-markers`: `marker-free`) and print the recorded header instead, before `Resuming run <id>.`:
+**Resuming a run** (the unfinished-run check below found the run to continue, or the user chose **Resume it**): read the recorded posting mode from the run's `options` (`--markers` present: `markers`; `--no-markers`: `marker-free`; neither, a run from before posting modes: `markers`; `bulk-state.sh posting-mode <run-id>` prints it) and print the recorded header instead, before `Resuming run <id>.`:
 
 ~~~bash
 # Substitute the absolute core path; <mode> is the recorded mode of the resumed run.
@@ -243,7 +243,7 @@ python3 -B '<core>/scripts/posting_mode.py' recorded --mode <mode> --repo "$OWNE
 
 Print its `header` verbatim as the first line of output, before any other text, warning or question. A non-zero exit stops the run before anything is posted.
 
-In marker-free mode the header names the markers this command still posts; a later delivery phase removes them. Nothing else in this command changes with the mode.
+The blocks below read the recorded mode with `bulk-state.sh posting-mode` and pass it on; pass it to every worker as `POSTING_MODE`. In marker mode a review ends with one hidden line that names the run and the reviewed range; in marker-free mode it has none. In both modes the local record on this machine keeps what was posted and what it covered. In marker-free mode the header names the markers that thread replies and triage summaries still carry; a later delivery phase removes them.
 
 ## Unfinished-Run Check
 
@@ -715,7 +715,8 @@ for N in $(jq -r '.prs[] | select(.status == "applying" and .draft != null and .
   # The check covers the review and the thread-action text; a draft of thread
   # actions alone (review.md 7.5h) has no payload, its check covers the text only
   python3 -B "$S/review_draft.py" lint --draft "$D" --facts "$RUN_DIR/pr-$N/facts.json" \
-    --expected-head "$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" .expected_head)" --run-marker "$RUN_ID/pr-$N" >/dev/null 2>&1
+    --expected-head "$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" .expected_head)" --run-marker "$RUN_ID/pr-$N" \
+    --mode "$("$S/bulk-state.sh" posting-mode "$RUN_ID")" >/dev/null 2>&1
   if [ ! -f "$D/payload.json" ] && ! { [ "$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" '.draft.thread_actions_only == true')" = true ] \
       && jq -e 'type == "array" and length > 0' "$D/thread-actions.json" >/dev/null 2>&1; }; then
     REASON="the draft holds neither a review nor thread actions"
@@ -937,7 +938,8 @@ S="$CC_REVIEW_CORE_DIR/scripts"; RUN_DIR="$PROJECT_DIR/.cc-review/bulk/$RUN_ID";
 N="{N}"; D="$RUN_DIR/pr-$N/post"
 # A draft of thread actions alone has no payload.json: the check covers the thread-action text
 python3 -B "$S/review_draft.py" lint --draft "$D" --facts "$RUN_DIR/pr-$N/facts.json" \
-  --expected-head "$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" .expected_head)" --run-marker "$RUN_ID/pr-$N"
+  --expected-head "$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" .expected_head)" --run-marker "$RUN_ID/pr-$N" \
+  --mode "$("$S/bulk-state.sh" posting-mode "$RUN_ID")"
 python3 -B "$S/review_draft.py" preview --draft "$D" || exit 1
 ```
 
@@ -962,13 +964,15 @@ export CC_REVIEW_CORE_DIR="{CORE_DIR}"; PROJECT_DIR="{PROJECT_DIR}"; RUN_ID="{RU
 S="$CC_REVIEW_CORE_DIR/scripts"; RUN_DIR="$PROJECT_DIR/.cc-review/bulk/$RUN_ID"; cd "$PROJECT_DIR" || exit 1
 N="{N}"; D="$RUN_DIR/pr-$N/post"; T="$S/review_draft.py"
 KEY=$(jq -r '.inputs_key' "$D/draft.json")
+MODE=$("$S/bulk-state.sh" posting-mode "$RUN_ID") || exit 1
 MARKER="$RUN_ID/pr-$N"; HEAD=$("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" .expected_head)
 if [ -f "$D/payload.json" ]; then
   # assemble keeps the inline comment limit recorded in draft.json
-  python3 -B "$T" assemble --slots "$D/slots.json" --facts "$RUN_DIR/pr-$N/facts.json" --out "$D" --inputs-key "$KEY" >/dev/null || exit 1
+  python3 -B "$T" assemble --slots "$D/slots.json" --facts "$RUN_DIR/pr-$N/facts.json" --out "$D" --inputs-key "$KEY" \
+    --mode "$MODE" --completion "$RUN_DIR/pr-$N/scope/completion.json" >/dev/null || exit 1
 fi
 # The check covers the review (when there is one) and the thread-action text
-python3 -B "$T" lint --draft "$D" --facts "$RUN_DIR/pr-$N/facts.json" --expected-head "$HEAD" --run-marker "$MARKER"
+python3 -B "$T" lint --draft "$D" --facts "$RUN_DIR/pr-$N/facts.json" --expected-head "$HEAD" --run-marker "$MARKER" --mode "$MODE"
 python3 -B "$T" preview --draft "$D" >/dev/null
 FP=$(python3 -B "$T" fingerprint --draft "$D") "$S/bulk-state.sh" pr-set "$RUN_ID" "$N" '.draft.fingerprint=env.FP' >/dev/null
 ```
@@ -982,7 +986,7 @@ FP=$(python3 -B "$T" fingerprint --draft "$D") "$S/bulk-state.sh" pr-set "$RUN_I
 
 A PR with status `applying`, a decision that contains `post` and an already recorded `.actions.review_id` was posted by an interrupted run: do not post it again; dispatch only the seeding and thread-action subagent described under `POSTED` below (it skips the replies and resolutions already recorded in `.actions`), then continue to Done.
 
-For each PR in state order with status `applying`, a decision that contains `post`, a review draft (`.draft.thread_actions_only` is not true; thread actions alone follow below) and no recorded `.actions.review_id`, only when `.approval.answer` is `approved` (or `policy`, unattended) and `.approval.fingerprint` equals `.draft.fingerprint`: run the generic head check immediately before the post, then post the approved draft. `post-review.sh` checks the fingerprint, the pinned commit, the live head (briefly retried after a push by this run, `JUST_PUSHED`), this run's marker, the Follow-up Continuity history and the conversation since analysis, and only then posts `payload.json` byte for byte:
+For each PR in state order with status `applying`, a decision that contains `post`, a review draft (`.draft.thread_actions_only` is not true; thread actions alone follow below) and no recorded `.actions.review_id`, only when `.approval.answer` is `approved` (or `policy`, unattended) and `.approval.fingerprint` equals `.draft.fingerprint`: run the generic head check immediately before the post, then post the approved draft. `post-review.sh` checks the fingerprint, the pinned commit, the live head (briefly retried after a push by this run, `JUST_PUSHED`), that this review is not on the PR yet, the Follow-up Continuity history and the conversation since analysis, and only then posts `payload.json` byte for byte:
 
 ```bash
 export CC_REVIEW_CORE_DIR="{CORE_DIR}"; PROJECT_DIR="{PROJECT_DIR}"; RUN_ID="{RUN_ID}"
@@ -998,7 +1002,9 @@ resolve_config_init --config "${CONFIG_FLAG:--}" --profile "${PROFILE_FLAG:--}" 
 set -- --draft "$PR_DIR/post" --owner "$(jq -r '.repo.owner' "$RUN_DIR/state.json")" \
   --repo "$(jq -r '.repo.name' "$RUN_DIR/state.json")" --pr "$N" --user "$(jq -r '.gh_user' "$RUN_DIR/state.json")" \
   --expected-head "$(get .expected_head)" --run-marker "$RUN_ID/pr-$N" --scope "$PR_DIR/scope" \
-  --approved-fingerprint "$(get .approval.fingerprint)"
+  --approved-fingerprint "$(get .approval.fingerprint)" --mode "$("$S/bulk-state.sh" posting-mode "$RUN_ID")"
+# The user's answer to an UNSETTLED result: posted or retry
+[ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
 [ -f "$PR_DIR/scope/history.json" ] && set -- "$@" --history "$PR_DIR/scope/history.json"
 # JUST_PUSHED: this run pushed fix commits, so GitHub may lag behind the push
 [ -n "$(get '.actions.pushed_sha // ""')" ] && set -- "$@" --just-pushed
@@ -1012,7 +1018,7 @@ echo "POST rc=$RC $OUT"
 ```
 
 Map the result to the state:
-- `POSTED <id> <url>` or `FOUND <id>` (this run's review was already on the PR): `"$S/bulk-state.sh" record "$RUN_ID" "$N" review_id <id>` and show the review link to the user. Then dispatch one subagent for the PR that seeds the reviewer activity for the posted inline comments (the seeding paragraph of `review.md` 7.5l) and, only when `$PR_DIR/post/thread-actions.json` is not empty, performs the approved thread actions of `review.md` 7.5l2: the resolutions, the continuation replies in existing threads and the PR conversation comments (its continuation and PR comment blocks, with `DRAFT_DIR="$PR_DIR/post"` and `RUN_MARKER="$RUN_ID/pr-$N"`). It records each completed action the moment it completes, with `bulk-state.sh record` (`reply` for a resolution or continuation reply, `resolved` for a resolution, `pr_comment <source_id> <comment id>` for a PR conversation comment), skips the entries already recorded in `.actions`, and returns `STATUS ok replies=<n> resolved=<n> pr_comments=<n>` (a failure there leaves the PR `partially-applied`). Then continue to Done. Immediately before each reply, each resolution and each PR comment, that subagent runs the check below (`post-review.sh --check-only`: the recorded approval fingerprint, the live head and the conversation since analysis, without posting). Only `OK` lets the action go ahead; with any other result it performs no further thread action for the PR and returns `STATUS failed reason=thread-check: <result line>`. The coordinator maps that result line (FR-024); the review is already on the PR (`.actions.review_id` is recorded) in every case:
+- `POSTED <id> <url>` or `FOUND <id>` (this review was already on the PR): `"$S/bulk-state.sh" record "$RUN_ID" "$N" review_id <id>` and show the review link to the user. Then dispatch one subagent for the PR that seeds the reviewer activity for the posted inline comments (the seeding paragraph of `review.md` 7.5l) and, only when `$PR_DIR/post/thread-actions.json` is not empty, performs the approved thread actions of `review.md` 7.5l2: the resolutions, the continuation replies in existing threads and the PR conversation comments (its continuation and PR comment blocks, with `DRAFT_DIR="$PR_DIR/post"`, `RUN_MARKER="$RUN_ID/pr-$N"` and `POSTING_MODE`). It records each completed action the moment it completes, with `bulk-state.sh record` (`reply` for a resolution or continuation reply, `resolved` for a resolution, `pr_comment <source_id> <comment id>` for a PR conversation comment), skips the entries already recorded in `.actions`, and returns `STATUS ok replies=<n> resolved=<n> pr_comments=<n>` (a failure there leaves the PR `partially-applied`). Then continue to Done. Immediately before each reply, each resolution and each PR comment, that subagent runs the check below (`post-review.sh --check-only`: the recorded approval fingerprint, the live head and the conversation since analysis, without posting). Only `OK` lets the action go ahead; with any other result it performs no further thread action for the PR and returns `STATUS failed reason=thread-check: <result line>`. The coordinator maps that result line (FR-024); the review is already on the PR (`.actions.review_id` is recorded) in every case:
   - `CHANGED <hash> <reason>`, deferred mode: show the reason and ask **Post anyway** (dispatch the thread-action subagent again with `ACCEPT_CHANGES=<hash>`; it skips the replies, resolutions and PR comments already recorded in `.actions`, and a further change is reported again), **Skip** (status `actioned` with the reason `review posted, thread replies skipped`), or **Re-run later** (status `stale` with the reason `review posted, thread replies need a re-run: <reason>`; the next run selects the PR again). Never set `partially-applied` for a `CHANGED` result in deferred mode.
   - `CHANGED <hash> <reason>`, unattended mode: set `withheld` with the reason `conversation changed: <reason>`; the summary lists the PR under "Needs attention" as `review posted, thread replies withheld: <reason>`, not as a withheld review.
   - Any other result line (`STALE ...`, `REFUSED ...`, `FAILED ...`): set `partially-applied` with the reason `thread-check: <result line>`. `rc=75`: pause as in Rate Limits.
@@ -1065,6 +1071,8 @@ echo "CHECK rc=$RC $CHECK"
 ```
 
 Pass the subagent the same `ACCEPT_CHANGES` value the post used, so a change the user accepted with **Post anyway** does not stop the thread actions.
+- `UNSETTLED <started_at>`: an earlier attempt of this review may have gone through, but no matching review was found; nothing was posted. Deferred mode: ask one single-select question, "An earlier attempt to post this review on <PR link> at <started_at> may have gone through, but no matching review was found. What should happen?", with the options **It is already there, do not post** (run the block again with `EARLIER_ATTEMPT=posted`) and **Post it now** (run it again with `EARLIER_ATTEMPT=retry`); never answer it on the user's behalf. Unattended mode: never ask and never post; set `withheld` with the reason `an earlier attempt at <started_at> may have posted this review; check the PR`.
+- `CONFIRMED <started_at>`: the user said that the review is on the PR. There is no review id to record; do not post again (the local record answers `CONFIRMED` again on a resume). Dispatch the thread-action subagent as under `POSTED`, without the seeding, then continue to Done with the reason `review already on the PR, its link is unknown`.
 - `STALE head`, `STALE closed` or `STALE commit`: set `stale` with `stale, re-run needed: the PR head moved; review not posted`.
 - `CHANGED <hash> <reason>`: the conversation or the history changed since analysis. Deferred mode: show the reason and ask **Post anyway** (run the block again with `ACCEPT_CHANGES=<hash>`; a further change is reported again), **Skip** (status `skipped`, or `actioned` with the reason `fixes pushed, review not posted` when this run pushed fixes, as in the Approve pass), or **Re-run later** (status `stale` with the reason `review not posted, conversation changed; re-run needed: <reason>`; the next run selects the PR again). Unattended mode: set `withheld` with the reason `conversation changed: <reason>`, as the [Unattended Policy](#unattended-policy) says. Record the choice with the block below (`{CHOICE}` is `skip`, `rerun` or `withhold`); it reads the `CHANGED` line from `$PR_DIR/post-result.txt` (the Post block wrote it), or, for thread actions without a review, from `$PR_DIR/thread-check.txt`, so the reason is never pasted into the command:
 
@@ -1102,7 +1110,7 @@ fi
 echo "POST CHANGED #$N $PR_STATUS: $REASON"
 ```
 - `REFUSED fingerprint`: the draft changed after the approval. Deferred mode: show the current preview again and ask as in the Approve pass; post only after a new approval. Unattended mode: never ask; set `withheld` with the reason `the draft changed after the policy check`.
-- `REFUSED payload`: the draft is not a plain comment or request for changes, or lacks this run's marker line; nothing was posted. Set `withheld` with the reason `the draft payload is not postable` (both modes) and tell the user in deferred mode.
+- `REFUSED payload`: the draft is not a plain comment or request for changes, lacks this run's review line in marker mode, or has one in marker-free mode; nothing was posted. Set `withheld` with the reason `the draft payload is not postable` (both modes) and tell the user in deferred mode.
 - `FAILED <auth|other> <message>`: set `failed` with the message. The recovery file `$PR_DIR/post/recovery.json` exists only when the POST itself failed; a failure to read the PR or its conversation before the POST leaves none.
 - `rc=75`: pause as in Rate Limits.
 
@@ -1132,12 +1140,15 @@ echo "THREAD ACTIONS #$N done $("$S/bulk-state.sh" pr-get "$RUN_ID" "$N" '.actio
 export CC_REVIEW_CORE_DIR="{CORE_DIR}"; PROJECT_DIR="{PROJECT_DIR}"; RUN_ID="{RUN_ID}"
 S="$CC_REVIEW_CORE_DIR/scripts"; RUN_DIR="$PROJECT_DIR/.cc-review/bulk/$RUN_ID"; cd "$PROJECT_DIR" || exit 1
 N="{N}"
-OUT=$("$S/bulk-apply.sh" marker "$RUN_ID" "$N" 2>"$RUN_DIR/pr-$N/marker.err"); RC=$?
+set -- marker "$RUN_ID" "$N"
+# The user's answer to an UNSETTLED result: posted or retry
+[ -n "${EARLIER_ATTEMPT:-}" ] && set -- "$@" --earlier-attempt "$EARLIER_ATTEMPT"
+OUT=$("$S/bulk-apply.sh" "$@" 2>"$RUN_DIR/pr-$N/marker.err"); RC=$?
 echo "MARKER rc=$RC $OUT"
 [ "$RC" -eq 0 ] || tail -n 1 "$RUN_DIR/pr-$N/marker.err"
 ```
 
-`POSTED`, `FOUND` (this run's marker was already on the PR) and `RECORDED` are success. `STALE`: the PR is now `stale`. `rc=75`: pause. Any other failure: set `failed` with the error line.
+This posts a short no-findings review; its name comes from the hidden line it ends with in marker mode. `POSTED`, `FOUND` (this review was already on the PR), `CONFIRMED` and `RECORDED` are success. `UNSETTLED <started_at>`: as for the review above (deferred: ask, then run the block again with `EARLIER_ATTEMPT`; unattended: `withheld`). `STALE`: the PR is now `stale`. `rc=75`: pause. Any other failure: set `failed` with the error line.
 
 **4. Done.** When every part of the decision succeeded, the PR is `actioned` and its worktree is removed:
 

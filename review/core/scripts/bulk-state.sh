@@ -7,6 +7,7 @@
 #   bulk-state.sh set-prs <run> <prs-json> <excluded-json>
 #   bulk-state.sh pr-set <run> <n> <jq-assignment>...
 #   bulk-state.sh pr-get <run> <n> [<jq-path>]
+#   bulk-state.sh posting-mode <run>      marker-free or markers, as recorded
 #   bulk-state.sh record <run> <n> pending_push|pushed_sha|review_id <value>
 #   bulk-state.sh record <run> <n> reply <comment_id> <reply_id>
 #   bulk-state.sh record <run> <n> resolved <thread_id>
@@ -342,6 +343,15 @@ do_pr_get() {
   else
     jq --argjson n "$n" '.prs[] | select(.number == $n)' "$dir/state.json"
   fi
+}
+
+# The posting mode a run keeps from its start to every resume. A run recorded
+# before posting modes existed has neither flag; its drafts carry the marker.
+do_posting_mode() {
+  [ $# -eq 1 ] || { echo "Usage: bulk-state.sh posting-mode <run>" >&2; exit 2; }
+  local dir
+  dir=$(run_dir "$1")
+  jq -r 'if ((.options // []) | index("--no-markers")) then "marker-free" else "markers" end' "$dir/state.json"
 }
 
 do_record() {
@@ -687,6 +697,8 @@ case "${1:-}" in
     shift; do_pr_set "$@" ;;
   pr-get)
     shift; do_pr_get "$@" ;;
+  posting-mode)
+    shift; do_posting_mode "$@" ;;
   record)
     shift; do_record "$@" ;;
   set-status)
@@ -710,6 +722,6 @@ case "${1:-}" in
   cut-short)
     shift; do_cut_short "$@" ;;
   *)
-    echo "Usage: bulk-state.sh {init|find-unfinished|set-prs|pr-set|pr-get|record|set-status|reanalyze|open-prs|finish|abandon|resume-plan|cut-short|render|validate|summary}" >&2
+    echo "Usage: bulk-state.sh {init|find-unfinished|set-prs|pr-set|pr-get|posting-mode|record|set-status|reanalyze|open-prs|finish|abandon|resume-plan|cut-short|render|validate|summary}" >&2
     exit 2 ;;
 esac

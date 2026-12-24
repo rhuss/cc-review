@@ -157,53 +157,6 @@ sha256() {
   python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
 }
 
-# last_line <file>...: the last non-empty line of the files, on one line
-last_line() {
-  cat "$@" 2>/dev/null | awk 'NF { line = $0 } END { print substr(line, 1, 200) }'
-}
-
-# This run's review line: the bare line of earlier versions, or the line with the range
-HAS_MARKER='def marked($run): any((. // "") | split("\n")[]; sub("^\\s+"; "") | sub("\\s+$"; "")
-  | startswith("<!-- cc-review:run-id:" + $run + " ") and endswith("-->"));
-'
-
-# find_marker: writes the id of a review by --user carrying this run's marker
-# line (empty when none) to $T/found; fails when the reviews cannot be read.
-# Another author's review with the marker is not this run's review.
-find_marker() {
-  if ! try "$T/reviews.err" fetch_reviews "$OWNER" "$REPO" "$PR" > "$T/current/reviews.json"; then
-    return 1
-  fi
-  jq -r --arg run "$MARKER" --arg user "$GH_LOGIN" \
-    "$HAS_MARKER"'[.[] | select((.author.login // "") == $user) | select(.body | marked($run))]
-     | first | .databaseId // empty' \
-    "$T/current/reviews.json" > "$T/found"
-}
-
-# claim_review [--check]: asks the local record about this review ($T/claim.json);
-# the user's reviews at the reviewed commit are the ones it could be
-claim_review() {
-  claim "$T/current/reviews.json" --item "pr/$PR" --surface review --target "$EXPECTED" \
-    --body-file "$T/body.md" --command review --run-id "$MARKER" --mode "$MODE" \
-    ${EARLIER:+--earlier-attempt "$EARLIER"} "$@"
-}
-
-# record_review <review id> <submitted at>: keeps what this review covered, for
-# the range of the next follow-up. The review is posted either way, so a failure
-# only warns: the next run then reviews the whole pull request.
-record_review() {
-  local completion="$SCOPE/completion.json"
-  [ -f "$completion" ] || { completion="$T/no-completion.json"; printf 'null\n' > "$completion"; }
-  if ! jq -n --slurpfile c "$completion" --arg repo "$OWNER/$REPO" --arg user "$GH_LOGIN" --argjson pr "$PR" \
-      --arg run "$MARKER" --arg head "$EXPECTED" --arg id "$1" --arg at "$2" --arg mode "$MODE" \
-      '{completion:$c[0],identity:{host:"github.com",repository:$repo,user:$user,pr:$pr},run_id:$run,head_oid:$head,
-        review_id:$id,submitted_at:(if $at == "" then (now | floor | todate) else $at end),posting_mode:$mode}' \
-      > "$T/record-input.json" \
-    || ! python3 -B "$SCRIPT_DIR/review_scope.py" record --input "$T/record-input.json" >/dev/null 2>"$T/record.err"; then
-    echo "Warning: the review is on the PR, but its range could not be recorded: $(last_line "$T/record.err")" >&2
-  fi
-}
-
 # found_review: when this review is on the PR, prints FOUND or CONFIRMED, records
 # its range and exits 0. The review line decides for a marked review, the record
 # and the text for every other one.
@@ -211,7 +164,7 @@ found_review() {
   local id
   if [ -s "$T/found" ]; then
     id=$(cat "$T/found")
-    record_review "$id" "$(jq -r --argjson id "$id" 'first(.[] | select(.databaseId == $id) | .submittedAt) // ""' "$T/current/reviews.json")"
+    record_review "$id" "$(jq -r --argjson id "$id" 'first(.[] | select(.databaseId == $id) | .submittedAt) // ""' "$T/current/reviews.json")" "$SCOPE/completion.json"
     echo "FOUND $id"
     exit 0
   fi
@@ -222,7 +175,7 @@ found_review() {
   esac
   # The same text at the same commit from another run keeps that run's range
   if [ "$(claimed run_id)" = "$MARKER" ]; then
-    record_review "$id" "$(jq -r '.posted_at // .started_at // ""' "$T/claim.json")"
+    record_review "$id" "$(jq -r '.posted_at // .started_at // ""' "$T/claim.json")" "$SCOPE/completion.json"
   fi
   if [ "$(claimed result)" = posted ]; then echo "FOUND $id"; else echo "CONFIRMED $(claimed started_at)"; fi
   exit 0
@@ -464,5 +417,5 @@ submitted=$(jq -r '.submitted_at // empty' "$T/out" 2>/dev/null || true)
 record_cli finish --attempt-id "$ATTEMPT" --post-id "$id" --url "$url" ${submitted:+--posted-at "$submitted"} \
   >/dev/null 2>"$T/finish.err" \
   || echo "Warning: the review was posted, but not recorded: $(last_line "$T/finish.err")" >&2
-record_review "$id" "$submitted"
+record_review "$id" "$submitted" "$SCOPE/completion.json"
 echo "POSTED $id $url"

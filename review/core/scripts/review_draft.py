@@ -343,16 +343,26 @@ def plan(slots, max_comments=None):
     return active, summary_only, removed
 
 
+def usable_completion(completion, slots):
+    """completion.json when it belongs to this run and commit. Any other evidence (for
+    example from before a fix round) proves nothing about this review: it is incomplete."""
+    if not isinstance(completion, dict):
+        return dict(complete=False, reasons=[])
+    evidence, commit = completion.get('evidence'), _text(slots.get('commit_id'))
+    if evidence is None and completion.get('complete') is not True:
+        return completion
+    if (not isinstance(evidence, dict) or evidence.get('run_id') != _text(slots['run_marker'])
+            or commit and evidence.get('head_oid') != commit):
+        return dict(complete=False, reasons=['the coverage was not determined for this run and commit'])
+    return completion
+
+
 def review_line(completion, slots):
     """The one-line marker of marker mode, from completion.json. Without completion
     evidence (or with an incomplete review) the line says incomplete."""
-    completion = completion if isinstance(completion, dict) else {}
-    evidence = completion.get('evidence') if isinstance(completion.get('evidence'), dict) else None
-    run, commit = _text(slots['run_marker']), _text(slots.get('commit_id'))
-    if evidence and (evidence.get('run_id') != run or commit and evidence.get('head_oid') != commit):
-        raise UsageError('the completion evidence belongs to another run or commit; prepare it again')
     try:
-        return activity.review_line(run, evidence, completion.get('complete') is True)
+        return activity.review_line(_text(slots['run_marker']), completion.get('evidence'),
+                                    completion.get('complete') is True)
     except (ValueError, TypeError) as error:
         raise UsageError(str(error))
 
@@ -394,9 +404,10 @@ def summary_body(slots, facts, active, summary_only, removed, mode, completion=N
               '- **Findings reviewed and not posted**: {}'.format(rejected + removed),
               '- **Gate outcome**: {}'.format(_text(slots.get('gate')) or 'unknown'),
               '- **Participating reviewers**: {}'.format(', '.join(reviewers) or 'none')]
+    completion = usable_completion(completion, slots)
     line = review_line(completion, slots)
-    reasons = [_text(r) for r in (completion or {}).get('reasons') or [] if _text(r)]
-    if reasons and (completion or {}).get('complete') is not True:
+    reasons = [_text(r) for r in completion.get('reasons') or [] if _text(r)]
+    if reasons and completion.get('complete') is not True:
         lines.append('- **Coverage**: incomplete ({})'.format('; '.join(reasons)))
     if mode == 'markers':
         lines += ['', line]

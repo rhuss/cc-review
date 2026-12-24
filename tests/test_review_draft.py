@@ -407,12 +407,13 @@ class AssembleTest(unittest.TestCase):
         self.assertNotIn('<!--', body)
         self.assertIn('- **Coverage**: incomplete (Required reviewer failed)', body)
 
-    def test_completion_of_another_run_or_head_is_refused(self):
+    def test_completion_of_another_run_or_head_proves_nothing(self):
         for change in (dict(run_id='other/pr-7'), dict(head_oid='f' * 40)):
             completion = complete()
             completion['evidence'].update(change)
-            with self.assertRaises(AssertionError):
-                Draft(self, completion=completion)
+            body = Draft(self, completion=completion).payload['body']
+            self.assertEqual(body.splitlines()[-1], '<!-- cc-review:run-id:' + MARKER + ' incomplete -->')
+            self.assertIn('- **Coverage**: incomplete (the coverage was not determined for this run and commit)', body)
 
     def test_the_draft_records_its_mode(self):
         for mode in ('marker-free', 'markers'):

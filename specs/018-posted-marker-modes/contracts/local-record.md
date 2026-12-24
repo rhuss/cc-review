@@ -63,6 +63,6 @@ Each subcommand prints one JSON line. Exit codes: 0 ok; 1 error; 2 usage; 4 busy
 | 1 | `issue_bulk.py post` | `begin` before the POST, `finish` after it; `settle` on a resumed item with comments from the recheck (now with `createdAt`, `databaseId`); `put_assessment` when an assessment is posted; `assessment` in `classify` |
 | 1 | `reply.py post` | `posted` and `open_attempts`/`settle` before posting; `begin`/`finish` around the mutation; `put_assessment` for a hand-off from `issue` |
 | 1 | `ci.py prepare/finish` (local runs only) | `assessment` with fingerprint for "already assessed"; `begin`/`finish`/`put_assessment` for the post |
-| 2 | `post-review.sh`, `review.md` continuation | CLI `begin`/`finish`/`settle`; `put_review` |
+| 2 | `post-review.sh`, `bulk-apply.sh marker`, `post-once.sh` (`review.md` continuation replies and PR comments), all through `post-lib.sh` | CLI `claim`/`finish`/`abandon`; `put_review` through `review_scope.py record` |
 | 2 | `review_scope.py`, `pr_actions.py` | `latest_review` |
 | 3 | `bulk-apply.sh`, `triage.md`, `reviewer_summary.py`, `reviewer_activity.py` | threads and summaries |

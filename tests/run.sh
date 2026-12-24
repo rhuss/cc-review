@@ -2783,15 +2783,18 @@ test_bulk_apply_marker_validates_completion_evidence() {
   : > "$TEST_TMP/gh.log"
   assert_contains "valid completion is posted" "$(bapply marker "$run" 7)" "POSTED"
   input="$(sed -n 's/^INPUT //p' "$TEST_TMP/gh.log")"
-  assert_json "no-findings review carries completion evidence" "$input" '.body | contains("cc-review-scope:v1")' "true"
+  assert_json "no-findings review carries completion evidence" "$input" '.body | split("\n") | last | startswith("<!-- cc-review:run-id:'"$run"'/pr-7 base=") and endswith("parent=- -->")' "true"
+  assert_json "the record keeps the range" "$(cat "$TEST_TMP/record.json")" '.reviews["7"][0] | "\(.review_id) \(.complete) \(.coverage_key | length)"' "1001 true 64"
   run="$(review_run_pr7 "$head")"
   mkdir -p "$TEST_TMP/bulk/$run/pr-7/scope"
   printf '{"complete":false,"marker":""}\n' > "$TEST_TMP/bulk/$run/pr-7/scope/completion.json"
   : > "$TEST_TMP/gh.log"
   bapply marker "$run" 7 >/dev/null
   input="$(sed -n 's/^INPUT //p' "$TEST_TMP/gh.log")"
-  assert_json "incomplete review is labeled" "$input" '.body | contains("cc-review-incomplete:v1")' "true"
-  assert_json "incomplete work has no baseline marker" "$input" '.body | contains("cc-review-scope:v1")' "false"
+  assert_json "incomplete review is labeled" "$input" '.body' "cc-review could not complete all checks at \`${head:0:7}\`.
+
+<!-- cc-review:run-id:$run/pr-7 incomplete -->"
+  assert_json "incomplete work is recorded without a range" "$(cat "$TEST_TMP/record.json")" '.reviews["7"] | last | "\(.complete) \(.base_oid)"' "false null"
 }
 
 test_platform_thread_collection_discloses_truncation() {
@@ -2837,6 +2840,38 @@ test_bulk_apply_marker_skips_when_present() {
   assert_eq "this run's marker by the user is found, not a copy by someone else" "FOUND 555" "$(bapply marker "$run" 7)"
   assert_not_contains "nothing is posted" "$(cat "$TEST_TMP/gh.log")" "--method POST"
   assert_eq "the found id is recorded" "555" "$(bstate pr-get "$run" 7 .actions.review_id)"
+}
+
+# Marker-free: no hidden line; the local record finds the review again
+test_bulk_apply_marker_free() {
+  local run head input rc=0
+  make_bulk_repo
+  head="abcdef1234567890abcdef1234567890abcdef12"
+  run="$(review_run_pr7 "$head")"
+  jq '.options = ["--no-markers"]' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
+  assert_eq "the run keeps its mode" "marker-free" "$(bstate posting-mode "$run")"
+  reviews_fixture "$TEST_TMP/gh" 7 '[]'
+  assert_eq "the review is posted" "POSTED 1001" "$(bapply marker "$run" 7)"
+  input="$(sed -n 's/^INPUT //p' "$TEST_TMP/gh.log")"
+  assert_json "no hidden line" "$input" '.body' "cc-review found no issues at \`${head:0:7}\`."
+  # Interrupted between the post and the run state: found through the record
+  bstate pr-set "$run" 7 '.actions.review_id=null' >/dev/null
+  : > "$TEST_TMP/gh.log"
+  assert_eq "the record finds it" "FOUND 1001" "$(bapply marker "$run" 7)"
+  assert_not_contains "nothing is posted twice" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  # An answer that never arrived: ask, never guess
+  run="$(review_run_pr7 "$head")"
+  jq '.options = ["--no-markers"]' "$TEST_TMP/bulk/$run/state.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$TEST_TMP/bulk/$run/state.json"
+  rm -f "$TEST_TMP/record.json"
+  CC_REVIEW_POST_RECHECK_DELAY=0 FAKE_GH_FAIL='api repos/acme/widget/pulls/7/reviews --method*' FAKE_GH_FAIL_MSG='connection reset by peer' \
+    bapply marker "$run" 7 >/dev/null 2>&1 || rc=$?
+  assert_eq "an unclear answer fails" "1" "$rc"
+  : > "$TEST_TMP/gh.log"
+  assert_contains "the next call asks" "$(bapply marker "$run" 7)" "UNSETTLED 20"
+  assert_not_contains "nothing is posted on a guess" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  assert_contains "the user says it is there" "$(bapply marker "$run" 7 --earlier-attempt posted)" "CONFIRMED 20"
+  assert_not_contains "a confirmed review is not posted" "$(cat "$TEST_TMP/gh.log")" "--method POST"
+  assert_eq "another answer is a usage error" "2" "$(bapply marker "$run" 7 --earlier-attempt maybe >/dev/null 2>&1; echo $?)"
 }
 
 test_bulk_apply_marker_head_moved() {
@@ -3824,7 +3859,7 @@ test_review_md_payload_has_commit_id() {
   local block out
   assert_contains "Step 1 reads the reviewed head" "$(md_section "$REVIEW_MD" "Step 1: Determine Changed Files")" "--json headRefOid"
   assert_contains "bulk passes the expected head" "$(md_section "$REVIEW_MD" "Step 1: Determine Changed Files")" 'REVIEWED_HEAD="${EXPECTED_HEAD:-}"'
-  assert_contains "marker line uses RUN_MARKER" "$(md_section "$REVIEW_MD" "7.5k: Assemble Review Submission")" "<!-- cc-review:run-id:{RUN_MARKER} -->"
+  assert_contains "marker line uses RUN_MARKER" "$(md_section "$REVIEW_MD" "7.5k: Assemble Review Submission")" "<!-- cc-review:run-id:{RUN_MARKER} base="
   assert_contains "RUN_MARKER defaults to the run id" "$(md_section "$REVIEW_MD" "7.5a: Extract PR Context")" 'RUN_MARKER="${RUN_MARKER:-$RUN_ID}"'
   assert_contains "recovery search is post-review.sh's" "$(md_section "$REVIEW_MD" "7.5m: Error Recovery")" '`post-review.sh` already waits about 20 seconds'
   assert_contains "the post passes RUN_MARKER to the recovery search" "$(md_section "$REVIEW_MD" "7.5l: Post Review")" '--run-marker "$RUN_MARKER"'
@@ -3854,14 +3889,15 @@ test_review_md_payload_has_commit_id() {
   jq '.commit_id = "abc123"' "$ROOT/tests/fixtures/review-draft/slots-basic.json" > "$TEST_TMP/post/slots.json"
   printf '[{"id":"FINDING-1"},{"id":"FINDING-2"},{"id":"FINDING-3"}]\n' > "$TEST_TMP/post/findings-to-post.json"
   DRAFT_TOOL="$SCRIPTS/review_draft.py" DRAFT_DIR="$TEST_TMP/post" FACTS_FILE="$TEST_TMP/facts.json" REVIEWED_HEAD=abc123 \
-    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 bash "$block" >/dev/null
+    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 POSTING_MODE=marker-free SCOPE_DIR="$TEST_TMP/none" bash "$block" >/dev/null
   out="$(cat "$TEST_TMP/post/payload.json")"
   assert_json "payload carries commit_id" "$out" '.commit_id' "abc123"
+  assert_json "a marker-free review has no hidden line" "$out" '.body | contains("<!--")' "false"
   assert_json "payload keeps body, event, comments" "$out" '[(.body | startswith("## cc-review Summary")), .event, (.comments | length)] | map(tostring) | join(",")' "true,COMMENT,2"
   assert_eq "the block renders the preview" "yes" "$([ -f "$TEST_TMP/post/preview.md" ] && echo yes)"
   jq 'del(.commit_id)' "$ROOT/tests/fixtures/review-draft/slots-basic.json" > "$TEST_TMP/post/slots.json"
   DRAFT_TOOL="$SCRIPTS/review_draft.py" DRAFT_DIR="$TEST_TMP/post" FACTS_FILE="$TEST_TMP/facts.json" REVIEWED_HEAD= \
-    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 bash "$block" >/dev/null
+    RUN_MARKER=20261102-120000-review/pr-7 MAX_COMMENTS=50 POSTING_MODE=marker-free SCOPE_DIR="$TEST_TMP/none" bash "$block" >/dev/null
   assert_json "no commit_id without a known head" "$(cat "$TEST_TMP/post/payload.json")" 'has("commit_id")' "false"
 }
 
@@ -4934,8 +4970,11 @@ bulk_post_setup() {
   mkdir -p "$POST_RUN_DIR/pr-7/post"
   cp -R "$TEST_TMP/scope" "$POST_RUN_DIR/pr-7/scope"
   jq --arg m "$POST_RUN/pr-7" '.run_marker = $m' "$DRAFT_FIXTURES/slots-basic.json" > "$POST_RUN_DIR/pr-7/post/slots.json"
+  rm -f "$TEST_TMP/record.json"
+  jq --arg r "$POST_RUN/pr-7" '.evidence.run_id = $r | .evidence.root_run_id = $r' "$TEST_TMP/scope/completion.json" \
+    > "$POST_RUN_DIR/pr-7/scope/completion.json"
   python3 -B "$REVIEW_DRAFT" assemble --slots "$POST_RUN_DIR/pr-7/post/slots.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
-    --out "$POST_RUN_DIR/pr-7/post" --inputs-key k7 >/dev/null
+    --out "$POST_RUN_DIR/pr-7/post" --inputs-key k7 --mode markers --completion "$POST_RUN_DIR/pr-7/scope/completion.json" >/dev/null
   fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$POST_RUN_DIR/pr-7/post")"
   CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$POST_RUN" 7 '.status="applying"' \
     '.decision=["post"]' ".expected_head=\"$DRAFT_HEAD\"" ".draft={fingerprint:\"$fp\",inputs_key:\"k7\"}" \
@@ -4990,6 +5029,7 @@ test_bulk_post_pass_block() {
     printf '{"state":"OPEN","headRefOid":"%s"}\n' "$DRAFT_HEAD" > "$TEST_TMP/gh/pr-view-7.json"
     bset '.actions.pushed_sha=null'
     # pr_posting.ignore_authors from the project config reaches the check
+    rm -f "$TEST_TMP/record.json"
     draft_comments "$(jq -c '. + [{id:"IC_robot",body:"/retest",author:{login:"k8s-ci-robot",__typename:"User"}}]' \
       "$DRAFT_FIXTURES/scope/comments.json")"
     assert_contains "$sh: a robot user withholds by default" "$(run_bulk_block "$sh" "$block")" "comment IC_robot by k8s-ci-robot"
@@ -5049,7 +5089,7 @@ test_review_noninteractive_policy_block() {
     rm -rf "$d"; mkdir -p "$d"
     cp "$DRAFT_FIXTURES/slots-basic.json" "$d/slots.json"
     python3 -B "$REVIEW_DRAFT" assemble --slots "$d/slots.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
-      --out "$d" --inputs-key k >/dev/null
+      --out "$d" --inputs-key k --mode marker-free >/dev/null
     printf '[]\n' > "$d/lint.json"
     out="$(DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" "$sh" "$block" 2>&1)"
     assert_eq "$sh: a clean draft is approved by policy" "APPROVAL policy" "$out"
@@ -5201,7 +5241,7 @@ test_unattended_policy_withholds() {
       && mv "$TEST_TMP/s.json" "$dir/pr-11/post/slots.json"
     for n in 10 11; do
       python3 -B "$REVIEW_DRAFT" assemble --slots "$dir/pr-$n/post/slots.json" --facts "$dir/pr-$n/facts.json" \
-        --out "$dir/pr-$n/post" --inputs-key "k$n" >/dev/null
+        --out "$dir/pr-$n/post" --inputs-key "k$n" --mode markers >/dev/null
       # a clean lint.json left by the worker does not count: the block checks again
       printf '[]\n' > "$dir/pr-$n/post/lint.json"
     done
@@ -5217,7 +5257,7 @@ test_unattended_policy_withholds() {
     CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$run" 10 '.approval=null' >/dev/null
     jq '.event = "REQUEST_CHANGES"' "$dir/pr-10/post/slots.json" > "$TEST_TMP/s.json" && mv "$TEST_TMP/s.json" "$dir/pr-10/post/slots.json"
     python3 -B "$REVIEW_DRAFT" assemble --slots "$dir/pr-10/post/slots.json" --facts "$dir/pr-10/facts.json" \
-      --out "$dir/pr-10/post" --inputs-key k10 >/dev/null
+      --out "$dir/pr-10/post" --inputs-key k10 --mode markers >/dev/null
     "$sh" "$block" >/dev/null 2>&1
     assert_json "$sh: a request for changes is withheld" "$(cat "$dir/state.json")" '.prs[0] | "\(.status) \(.reason)"' \
       "withheld the draft is not a plain comment"
@@ -5288,7 +5328,7 @@ test_bulk_thread_actions_without_review() {
     bulk_md_block 'N" thread_actions_done' "$TO_RUN" > "$done_block"
     # Drafting worker: thread actions alone, no payload left, no approval
     printf '{"event":"COMMENT","body":"stale"}\n' > "$TO_DIR/pr-7/post/payload.json"
-    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" 2>&1)"
+    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" 2>&1)"
     fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TO_DIR/pr-7/post")"
     assert_eq "$sh: the worker drafts the thread actions alone" \
       "STATUS ok draft=$TO_DIR/pr-7/post fingerprint=$fp lint=0 thread-actions-only" "$out"
@@ -5296,7 +5336,7 @@ test_bulk_thread_actions_without_review() {
     assert_eq "$sh: the worker records no approval" "no" "$([ -e "$TO_DIR/pr-7/post/approval.json" ] && echo yes || echo no)"
     assert_json "$sh: draft.json marks thread actions alone" "$(cat "$TO_DIR/pr-7/post/draft.json")" '.thread_actions_only' "true"
     assert_contains "$sh: the worker renders the preview" "$(cat "$TO_DIR/pr-7/post/preview.md")" "no review will be posted"
-    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$TO_RUN/pr-7" "$sh" "$reuse" 2>&1)"
+    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$TO_RUN/pr-7" POSTING_MODE=markers "$sh" "$reuse" 2>&1)"
     assert_eq "$sh: a resumed worker reuses the thread actions with the contract line" \
       "STATUS ok draft=$TO_DIR/pr-7/post fingerprint=$fp lint=0 thread-actions-only" "$out"
     # Prepare pass records the draft
@@ -5340,7 +5380,7 @@ test_bulk_thread_actions_without_review() {
     assert_not_contains "$sh: the summary has no review link" "$md" "pullrequestreview-"
     # Unattended: the policy approves thread actions alone, an empty draft is withheld
     bulk_thread_only_setup unattended
-    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" >/dev/null 2>&1
+    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" >/dev/null 2>&1
     bulk_md_block 'DRAFT #' "$TO_RUN" > "$rec"
     "$sh" "$rec" >/dev/null 2>&1
     policy="$TEST_TMP/to-policy.sh"
@@ -5387,7 +5427,7 @@ test_continuation_thread_actions() {
   done
   assert_contains "the drafting worker drafts continuation responses in 7.5f" "$(md_section "$REVIEW_MD" "(g) Drafting worker")" \
     "are drafted in 7.5f into"
-  for needle in 'post_pr_comment "$OWNER" "$REPO" "$PR_NUMBER"' 'cc-review-continuation:v1' '**Continuation replies**' '**PR conversation comments**'; do
+  for needle in 'post-once.sh' 'thread-reply --owner' 'pr-comment --owner' '--old-marker "<!-- cc-review-continuation:v1' '**Continuation replies**' '**PR conversation comments**'; do
     assert_contains "7.5l2 sends continuation responses: $needle" "$(md_section "$REVIEW_MD" "7.5l2: Thread Actions")" "$needle"
   done
   assert_contains "7.5k3 edits continuation text" "$(md_section "$REVIEW_MD" "7.5k3: Preview and Approve")" '`kind`, `thread_id`, `source_id`, `source_url` and `activity` are not editable'
@@ -5409,7 +5449,7 @@ test_continuation_thread_actions() {
     # Drafting worker: the continuation text is checked; a dash is a finding
     bulk_thread_only_setup unattended
     continuation_actions "$TO_DIR/pr-7/post/thread-actions.json" "$(jq -rn '"The default is still unset \u2014 see the summary."')"
-    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" 2>&1)"
+    out="$(PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" 2>&1)"
     fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$TO_DIR/pr-7/post")"
     assert_eq "$sh: the worker reports the check findings of the continuation text" \
       "STATUS ok draft=$TO_DIR/pr-7/post fingerprint=$fp lint=1 thread-actions-only" "$out"
@@ -5431,12 +5471,12 @@ test_continuation_thread_actions() {
     # A clean draft is approved by policy; an unbacked claim is not
     CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$TO_RUN" 7 '.status="applying"' '.reason=null' >/dev/null
     continuation_actions "$TO_DIR/pr-7/post/thread-actions.json"
-    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" >/dev/null 2>&1
+    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" >/dev/null 2>&1
     "$sh" "$rec" >/dev/null 2>&1
     assert_eq "$sh: clean continuation text is approved by policy" "#7: policy approval" "$("$sh" "$policy" 2>&1)"
     CC_REVIEW_BULK_DIR="$BULK_REPO/.cc-review/bulk" bash "$BULK_STATE" pr-set "$TO_RUN" 7 '.approval=null' >/dev/null
     continuation_actions "$TO_DIR/pr-7/post/thread-actions.json" 'I verified the default and all tests pass.'
-    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" "$sh" "$w" >/dev/null 2>&1
+    PR_DIR="$TO_DIR/pr-7" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" POSTING_MODE=markers "$sh" "$w" >/dev/null 2>&1
     "$sh" "$rec" >/dev/null 2>&1
     "$sh" "$policy" >/dev/null 2>&1
     assert_json "$sh: claim and result rules apply to a PR comment" "$(cat "$TO_DIR/state.json")" '.prs[0] | "\(.status) \(.reason)"' \
@@ -5453,7 +5493,7 @@ test_continuation_thread_actions() {
     continuation_actions "$d/thread-actions.json" 'Still open.See the summary.'
     md_block "$REVIEW_MD" 'no payload, the check covers the reply text' > "$block"
     DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" FACTS_FILE="$DRAFT_FIXTURES/facts-uncurated.json" REVIEWED_HEAD="$DRAFT_HEAD" \
-      RUN_MARKER="$DRAFT_MARKER" "$sh" "$block" >/dev/null 2>&1
+      RUN_MARKER="$DRAFT_MARKER" POSTING_MODE="${REUSE_MODE:-markers}" "$sh" "$block" >/dev/null 2>&1
     assert_contains "$sh: single PR previews the PR comment" "$(cat "$d/preview.md")" '- PR conversation comment, continues `review:9001`'
     md_block "$REVIEW_MD" 'the user approved the preview' > "$TEST_TMP/ct-approve.sh"
     out="$(DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" ANSWER=policy "$sh" "$TEST_TMP/ct-approve.sh" 2>&1)"
@@ -5462,46 +5502,44 @@ test_continuation_thread_actions() {
     assert_eq "$sh: no approval for withheld thread actions" "no" "$([ -e "$d/approval.json" ] && echo yes || echo no)"
     continuation_actions "$d/thread-actions.json"
     DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" FACTS_FILE="$DRAFT_FIXTURES/facts-uncurated.json" REVIEWED_HEAD="$DRAFT_HEAD" \
-      RUN_MARKER="$DRAFT_MARKER" "$sh" "$block" >/dev/null 2>&1
+      RUN_MARKER="$DRAFT_MARKER" POSTING_MODE="${REUSE_MODE:-markers}" "$sh" "$block" >/dev/null 2>&1
     out="$(DRAFT_DIR="$d" DRAFT_TOOL="$REVIEW_DRAFT" ANSWER=policy "$sh" "$TEST_TMP/ct-approve.sh" 2>&1)"
     assert_eq "$sh: clean thread actions are approved by policy" "APPROVAL policy thread actions" "$out"
     assert_json "$sh: the approval binds the thread actions alone" "$(cat "$d/approval.json")" \
       '"\(.thread_actions_only) \(.fingerprint)"' "true $(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$d")"
-    # Post phase: the PR comment is posted once, with its marker
+    # Post phase: the PR comment is posted once, without a marker
+    rm -f "$TEST_TMP/record.json"
     md_block "$REVIEW_MD" 'PR conversation comment: entry I' > "$TEST_TMP/ct-pr-comment.sh"
     md_block "$REVIEW_MD" 'Continuation reply: entry I' > "$TEST_TMP/ct-continuation.sh"
     rm -rf "$TEST_TMP/gh-state" "$TEST_TMP/gh.log"
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=2 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
     assert_eq "$sh: the PR comment is posted" "PR-COMMENT POSTED 1001" "$out"
     assert_contains "$sh: the PR comment goes to the PR conversation" "$(cat "$TEST_TMP/gh.log")" "api repos/acme/widget/issues/7/comments --method POST"
-    assert_json "$sh: the posted comment is the approved text with the marker" "$(cat "$TEST_TMP/gh-state/requests/001.json")" '.body' \
-      "The config default from the earlier summary is still unset.
-
-<!-- cc-review-continuation:v1 $DRAFT_MARKER review:9001 -->"
-    draft_comments "$(jq -c --arg b "$(jq -r .body "$TEST_TMP/gh-state/requests/001.json")" \
-      '. + [{id:"IC_mine",databaseId:1001,body:$b,author:{login:"me",__typename:"User"}}]' "$DRAFT_FIXTURES/scope/comments.json")"
+    assert_json "$sh: the posted comment is exactly the approved text" "$(cat "$TEST_TMP/gh-state/requests/001.json")" '.body' \
+      "The config default from the earlier summary is still unset."
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=2 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
     assert_eq "$sh: a retried PR comment is found, not posted again" "PR-COMMENT FOUND 1001" "$out"
     assert_eq "$sh: one PR comment request in all" "1" "$(posted_count)"
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=1 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-pr-comment.sh" 2>&1)"
     assert_eq "$sh: the PR comment block refuses another kind" "PR-COMMENT FAILED entry 1 is not a pr-comment entry" "$out"
     # Post phase: the continuation reply goes to the existing thread, never resolves it
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=1 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
     assert_eq "$sh: the continuation reply is posted in the thread" "CONTINUATION POSTED 1002 101" "$out"
     assert_contains "$sh: it replies to the root comment" "$(cat "$TEST_TMP/gh.log")" "pulls/7/comments/101/replies"
-    assert_contains "$sh: the reply carries the continuation marker" "$(cat "$TEST_TMP/gh.log")" \
-      "cc-review-continuation:v1 $DRAFT_MARKER thread:PRRT_kwDOA1"
+    assert_not_contains "$sh: the reply has no continuation marker" "$(cat "$TEST_TMP/gh.log")" "cc-review-continuation:v1"
     assert_not_contains "$sh: a continuation never resolves" "$(cat "$TEST_TMP/gh.log")" "resolveReviewThread"
+    # A reply that an earlier version posted is found by its marker, without a record
+    rm -f "$TEST_TMP/record.json"
     draft_threads "$(jq -c --arg m "<!-- cc-review-continuation:v1 $DRAFT_MARKER thread:PRRT_kwDOA1 -->" \
       '.[0].comments.nodes += [{id:"PRRC_mine",databaseId:1002,body:("Still open.\n" + $m),author:{login:"me",__typename:"User"}}]' \
       "$DRAFT_FIXTURES/scope/threads.json")"
     out="$(cd "$BULK_REPO" && FAKE_GH_DIR="$TEST_TMP/gh" with_fake_gh env CORE_DIR="$ROOT/review/core" DRAFT_DIR="$d" I=1 \
-      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
-    assert_eq "$sh: a retried continuation reply is found, not posted again" "CONTINUATION FOUND 1002" "$out"
+      RUN_MARKER="$DRAFT_MARKER" OWNER=acme REPO=widget PR_NUMBER=7 GH_USER=me POSTING_MODE=marker-free "$sh" "$TEST_TMP/ct-continuation.sh" 2>&1)"
+    assert_eq "$sh: a retried continuation reply is found, not posted again" "CONTINUATION FOUND 1002 101" "$out"
   done
   # Bulk state: a PR comment is recorded once, counts as acted and is linked
   run="$(new_run review)"
@@ -5559,12 +5597,12 @@ test_review_worker_reuses_unchanged_draft() {
     cp "$DRAFT_FIXTURES/facts-uncurated.json" "$prd/facts.json"
     jq '[.[] | select(.resolution != "fixed" and .scope != "carried")]' "$prd/findings.json" > "$prd/post/findings-to-post.json"
     cp "$DRAFT_FIXTURES/slots-basic.json" "$prd/post/slots.json"
-    python3 -B "$REVIEW_DRAFT" assemble --slots "$prd/post/slots.json" --facts "$prd/facts.json" --out "$prd/post" \
+    python3 -B "$REVIEW_DRAFT" assemble --slots "$prd/post/slots.json" --facts "$prd/facts.json" --out "$prd/post" --mode markers \
       --inputs-key "$(python3 -B "$REVIEW_DRAFT" inputs-key --expected-head "$DRAFT_HEAD" \
         --findings "$prd/post/findings-to-post.json" --facts "$prd/facts.json")" >/dev/null
     fp="$(python3 -B "$REVIEW_DRAFT" fingerprint --draft "$prd/post")"
     run_reuse() {
-      PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="${1:-$DRAFT_HEAD}" RUN_MARKER="$DRAFT_MARKER" "$sh" "$block" 2>&1
+      PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="${1:-$DRAFT_HEAD}" RUN_MARKER="$DRAFT_MARKER" POSTING_MODE="${REUSE_MODE:-markers}" "$sh" "$block" 2>&1
     }
     out="$(run_reuse)"
     assert_eq "$sh: an unchanged draft is reused with the contract line" "STATUS ok draft=$prd/post fingerprint=$fp lint=0" "$out"
@@ -5573,11 +5611,11 @@ test_review_worker_reuses_unchanged_draft() {
     # A reuse ends the worker: nothing after the block runs (no drafting)
     cp "$block" "$TEST_TMP/reuse-then-draft.sh"
     printf 'echo ITEM-2\n' >> "$TEST_TMP/reuse-then-draft.sh"
-    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" \
+    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" POSTING_MODE=markers \
       "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
     assert_not_contains "$sh: the worker stops after a reuse" "$out" "ITEM-2"
     out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD=ffffffffffffffffffffffffffffffffffffffff \
-      RUN_MARKER="$DRAFT_MARKER" "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
+      RUN_MARKER="$DRAFT_MARKER" POSTING_MODE=markers "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
     assert_eq "$sh: without a reuse the worker goes on to drafting" "ITEM-2" "$out"
     # A reused draft whose pinned commit is not the expected head is stale
     cp "$prd/post/payload.json" "$TEST_TMP/payload.keep"
@@ -5586,7 +5624,7 @@ test_review_worker_reuses_unchanged_draft() {
     # A check that cannot run (usage error 2) gives no status line with an
     # empty count: the worker drafts again
     printf '[{"thread_id":"PRRT_1","kind":"retry","reply_body":"x"}]\n' > "$prd/post/thread-actions.json"
-    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" \
+    out="$(PR_DIR="$prd" CORE_DIR="$ROOT/review/core" EXPECTED_HEAD="$DRAFT_HEAD" RUN_MARKER="$DRAFT_MARKER" POSTING_MODE=markers \
       "$sh" "$TEST_TMP/reuse-then-draft.sh" 2>&1)"
     assert_eq "$sh: a reused draft whose check fails to run is drafted again" "ITEM-2" "$out"
     assert_eq "$sh: no check result is left behind" "no" "$([ -e "$prd/post/lint.json" ] && echo yes || echo no)"
@@ -5594,6 +5632,7 @@ test_review_worker_reuses_unchanged_draft() {
     cp "$TEST_TMP/payload.keep" "$prd/post/payload.json"
     out="$(run_reuse ffffffffffffffffffffffffffffffffffffffff)"
     assert_eq "$sh: another head is not reused" "" "$out"
+    assert_eq "$sh: a draft of the other posting mode is not reused" "" "$(REUSE_MODE=marker-free run_reuse)"
     python3 -B "$REVIEW_DRAFT" facts-set --facts "$prd/facts.json" \
       --executed '{"round":1,"command":"go test ./...","outcome":"passed"}'
     out="$(run_reuse)"
@@ -5777,7 +5816,7 @@ test_inbox_auto() {
 
 test_reply_unattended() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_reply_unattended.py" 2>&1)"; then
+  if output="$(env -u CC_REVIEW_RECORD_FILE python3 -B "$ROOT/tests/test_reply_unattended.py" 2>&1)"; then
     _pass
   else
     _fail "unattended reply suite" "$output"
@@ -5863,7 +5902,7 @@ test_local_record() {
 
 test_ci() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_diff_hunks.py" 2>&1 && python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
+  if output="$(python3 -B "$ROOT/tests/test_diff_hunks.py" 2>&1 && env -u CC_REVIEW_RECORD_FILE python3 -B "$ROOT/tests/test_ci.py" 2>&1)"; then _pass; else _fail "CI policy tests" "$output"; fi
 }
 
 test_assessment_module() {
@@ -5882,7 +5921,7 @@ test_issue_assessment() {
 
 test_issue_bulk() {
   local output
-  if output="$(python3 -B "$ROOT/tests/test_issue_bulk.py" 2>&1)"; then
+  if output="$(env -u CC_REVIEW_RECORD_FILE python3 -B "$ROOT/tests/test_issue_bulk.py" 2>&1)"; then
     _pass
   else
     _fail "bulk issue tests" "$output"
@@ -6122,6 +6161,10 @@ JSON
   python3 -B "$ROOT/review/core/scripts/assessment.py" render --input "$src" \
     --mode markers --assessment-marker yes --output "$out.marker" >/dev/null
   assert_contains "markers-mode render still ends with the marker line" "$(cat "$out.marker")" "<!-- cc-review:assessment -->"
+  # Phase 2: the review (test_bulk_apply_marker_free covers the no-findings review)
+  python3 -B "$REVIEW_DRAFT" assemble --slots "$DRAFT_FIXTURES/slots-basic.json" --facts "$DRAFT_FIXTURES/facts-uncurated.json" \
+    --out "$TEST_TMP/mf-review" --inputs-key k --mode marker-free >/dev/null
+  assert_not_contains "marker-free review payload has no cc-review comment" "$(cat "$TEST_TMP/mf-review/payload.json")" "<!-- cc-review"
 }
 
 test_markers_doc_complete() {
@@ -6132,7 +6175,7 @@ test_markers_doc_complete() {
     return
   fi
   sources="$(cat "$ROOT"/review/core/scripts/*.py "$ROOT"/review/core/scripts/*.sh "$ROOT"/review/core/commands/*.md)"
-  names="$( { printf '%s\n' "$sources" | grep -oE '<!-- cc-review[a-z0-9:-]*' | sed -E 's/^<!-- //; s/[:-]+$//';
+  names="$( { printf '%s\n' "$sources" | grep -oE '<!-- cc-review[a-z0-9:-]*' | sed -E 's/^<!-- //; s/[:-]+$//' | grep -vx 'cc-review';
               printf '%s\n' "$sources" | grep -oE 'cc-review-[a-z-]+:v1|cc-review:[a-z-]+:v1'; } | sort -u)"
   if [ -z "$names" ]; then
     _fail "marker names extracted" "none found"
@@ -6274,6 +6317,7 @@ main() {
   run_test test_bulk_select_refetches_truncated_reviews
   run_test test_bulk_apply_marker_posts_comment_with_commit_id
   run_test test_bulk_apply_marker_skips_when_present
+  run_test test_bulk_apply_marker_free
   run_test test_bulk_apply_marker_head_moved
   run_test test_bulk_apply_review_push_records_sha
   run_test test_bulk_apply_triage_full

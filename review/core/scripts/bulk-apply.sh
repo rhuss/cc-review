@@ -3,7 +3,7 @@
 #
 # Usage:
 #   bulk-apply.sh head <run> <n>
-#   bulk-apply.sh marker <run> <n>
+#   bulk-apply.sh marker <run> <n> [--earlier-attempt posted|retry]
 #   bulk-apply.sh review-push <run> <n>
 #   bulk-apply.sh triage <run> <n>
 #
@@ -13,7 +13,9 @@
 #
 # Output (stdout, one line):
 #   head         OK <sha> | MOVED <sha> | CLOSED <state>
-#   marker       POSTED <id> | FOUND <id> | RECORDED <id> | STALE
+#   marker       POSTED <id> | FOUND <id> | CONFIRMED <time> | RECORDED <id> |
+#                STALE | UNSETTLED <time> (exit 1: an attempt started then may
+#                have gone through; ask the user and pass --earlier-attempt)
 #   review-push  PUSHED <sha> | UP-TO-DATE | STALE | DENIED
 #   triage       ACTIONED ... | PARTIAL failed=<n> ... | STALE | DENIED ...
 #                (DENIED: no push permission; the fixes stay unpushed, the
@@ -32,7 +34,7 @@ BULK_STATE="$SCRIPT_DIR/bulk-state.sh"
 PR_WORKTREE="$SCRIPT_DIR/pr-worktree.sh"
 
 _TMPFILES=()
-_cleanup_tmp() { rm -f ${_TMPFILES[@]+"${_TMPFILES[@]}"}; }
+_cleanup_tmp() { rm -rf ${_TMPFILES[@]+"${_TMPFILES[@]}"}; }
 trap _cleanup_tmp EXIT
 
 tmpfile() {
@@ -104,124 +106,199 @@ do_head() {
   fi
 }
 
-# The no-findings marker (FR-021a): a short comment review on the analyzed
-# head carrying this run's marker, so later runs see the PR as reviewed there
+# review_done <completion.json>: true when this review is already on the PR
+# (posted by this run, or the same text at the same commit); records and reports it
+review_done() {
+  local id at="" own=true answer
+  if [ -s "$T/found" ]; then
+    id=$(cat "$T/found")
+    at=$(jq -r --argjson id "$id" 'first(.[] | select(.databaseId == $id) | .submittedAt) // ""' "$T/current/reviews.json")
+    answer="FOUND $id"
+  else
+    case "$(claimed result)" in
+      posted) id=$(claimed post_id); answer="FOUND $id" ;;
+      confirmed) id="user-confirmed:$MARKER"; answer="CONFIRMED $(claimed started_at)" ;;
+      *) return 1 ;;
+    esac
+    at=$(jq -r '.posted_at // .started_at // ""' "$T/claim.json")
+    # The same text from another run keeps the range that run recorded
+    [ "$(claimed run_id)" = "$MARKER" ] || own=false
+  fi
+  if [ "$own" = true ]; then record_review "$id" "$at" "$1"; fi
+  case "$answer" in FOUND*) "$BULK_STATE" record "$RUN" "$PR" review_id "$id" >/dev/null ;; esac
+  echo "$answer"
+}
+
+# marker_stale <reason>: the PR moved on; nothing was posted
+marker_stale() {
+  REASON="$1" "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' '.reason=env.REASON' >/dev/null
+  echo "STALE"
+}
+
+# The no-findings review (FR-021a): a short comment review on the analyzed head,
+# so later runs see the PR as reviewed there. In marker mode it ends with this
+# run's review line; in both modes the local record keeps what it covered.
 do_marker() {
+  local EARLIER="" OWNER REPO GH_LOGIN EXPECTED MARKER MODE T
+  if [ $# -eq 5 ] && [ "$4" = --earlier-attempt ]; then
+    case "$5" in posted|retry) EARLIER="$5" ;; *) echo "Error: --earlier-attempt must be posted or retry" >&2; exit 2 ;; esac
+    set -- "$1" "$2" "$3"
+  fi
   check_args "$@"
   RUN="$2" PR="$3"
-  local state recorded owner repo head marker reviews err found body payload out rc=0 id
-  local completion_file completion_input completion_result completion_text
-  local candidate_file live_head fresh_threads fresh_complete fresh_outcomes refresh_input refreshed
+  local state recorded head line scope completion posted text body rc=0 id url submitted attempt
+  local live_head fresh_complete outcomes
   state=$(state_file "$RUN")
   recorded=$(pr_field '.actions.review_id // ""')
   if [ -n "$recorded" ]; then
     echo "RECORDED $recorded"
     return
   fi
-  owner=$(jq -r '.repo.owner' "$state")
-  repo=$(jq -r '.repo.name' "$state")
+  OWNER=$(jq -r '.repo.owner' "$state")
+  REPO=$(jq -r '.repo.name' "$state")
+  GH_LOGIN=$(jq -r '.gh_user' "$state")
   head=$(pr_field '.expected_head // ""')
   [ -n "$head" ] || { echo "Error: PR #$PR has no expected head in run $RUN" >&2; exit 1; }
-  marker="<!-- cc-review:run-id:$RUN/pr-$PR -->"
+  EXPECTED="$head" MARKER="$RUN/pr-$PR"
+  MODE=$("$BULK_STATE" posting-mode "$RUN")
+  T=$(mktemp -d); _TMPFILES+=("$T")
+  mkdir -p "$T/current"
   # shellcheck source=platform.sh
   . "$SCRIPT_DIR/platform.sh"
+  # shellcheck source=post-lib.sh
+  . "$SCRIPT_DIR/post-lib.sh"
 
-  # A marker this run already posted (an interrupted earlier attempt) is
-  # recorded instead of posted twice; only the user posts this run's markers
-  reviews=$(tmpfile); err=$(tmpfile)
-  if ! try "$err" fetch_reviews "$owner" "$repo" "$PR" > "$reviews"; then
-    echo "Error: cannot read the reviews of PR #$PR: $(tail -n 1 "$err")" >&2
+  scope="$(dirname "$state")/pr-$PR/scope"
+  completion="$scope/completion.json"
+  # What an attempt of this run posted, written right before its POST
+  posted="$scope/posted-completion.json"
+  text="cc-review found no issues at"
+  if [ -f "$completion" ] && [ "$(jq -r '.complete' "$completion")" != true ]; then
+    text="cc-review could not complete all checks at"
+  fi
+  printf '%s `%s`.' "$text" "${head:0:7}" > "$T/body.md"
+
+  # An interrupted earlier attempt of this run is recorded instead of posted
+  # twice; only the user posts this run's reviews
+  if ! find_marker; then
+    echo "Error: cannot read the reviews of PR #$PR: $(tail -n 1 "$T/reviews.err")" >&2
     exit 1
   fi
-  found=$(jq -r --arg m "$marker" --arg me "$(jq -r '.gh_user' "$state")" \
-    '[.[] | select(.author.login == $me and ((.body // "") | contains($m)))] | first | .databaseId // empty' "$reviews")
-  if [ -n "$found" ]; then
-    "$BULK_STATE" record "$RUN" "$PR" review_id "$found" >/dev/null
-    echo "FOUND $found"
-    return
+  if ! claim_review --check && [ ! -s "$T/found" ]; then
+    echo "Error: $(cat "$T/claim.err")" >&2
+    exit 1
+  fi
+  if review_done "$posted"; then return; fi
+  if [ "$(claimed result)" = unsettled ]; then
+    echo "UNSETTLED $(claimed started_at)"
+    exit 1
   fi
 
-  body=$(printf 'cc-review found no issues at `%s`.\n\n%s' "${head:0:7}" "$marker")
-  completion_file="$(dirname "$state")/pr-$PR/scope/completion.json"
-  if [ -f "$completion_file" ]; then
-    candidate_file="$(dirname "$completion_file")/completion-input.json"
-    if [ "$(jq -r '.complete' "$completion_file")" = true ]; then
-      if [ -f "$candidate_file" ]; then
-        live_head=$(do_head "$@") || return $?
+  if [ -f "$completion" ]; then
+    if [ "$(jq -r '.complete' "$completion")" = true ]; then
+      if [ -f "$scope/completion-input.json" ]; then
+        live_head=$(do_head head "$RUN" "$PR") || return $?
         if [ "$live_head" != "OK $head" ]; then
-          "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' \
-            '.reason="PR changed before completion publication; re-analyze"' >/dev/null
-          echo "STALE"; return
+          marker_stale "PR changed before completion publication; re-analyze"; return
         fi
-        fresh_threads=$(tmpfile); fresh_complete=true
-        fetch_pr_threads "$PR" > "$fresh_threads" || fresh_complete=false
-        if ! jq -e 'type == "array"' "$fresh_threads" >/dev/null 2>&1; then
-          printf '[]\n' > "$fresh_threads"; fresh_complete=false
+        fresh_complete=true
+        fetch_pr_threads "$PR" > "$T/threads.json" || fresh_complete=false
+        if ! jq -e 'type == "array"' "$T/threads.json" >/dev/null 2>&1; then
+          printf '[]\n' > "$T/threads.json"; fresh_complete=false
         fi
-        fresh_outcomes="$(dirname "$completion_file")/outcomes.json"
-        if [ ! -f "$fresh_outcomes" ]; then
-          fresh_outcomes=$(tmpfile); printf '[]\n' > "$fresh_outcomes"
+        outcomes="$scope/outcomes.json"
+        if [ ! -f "$outcomes" ]; then
+          outcomes="$T/outcomes.json"; printf '[]\n' > "$outcomes"
         fi
-        refresh_input=$(tmpfile); refreshed=$(tmpfile)
-        jq -n --slurpfile candidate "$candidate_file" --slurpfile threads "$fresh_threads" \
-          --slurpfile outcomes "$fresh_outcomes" --arg head "$head" --argjson complete "$fresh_complete" \
+        jq -n --slurpfile candidate "$scope/completion-input.json" --slurpfile threads "$T/threads.json" \
+          --slurpfile outcomes "$outcomes" --arg head "$head" --argjson complete "$fresh_complete" \
           '{candidate:$candidate[0],outcomes:$outcomes[0],threads_snapshot:{
-            identity:$candidate[0].scope.identity,head_oid:$head,threads:$threads[0],threads_complete:$complete}}' > "$refresh_input"
-        python3 "$SCRIPT_DIR/review_scope.py" refresh --input "$refresh_input" > "$refreshed" || exit 1
-        completion_file="$refreshed"
+            identity:$candidate[0].scope.identity,head_oid:$head,threads:$threads[0],threads_complete:$complete}}' > "$T/refresh.json"
+        python3 "$SCRIPT_DIR/review_scope.py" refresh --input "$T/refresh.json" > "$T/completion.json" || exit 1
       else
-        refreshed=$(tmpfile)
-        printf '{"complete":false,"marker":""}\n' > "$refreshed"
-        completion_file="$refreshed"
+        printf '{"complete":false}\n' > "$T/completion.json"
       fi
+    else
+      cp "$completion" "$T/completion.json"
     fi
-    completion_input=$(tmpfile); completion_result=$(tmpfile)
-    jq -n --slurpfile completion "$completion_file" --arg user "$(jq -r '.gh_user' "$state")" \
-      --arg repository "$owner/$repo" --argjson pr "$PR" --arg run "$RUN/pr-$PR" --arg head "$head" \
+    jq -n --slurpfile completion "$T/completion.json" --arg user "$GH_LOGIN" \
+      --arg repository "$OWNER/$REPO" --argjson pr "$PR" --arg run "$MARKER" --arg head "$head" \
       '{completion:$completion[0],identity:{host:"github.com",repository:$repository,user:$user,pr:$pr},run_id:$run,head_oid:$head}' \
-      > "$completion_input"
-    python3 "$SCRIPT_DIR/review_scope.py" publication --input "$completion_input" > "$completion_result" || {
+      > "$T/publication-input.json"
+    python3 "$SCRIPT_DIR/review_scope.py" publication --input "$T/publication-input.json" > "$T/publication.json" || {
       echo "Error: saved completion evidence is invalid; re-analyze PR #$PR" >&2; exit 1;
     }
-    completion_text=$(jq -r '.marker' "$completion_result")
-    if [ "$(jq -r '.complete' "$completion_result")" != true ]; then
-      body=$(printf 'cc-review could not complete all checks at `%s`.\n\n%s' "${head:0:7}" "$marker")
+    line=$(jq -r '.marker' "$T/publication.json")
+    if [ "$(jq -r '.complete' "$T/publication.json")" = true ]; then
+      text="cc-review found no issues at"
+    else
+      text="cc-review could not complete all checks at"
     fi
-    body="$body
-$completion_text"
+  else
+    # Without scope evidence the review names its run, never a range
+    printf 'null\n' > "$T/completion.json"
+    line="<!-- cc-review:run-id:$MARKER -->"
   fi
-  payload=$(tmpfile)
+  body=$(printf '%s `%s`.' "$text" "${head:0:7}")
+  [ "$MODE" != markers ] || body=$(printf '%s\n\n%s' "$body" "$line")
+  printf '%s' "$body" > "$T/body.md"
   jq -n --arg body "$body" --arg commit "$head" \
-    '{body: $body, event: "COMMENT", commit_id: $commit, comments: []}' > "$payload"
-  out=$(tmpfile)
-  if [ -f "$completion_file" ]; then
-    live_head=$(do_head "$@") || return $?
+    '{body: $body, event: "COMMENT", commit_id: $commit, comments: []}' > "$T/payload.json"
+  if [ -f "$completion" ]; then
+    live_head=$(do_head head "$RUN" "$PR") || return $?
     if [ "$live_head" != "OK $head" ]; then
-      "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' \
-        '.reason="PR changed after thread refresh; re-analyze"' >/dev/null
-      echo "STALE"; return
+      marker_stale "PR changed after thread refresh; re-analyze"; return
     fi
   fi
-  # post_review merges gh's stderr into its output
-  post_review "$owner" "$repo" "$PR" "$payload" > "$out" 2>"$err" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    if rate_limited "$out" "$err"; then
-      echo "Error: RATE_LIMITED" >&2
-      exit 75
-    fi
-    # GitHub rejects a commit_id that is no longer the PR's head line
-    if grep -q '422' "$out" "$err" && grep -qi 'commit' "$out" "$err"; then
-      "$BULK_STATE" pr-set "$RUN" "$PR" '.status="stale"' \
-        '.reason="stale, re-run needed: the PR head moved; review not posted"' >/dev/null
-      echo "STALE"
-      return
-    fi
-    echo "Error: posting the marker review on PR #$PR failed: $(cat "$out" "$err" | tail -n 1)" >&2
+
+  claim_review || { echo "Error: $(cat "$T/claim.err")" >&2; exit 1; }
+  if review_done "$posted"; then return; fi
+  if [ "$(claimed result)" = unsettled ]; then
+    echo "UNSETTLED $(claimed started_at)"
     exit 1
   fi
-  id=$(jq -r '.id // empty' "$out" 2>/dev/null || true)
-  [ -n "$id" ] || { echo "Error: posting the marker review on PR #$PR returned no review id" >&2; exit 1; }
+  attempt=$(claimed attempt_id)
+  EARLIER=""
+  if ! { mkdir -p "$scope" && cp "$T/completion.json" "$posted"; }; then
+    record_cli abandon --attempt-id "$attempt" >/dev/null 2>&1 || true
+    echo "Error: cannot write $posted" >&2
+    exit 1
+  fi
+  # post_review merges gh's stderr into its output
+  post_review "$OWNER" "$REPO" "$PR" "$T/payload.json" > "$T/out" 2>"$T/err" || rc=$?
+  id=$(jq -r '.id // empty' "$T/out" 2>/dev/null || true)
+  if [ "$rc" -ne 0 ] || [ -z "$id" ]; then
+    if [ "$rc" -ne 0 ] && { rate_limited "$T/out" "$T/err" || refused "$T/out" "$T/err"; }; then
+      record_cli abandon --attempt-id "$attempt" >/dev/null 2>&1 || true
+      if rate_limited "$T/out" "$T/err"; then
+        echo "Error: RATE_LIMITED" >&2
+        exit 75
+      fi
+      # GitHub rejects a commit_id that is no longer the PR's head line
+      if grep -q '422' "$T/out" "$T/err" && grep -qi 'commit' "$T/out" "$T/err"; then
+        marker_stale "stale, re-run needed: the PR head moved; review not posted"
+        return
+      fi
+    else
+      # The review may exist: look for it once; without a trace the attempt
+      # stays open, and the next call answers UNSETTLED
+      sleep "${CC_REVIEW_POST_RECHECK_DELAY:-20}"
+      if find_marker && claim_review --check && review_done "$posted"; then return; fi
+    fi
+    if [ "$rc" -eq 0 ]; then
+      echo "Error: posting the no-findings review on PR #$PR returned no review id" >&2
+    else
+      echo "Error: posting the no-findings review on PR #$PR failed: $(last_line "$T/out" "$T/err")" >&2
+    fi
+    exit 1
+  fi
+  submitted=$(jq -r '.submitted_at // empty' "$T/out" 2>/dev/null || true)
+  url=$(jq -r '.html_url // empty' "$T/out" 2>/dev/null || true)
+  [ -n "$url" ] || url="https://github.com/$OWNER/$REPO/pull/$PR#pullrequestreview-$id"
   "$BULK_STATE" record "$RUN" "$PR" review_id "$id" >/dev/null
+  record_cli finish --attempt-id "$attempt" --post-id "$id" --url "$url" ${submitted:+--posted-at "$submitted"} >/dev/null 2>"$T/finish.err" \
+    || echo "Warning: the review was posted, but not recorded: $(last_line "$T/finish.err")" >&2
+  record_review "$id" "$submitted" "$T/completion.json"
   echo "POSTED $id"
 }
 

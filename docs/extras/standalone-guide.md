@@ -117,7 +117,7 @@ review --pr 42 --full
 review --bulk --full
 ```
 
-First reviews, legacy run markers without explicit completion evidence, changed reviewer coverage/settings and unavailable or unreliable comparison history trigger an explained full review. A completed no-findings review can become a baseline after approved publication; a local-only run, missing verification, failed required reviewer or dirty/unpinned PR checkout cannot create pinned completion evidence. Unresolved findings do not by themselves make a review incomplete.
+First reviews, earlier reviews whose range neither the local record nor a marker names, changed reviewer coverage/settings and unavailable or unreliable comparison history trigger an explained full review. A completed no-findings review can become a baseline after approved publication; a local-only run, missing verification, failed required reviewer or dirty/unpinned PR checkout cannot create pinned completion evidence. Unresolved findings do not by themselves make a review incomplete.
 
 A proven rebase-only update requires no new code review or review post. Pending thread work remains independent. A renewed review request receives verification and an unchanged-contribution acknowledgment rather than an automatic full review. Substantive conflict resolutions and additional changes are reviewed; uncertain equivalence triggers full fallback.
 
