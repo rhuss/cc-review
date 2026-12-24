@@ -15,6 +15,10 @@
 |---|---|---|
 | `decisive` | `true` or absent | The node's `body` belongs to the window, is human text and is whole. On `detail` itself it refers to the description. |
 
+## Search query (addition to `sources[].queries[]`)
+
+`absence_proven_after`: `""` when the search returned every match, else the update time of its oldest match (an item updated later and not returned did not match), or `null` when a match was lost.
+
 ## Scope
 
 `scope.detail_bounds.decisive_window` is a sentence that describes the rule.

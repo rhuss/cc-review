@@ -83,13 +83,16 @@ A busy issue has more than 20 comments since the user's last one. The inbox cann
 ### Edge Cases
 
 - The user never commented and the conversation is longer than what was collected: the window is the whole collected conversation and the decisive text is complete. The existing notice about older comments stays.
-- The inbox cannot tell whether the user commented earlier, because the search for the user's comments failed or was capped: with unread earlier comments, the decisive text is incomplete.
+- The inbox cannot tell whether the user commented earlier, because the search for the user's comments failed, lost a match, or was capped before it reached the item: with unread earlier comments, the decisive text is incomplete.
 - A Discussion comment has more replies than were collected, and unread ones may be newer than the user's latest comment: incomplete.
 - A pull request has more reviews than were collected, and unread ones may be newer than the user's latest comment: incomplete.
 - A thread the user joined has comments between its first and its collected last ones: incomplete.
-- More review threads exist than were collected, and the user has reviewed or may have reviewed the pull request: incomplete, because an unread unresolved thread may hold the user's comment.
-- A comment in the conversation could not be read at all: incomplete.
+- More review threads exist than were collected, and the user has reviewed or may have reviewed the pull request: incomplete, because an unread unresolved thread may hold the user's comment. When all reviews were collected and all the user's inline comments are among the collected ones, nothing of theirs is unread and the text is complete.
+- A resolved thread has unread comments: no effect. A resolved thread no longer decides who acts next.
+- A person edits an older text after the user's latest comment: the window goes by the time a text was written, so the existing notice about shortened text is the only sign.
+- A comment, the accepted answer, or a description that belongs to the window could not be read at all: incomplete.
 - A deleted account's comment is human text.
+- An item's decisive texts are too long to be read to the end: the assistant treats the item as incomplete instead of assessing a part. Nothing is shortened for it.
 - The same comment appears twice in the collected data (a thread's first comment, a Discussion's answer): both copies are complete. A review summary repeated inside review threads is complete once and shortened elsewhere.
 - Comments with the same timestamp as the user's latest comment belong to the window.
 - An item that is stale and whose decisive text is incomplete is `Uncertain`; the close date is still shown as a fact.
@@ -106,7 +109,7 @@ A busy issue has more than 20 comments since the user's last one. The inbox cann
 - **FR-005**: Every unresolved review thread the user wrote in MUST be in the window as a whole. Threads the user never wrote in and other people's comments in resolved threads MUST stay outside.
 - **FR-006**: Bot text MUST keep today's limits inside and outside the window, and a shortened bot text MUST NOT make the decisive text incomplete.
 - **FR-007**: Text outside the window MUST keep today's limits, so that the total size stays bounded by the unchanged activity limits.
-- **FR-008**: Each item MUST carry whether its decisive text is complete and, when it is not, a list of plain sentences naming what is missing. It is incomplete exactly when the window reaches, or may reach, past what was collected: the user's latest comment or later conversation texts were not collected, a review thread the user joined or may have joined was not collected in full, or the item's conversation could not be read (including an expired time limit).
+- **FR-008**: Each item MUST carry whether its decisive text is complete and, when it is not, a list of plain sentences naming what is missing. It is incomplete exactly when the window reaches, or may reach, past what was collected: the user's latest comment or later conversation texts were not collected, a review thread the user joined or may have joined was not collected in full, no review summary by the user was collected although an unread one may exist, or the item's conversation could not be read (including an expired time limit).
 - **FR-009**: The decisive texts MUST be recognizable in the collected data, so that a briefing can quote exactly those.
 - **FR-010**: The window MUST be decided only from the author, the bot test, timestamps, the resolved state, and the inbox's own search results; never from text content or cc-review markers.
 - **FR-011**: An item with incomplete decisive text MUST be reported in "Needs your attention" with certainty `Uncertain`, ahead of every other assessment rule. Its "My take" MUST recommend no action, neither Skip nor Reply nor any other, name what is missing and link the item.
@@ -135,7 +138,7 @@ A busy issue has more than 20 comments since the user's last one. The inbox cann
 
 - GitHub already returns full texts; the shortening happens only in the inbox.
 - GitHub's search for "commented by the user" may also count review comments. A long pull request conversation can therefore be flagged although the user only commented inline. Saying "cannot be ruled out" is preferred to guessing.
-- Every inline review comment belongs to a review by the same author, so a complete list of reviews without one by the user proves that the user joined no thread.
+- Every inline review comment belongs to a review by the same author, so a complete list of reviews with their numbers of inline comments shows whether a comment by the user is unread.
 
 ## Out of Scope
 

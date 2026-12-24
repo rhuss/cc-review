@@ -8,14 +8,14 @@
 
 ## R2. Knowing that an earlier comment exists
 
-**Decision**: use the collector's own search results. `commented` in an item's reasons proves that the user commented. When the conversation has unread nodes and no comment by the user was collected, the decisive text is incomplete if the item has that reason, or if the `commented` search failed or was capped, so that its absence proves nothing.
+**Decision**: use the collector's own search results. `commented` in an item's reasons proves that the user commented. When the conversation has unread nodes and no comment by the user was collected, the decisive text is incomplete if the item has that reason, or if the search's silence proves nothing: it failed, lost a match, or was capped. A capped search returns the most recently updated matches, so its silence does prove something for an item updated after its oldest match.
 **Rationale**: no extra request. Without it, "never commented" and "commented long ago" look the same.
 **Alternatives considered**: treating every long conversation without the user's comment as incomplete (contradicts decision 2 for review requests and mentions on busy items).
 
 ## R3. Knowing that an unread review thread may be the user's
 
-**Decision**: with unread threads, look at reviews. Every inline comment belongs to a review by its author. A complete review list without a review by the user proves that the user joined no thread. Otherwise a collected review or thread comment by the user, or the reasons `reviewed` or `commented` (or their failed or capped searches) when the review list is cut, make it possible.
-**Rationale**: avoids flagging long pull requests that the user never reviewed. A user who did review a pull request with more than 20 threads is flagged, because GitHub gives no cheaper proof.
+**Decision**: with unread threads, look at reviews. Every inline comment belongs to a review by its author. Each review carries its number of inline comments (`inlineComments { totalCount }`, a field in the same request, checked read-only against github.com on 2026-12-24). With all reviews read, the user's numbers added up equal the user's collected inline comments exactly when nothing of theirs is unread. Otherwise a collected review or thread comment by the user, or the reasons `reviewed` or `commented` (or their failed or capped searches) when the review list is cut, make it possible.
+**Rationale**: avoids flagging long pull requests that the user never reviewed. Only a pull request with both unread threads and unread reviews, or with unread comments by the user, is flagged.
 
 ## R4. Gaps after the anchor
 

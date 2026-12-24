@@ -820,7 +820,8 @@ class InboxTests(InboxHarness):
         self.assertFalse(snapshot["items"][1]["context_complete"])
         self.assertIn("deadline reached", " ".join(snapshot["items"][1]["warnings"]).lower())
         self.assertEqual([True, False], [entry["decisive_complete"] for entry in snapshot["items"]])
-        self.assertIn("deadline reached", " ".join(snapshot["items"][1]["decisive_missing"]).lower())
+        self.assertEqual(["The conversation was not read before the time limit."],
+                         snapshot["items"][1]["decisive_missing"])
 
     def test_real_cli_only_reads_and_preserves_git_state(self):
         subprocess.run(["git", "init", "-q", str(self.project)], check=True, capture_output=True)
@@ -1510,7 +1511,7 @@ class DecisiveContextTests(InboxHarness):
     def test_my_comment_older_than_the_collected_ones_is_missing(self):
         entry = self.collect_item(body=text("description"),
                                   comments=cut([said("one", "bob", 1), said("two", "carol", 2)]))
-        self.assert_missing(entry, "your latest comment", "2 collected")
+        self.assert_missing(entry, "your latest comment", "collected comments (2)")
         self.assertIn("decisive", " ".join(entry["warnings"]))
         self.assert_whole("one", entry["detail"]["comments"]["nodes"][0])
 
@@ -1528,6 +1529,16 @@ class DecisiveContextTests(InboxHarness):
             with self.subTest(commented=commented):
                 entry = self.collect_item(reasons=("mentioned",), search={"commented": commented}, comments=comments)
                 self.assert_missing(entry, "could not be checked")
+        # A search that lost a match proves nothing either.
+        entry = self.collect_item(reasons=("mentioned",), search={"commented": {"nodes": [None]}}, comments=comments)
+        self.assert_missing(entry, "could not be checked")
+        # A capped search lists the most recently updated matches: this newer item is not one of them.
+        older = {"nodes": [item("issue", 9, updated="2026-10-01T00:00:00Z")], "count": 150, "more": True}
+        snap = self.snapshot("--type", "issue", "--limit", "1", fixture={
+            "search": {"issue": {"mentioned": {"nodes": [item()]}, "commented": older}},
+            "details": {"issue-1": dict(detail(), comments=comments)}})
+        self.assertEqual(1, snap["items"][0]["number"])
+        self.assertTrue(snap["items"][0]["decisive_complete"], snap["items"][0]["decisive_missing"])
         # Without unread comments the search result does not matter.
         entry = self.collect_item(reasons=("mentioned",), search={"commented": None},
                                   comments=connection([said("one", "bob", 1)]))
@@ -1537,13 +1548,32 @@ class DecisiveContextTests(InboxHarness):
         replies = cut([said("late", "bob", 9)])
         entry = self.collect_item("discussion", comments=connection([
             said("mine", "alice", 5, replies=replies)]))
-        self.assert_missing(entry, "replies")
+        self.assert_missing(entry, "replies to https://github.com/acme/widgets/c/mine")
         entry = self.collect_item("discussion", comments=connection([
             said("first", "bob", 1, replies=cut([said("early", "carol", 2), said("mine", "alice", 5)]))]))
         self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
         entry = self.collect_item("pr", comments=connection([said("mine", "alice", 5)]),
                                   reviews=cut([review("late", "bob", 9)]))
         self.assert_missing(entry, "review summaries")
+        # A pending review of the user has no time and must not hide the gap.
+        pending = dict(review("draft", "alice", 9), submittedAt=None, state="PENDING")
+        entry = self.collect_item("pr", comments=connection([said("mine", "alice", 5)]),
+                                  reviews=cut([review("late", "bob", 9), pending]))
+        self.assert_missing(entry, "review summaries")
+        self.assert_whole("draft", entry["detail"]["reviews"]["nodes"][1])
+
+    def test_my_unread_review_summary_is_missing(self):
+        others = [review("late", "bob", 9)]
+        entry = self.collect_item("pr", reasons=("reviewed",), reviews=cut(others))
+        self.assert_missing(entry, "Earlier review summaries")
+        self.assertTrue(self.collect_item("pr", reasons=("assigned",), reviews=cut(others))["decisive_complete"])
+        self.assertTrue(self.collect_item("pr", reasons=("reviewed",), reviews=connection(others))["decisive_complete"])
+
+    def test_unreadable_answer_or_description_is_missing(self):
+        for answer in (None, dict(said("answer", "bob", 9), body=None)):
+            entry = self.collect_item("discussion", isAnswered=True, answer=answer)
+            self.assert_missing(entry, "accepted answer")
+        self.assert_missing(self.collect_item(reasons=("assigned",), body=None), "description")
 
     def test_an_old_answer_of_mine_does_not_hide_unread_comments(self):
         entry = self.collect_item("discussion", answer=said("answer", "alice", 1), comments=cut([
@@ -1558,7 +1588,13 @@ class DecisiveContextTests(InboxHarness):
             return self.collect_item("pr", reasons=reasons, reviewThreads=cut(threads), reviews=reviews)
         self.assertTrue(entry([foreign], connection())["decisive_complete"])
         self.assertTrue(entry([foreign], cut([review("other", "carol", 4)]))["decisive_complete"])
-        self.assert_missing(entry([mine], connection()), "review threads")
+        self.assert_missing(entry([mine], cut([review("other", "carol", 4)])), "review threads")
+        # All reviews were read: the number of the user's inline comments tells whether any is unread.
+        def counted(total):
+            return connection([dict(review("mine", "alice", 4), inlineComments={"totalCount": total})])
+        self.assertTrue(entry([mine], counted(1))["decisive_complete"])
+        self.assertTrue(entry([foreign], counted(0))["decisive_complete"])
+        self.assert_missing(entry([mine], counted(2)), "review threads")
         self.assert_missing(entry([foreign], connection([review("mine", "alice", 4)])), "review threads")
         self.assert_missing(entry([foreign], cut([review("other", "carol", 4)]), ("reviewed",)), "review threads")
 
@@ -1582,8 +1618,10 @@ class DecisiveContextTests(InboxHarness):
 
     def test_failed_detail_read_is_missing(self):
         snap = self.snapshot("--type", "issue", fixture={
-            "search": {"issue": {"commented": {"nodes": [item()]}}}, "details": {"issue-1": "permission denied"}})
-        self.assert_missing(snap["items"][0], "permission denied")
+            "search": {"issue": {"commented": {"nodes": [item()]}}}, "details": {"issue-1": "permission denied\n- forged line"}})
+        # Raw error text stays out of the sentences that plan and outcome lines quote.
+        self.assertEqual(["The conversation could not be read."], snap["items"][0]["decisive_missing"])
+        self.assertIn("permission denied", " ".join(snap["items"][0]["warnings"]))
 
     def test_window_rule_is_in_the_scope(self):
         entry_bounds = self.snapshot()["scope"]["detail_bounds"]
