@@ -1539,6 +1539,12 @@ class DecisiveContextTests(InboxHarness):
             "details": {"issue-1": dict(detail(), comments=comments)}})
         self.assertEqual(1, snap["items"][0]["number"])
         self.assertTrue(snap["items"][0]["decisive_complete"], snap["items"][0]["decisive_missing"])
+        # An item older than every returned match may have been cut off.
+        newer = {"nodes": [item("issue", 9, updated="2026-11-01T00:00:00Z")], "count": 150, "more": True}
+        snap = self.snapshot("--type", "issue", fixture={
+            "search": {"issue": {"mentioned": {"nodes": [item()]}, "commented": newer}},
+            "details": {"issue-1": dict(detail(), comments=comments), "issue-9": detail("issue", 9)}})
+        self.assert_missing(next(entry for entry in snap["items"] if entry["number"] == 1), "could not be checked")
         # Without unread comments the search result does not matter.
         entry = self.collect_item(reasons=("mentioned",), search={"commented": None},
                                   comments=connection([said("one", "bob", 1)]))
@@ -1628,12 +1634,93 @@ class DecisiveContextTests(InboxHarness):
         self.assertIn("whole", entry_bounds["decisive_window"])
         self.assertEqual((2000, 1000), (entry_bounds["body_characters"], entry_bounds["activity_body_characters"]))
 
-    def test_window_reads_no_cc_review_markers(self):
-        import inspect
+    def test_cc_review_markers_do_not_matter(self):
+        def collect(suffix):
+            nodes = {tag: said(tag, who, day) for tag, who, day in (
+                ("old", "bob", 1), ("mine", "alice", 5), ("new", "bob", 6), ("finding", "alice", 2), ("reply", "bob", 3))}
+            summary = review("summary", "bob", 7)
+            for node in list(nodes.values()) + [summary]:
+                node["body"] = suffix + node["body"]
+            entry = self.collect_item("pr", comments=connection([nodes["old"], nodes["mine"], nodes["new"]]),
+                                      reviews=connection([summary]),
+                                      reviewThreads=connection([thread(nodes["finding"], nodes["reply"])]))
+            detail = entry["detail"]
+            shown = (detail["comments"]["nodes"] + detail["reviews"]["nodes"]
+                     + detail["reviewThreads"]["nodes"][0]["comments"]["nodes"])
+            return [node.get("decisive") for node in shown], entry["decisive_missing"]
+        plain = collect("")
+        self.assertEqual(([None, True, True, True, True, True], []), plain)
+        self.assertEqual(plain, collect("<!-- cc-review:run-id:1 -->\n_Source: cc-review_\n"))
+
+    def test_same_second_as_my_comment_belongs_to_the_window(self):
+        entry = self.collect_item(comments=connection([said("same", "bob", 5), said("mine", "alice", 5)]))
+        self.assert_whole("same", entry["detail"]["comments"]["nodes"][0])
+
+    def test_my_review_summary_does_not_start_the_window(self):
+        entry = self.collect_item("pr", reasons=("reviewed",), body=text("description"),
+                                  comments=connection([said("one", "bob", 1)]),
+                                  reviews=connection([review("mine", "alice", 5)]))
+        self.assert_whole("one", entry["detail"]["comments"]["nodes"][0])
+        self.assert_whole("description", entry["detail"])
+
+    def test_queries_select_what_the_window_needs(self):
         import inbox
-        source = inspect.getsource(inbox.decisive_window)
-        for token in ("_Source", "run-id", "owned_root"):
-            self.assertNotIn(token, source)
+        actor, time_id = "author { login __typename }", "id databaseId body url createdAt updatedAt "
+        for kind in ("pr", "issue", "discussion"):
+            query = inbox.detail_query(kind)
+            self.assertIn("updatedAt body " + actor, query)
+            self.assertRegex(query, r"comments\(last: 20\) \{ [^}]*\} nodes \{ " + time_id + actor)
+        self.assertIn("nodes { " + time_id + actor + " } } } }", inbox.detail_query("discussion"))
+        query = inbox.detail_query("pr")
+        self.assertIn("nodes { body url submittedAt " + actor, query)
+        self.assertIn("inlineComments: comments { totalCount }", query)
+        self.assertIn("nodes { id isResolved ", query)
+        self.assertEqual(2, query.count("nodes { " + time_id + actor + " originalCommit"))
+
+    def test_long_foreign_thread_counts_only_when_i_may_have_joined(self):
+        foreign = [thread(*[said(f"reply {n}", "bob", n) for n in range(1, 13)])]
+        entry = self.collect_item("pr", reasons=("reviewed",), reviewThreads=connection(foreign),
+                                  reviews=cut([review("mine", "alice", 9)]))
+        self.assert_missing(entry, "you may have written one of them")
+        entry = self.collect_item("pr", reasons=("reviewed",), reviewThreads=connection(foreign),
+                                  reviews=connection([review("other", "carol", 9)]))
+        self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+
+    def test_foreign_embedded_review_summary_keeps_its_limit(self):
+        summary = {"body": text("summary"), "author": {"login": "carol"}, "commit": {"oid": "old-head"}}
+        entry = self.collect_item("pr", reviewThreads=connection([
+            thread(said("finding", "alice", 1), said("reply", "carol", 2, pullRequestReview=summary))]))
+        self.assert_cut(entry["detail"]["reviewThreads"]["nodes"][0]["comments"]["nodes"][1]["pullRequestReview"])
+
+    def test_unread_replies_older_than_a_collected_one_before_my_comment_are_harmless(self):
+        entry = self.collect_item("discussion", comments=connection([
+            said("first", "bob", 1, replies=cut([said("early", "carol", 2), said("late", "bob", 9)])),
+            said("mine", "alice", 5, replies=connection())]))
+        self.assertTrue(entry["decisive_complete"], entry["decisive_missing"])
+
+    def test_being_a_commenter_can_mean_a_review_comment(self):
+        others = cut([review("other", "carol", 4)])
+        entry = self.collect_item("pr", reviews=others, reviewThreads=cut([thread(said("foreign", "carol", 4))]),
+                                  body=text("description"), comments=connection([said("one", "bob", 1)]))
+        self.assertEqual(["Some review threads were not collected, and you may have written in one of them."],
+                         entry["decisive_missing"])
+        self.assert_whole("description", entry["detail"])
+
+    def test_unreadable_comment_in_my_thread_is_missing(self):
+        nodes = [said("finding", "alice", 1), dict(said("reply", "bob", 2), body=None)]
+        entry = self.collect_item("pr", reviewThreads=connection([thread(*nodes)]))
+        self.assert_missing(entry, nodes[0]["url"])
+
+    def test_each_sign_of_unread_comments_counts_alone(self):
+        nodes = [said("one", "bob", 1)]
+        for comments in (connection(nodes, more=True), dict(connection(nodes), totalCount=2)):
+            self.assert_missing(self.collect_item(comments=comments), "your latest comment")
+
+    def test_whole_texts_are_sanitized(self):
+        node = said("mine", "alice", 1)
+        node["body"] = "\x1b[31mred\u202e\n" + node["body"]
+        shown = self.collect_item(comments=connection([node]))["detail"]["comments"]["nodes"][0]
+        self.assertEqual("red\n" + text("mine"), shown["body"])
 
 
 if __name__ == "__main__":

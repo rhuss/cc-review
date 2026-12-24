@@ -42,7 +42,7 @@
 ## Phase 6: Polish
 
 - [X] T011 Update `README.md` and `docs/guide/docs/using/inbox-and-issue.md`: what is kept whole and what an incomplete item looks like
-- [ ] T012 Run the whole suite and compare with T001; run the deep review and fix its findings
+- [X] T012 Run the whole suite and compare with T001; run the deep review and fix its findings
 
 ## Dependencies
 
