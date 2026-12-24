@@ -404,6 +404,20 @@ class AssessmentTests(unittest.TestCase):
                                  check=True, env=env, capture_output=True, text=True)
             self.assertEqual("reviewed-at-head", json.loads(out.stdout)["excluded"][0]["reason"])
 
+    def test_owned_root_accepts_every_source_footer_a_review_writes(self):
+        # Without a marker and without the record only the footer is left, for
+        # example on a second machine.
+        def owned(footer, login="me"):
+            root = dict(thread()["root"], body="Unsafe access.\n\n" + footer, author={"login": login})
+            return self.a.owned_root(root, "me", IDENTITY)
+        for footer in ("_Source: correctness agent_", "_Source: codex (also flagged by: security agent)_",
+                       "_Source: correctness agent (also flagged by: architecture agent, codex, coderabbit)_"):
+            self.assertTrue(owned(footer), footer)
+            self.assertFalse(owned(footer, "other"), footer)
+        for footer in ("_Source: cc-review unattended run", "_Source: codex (see: my notes)_",
+                       "_Source: codex (also flagged by: )_", "See _Source: codex (also flagged by: gator)_"):
+            self.assertFalse(owned(footer), footer)
+
     def test_owned_root_accepts_the_new_line_and_a_recorded_review(self):
         root = dict(thread()["root"], body="Edited, without a footer")
         line = "<!-- cc-review:run-id:r base=" + "b" * 40 + " cov=" + "c" * 64 + " parent=- incomplete -->"

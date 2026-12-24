@@ -297,7 +297,8 @@ def owned_root(root, user, identity=None, by_author=False):
     if not isinstance(root, dict) or author(root) != user or not isinstance(root.get("body"), str):
         return False
     body = _without_fenced_code(root["body"])
-    source = re.search(r"(?m)^_Source: [A-Za-z0-9][A-Za-z0-9 ._-]*_\s*$", body)
+    source = re.search(r"(?m)^_Source: [A-Za-z0-9][A-Za-z0-9 ._-]*"
+                       r"(?:\(also flagged by: [A-Za-z0-9][A-Za-z0-9 .,_-]*\))?_\s*$", body)
     review = root.get("pullRequestReview") or root.get("review") or {}
     if source:
         return True
